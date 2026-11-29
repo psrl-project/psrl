@@ -1,0 +1,543 @@
+// Canonical gRPC contract for the sandboxd control plane and node plane.
+// Both the Go service and the Python SDK generate directly from this schema.
+
+syntax = "proto3";
+
+package psrl.sandbox.v1;
+
+option go_package = "psrl.dev/sandboxd/api/v1;sandboxv1";
+
+// ---------------------------------------------------------------------------
+// Control plane (SDK <-> Control, plus direct data-plane RPCs when agentless)
+// ---------------------------------------------------------------------------
+
+service SandboxControl {
+  rpc Create(CreateRequest) returns (CreateResponse);
+  rpc CreateGroup(CreateGroupRequest) returns (CreateGroupResponse);
+  rpc Restore(RestoreRequest) returns (CreateResponse);
+
+  rpc Status(SandboxHandle) returns (StatusResponse);
+  rpc ProvisionStatus(ProvisionStatusRequest) returns (ProvisionStatusResponse);
+  rpc Diagnostics(SandboxHandle) returns (DiagnosticsResponse);
+  rpc ServiceDiagnostics(Empty) returns (ServiceDiagnosticsResponse);
+  rpc Contract(Empty) returns (ContractReport);
+
+  rpc Pause(PauseRequest) returns (Empty);
+  rpc Resume(SandboxHandle) returns (Empty);
+  rpc Snapshot(SnapshotRequest) returns (SnapshotRef);
+  rpc DeleteSnapshot(SnapshotRef) returns (Empty);
+  rpc Release(SandboxHandle) returns (Empty);
+  rpc RenewOwner(RenewOwnerRequest) returns (Empty);
+  rpc Touch(SandboxHandle) returns (Empty);
+
+  // Data-plane operations for agentless sandboxes or single-process deployments.
+  rpc Exec(ExecRequest) returns (ExecResponse);
+  rpc ReadBytes(ReadBytesRequest) returns (ReadBytesResponse);
+  rpc WriteBytes(WriteBytesRequest) returns (Empty);
+
+  rpc Fleet(Empty) returns (FleetReport);
+  rpc Quota(Empty) returns (QuotaReport);
+}
+
+// ---------------------------------------------------------------------------
+// Node plane (Control <-> Node, and direct SDK <-> Node for agentless exec)
+// ---------------------------------------------------------------------------
+
+service SandboxNode {
+  rpc Admit(AdmitRequest) returns (AdmitResponse);
+  rpc CreateOn(CreateOnRequest) returns (CreateResponse);
+  rpc ReleaseOn(SandboxHandle) returns (Empty);
+  rpc StatusOn(SandboxHandle) returns (StatusResponse);
+  rpc RenewOwner(RenewOwnerRequest) returns (Empty);
+  rpc Touch(SandboxHandle) returns (Empty);
+
+  rpc Exec(ExecRequest) returns (ExecResponse);
+  rpc ReadBytes(ReadBytesRequest) returns (ReadBytesResponse);
+  rpc WriteBytes(WriteBytesRequest) returns (Empty);
+
+  rpc Report(Empty) returns (NodeView);
+  rpc Sweep(Empty) returns (SweepReport);
+}
+
+// ---------------------------------------------------------------------------
+// Structured error attribution attached via gRPC status details
+// ---------------------------------------------------------------------------
+
+message ErrorDetail {
+  string code = 1;
+  string exit_reason = 2;
+  optional int32 exit_code = 3;
+  string finished_at = 4;
+  string state_error = 5;
+  bool sandbox_preserved = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Portable request specification
+// ---------------------------------------------------------------------------
+
+message SandboxSpec {
+  Source source = 1;
+  Resources resources = 2;
+
+  string resource_class = 3;
+  string workflow_id = 4;
+  string idempotency_key = 5;
+
+  map<string, string> env = 6;
+  map<string, string> metadata = 7;
+  string workdir = 8;
+  ExecMode exec_mode = 9;
+
+  repeated Feature required_features = 10;
+  ResumeLevel required_resume_level = 11;
+  string backend = 12;
+
+  EgressPolicy egress = 13;
+  repeated CredentialRef credentials = 14;
+  repeated CredentialBinding credential_bindings = 15;
+  repeated Mount mounts = 16;
+  repeated Volume volumes = 17;
+  StatePolicy state_policy = 18;
+
+  map<string, BackendOptions> backend_options = 19;
+
+  string required_node_label = 20;
+  repeated string forbidden_node_labels = 21;
+  int64 lifetime_s = 22;
+}
+
+message BackendOptions {
+  map<string, string> values = 1;
+}
+
+message Source {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    IMAGE = 1;
+    TEMPLATE = 2;
+  }
+  Kind kind = 1;
+  string reference = 2;
+}
+
+message Resources {
+  optional double cpu_count = 1;
+  optional int64 memory_mb = 2;
+  optional int64 disk_mb = 3;
+  optional int32 gpu_count = 4;
+}
+
+enum ExecMode {
+  EXEC_MODE_UNSPECIFIED = 0;
+  PERSISTENT = 1;
+  ONE_SHOT = 2;
+}
+
+enum Feature {
+  FEATURE_UNSPECIFIED = 0;
+  FREEZE = 1;
+  HIBERNATE = 2;
+  FILESYSTEM_SNAPSHOT = 3;
+  FULL_STATE_SNAPSHOT = 4;
+  RESTORE = 5;
+  NATIVE_FORK = 6;
+  HOST_MOUNT = 7;
+  RESUME_ANYWHERE = 8;
+  WARM_POOL = 9;
+  IMAGE_ON_DEMAND = 10;
+  IMAGE_BLOCK_DELIVERY = 11;
+  TEMPLATE_BUILD = 12;
+  VOLUME = 13;
+  EGRESS_POLICY = 14;
+  CREDENTIAL_INJECTION = 15;
+  ISOLATION_RUNTIME = 16;
+}
+
+enum ResumeLevel {
+  RESUME_LEVEL_UNSPECIFIED = 0;
+  FILESYSTEM = 1;
+  FULL_STATE = 2;
+}
+
+message Mount {
+  string source = 1;
+  string target = 2;
+  bool read_only = 3;
+}
+
+message Volume {
+  string name = 1;
+  string target = 2;
+  bool read_only = 3;
+}
+
+message EgressPolicy {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    ALLOW = 1;
+    DENY = 2;
+  }
+  Action default_action = 1;
+  repeated Rule rules = 2;
+
+  message Rule {
+    Action action = 1;
+    string target = 2;
+    repeated int32 ports = 3;
+  }
+}
+
+message CredentialRef {
+  string source_env = 1;
+  string target_env = 2;
+  string name = 3;
+}
+
+message CredentialBinding {
+  string name = 1;
+  repeated string hosts = 2;
+  string credential = 3;
+  repeated string schemes = 4;
+  repeated string methods = 5;
+  repeated string paths = 6;
+  CredentialAuth auth = 7;
+}
+
+message CredentialAuth {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    BEARER = 1;
+    BASIC = 2;
+    API_KEY = 3;
+    CUSTOM_HEADERS = 4;
+    PASSTHROUGH = 5;
+  }
+  Type type = 1;
+  string header_name = 2;
+  map<string, string> headers = 3;
+  repeated Substitution substitutions = 4;
+
+  message Substitution {
+    string credential = 1;
+    string placeholder = 2;
+    repeated string surfaces = 3;
+  }
+}
+
+message StatePolicy {
+  bool enabled = 1;
+  bool allow_secret_capture = 2;
+  bool allow_external_side_effects = 3;
+  bool reseed_after_restore = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Handles, lifecycle, and data-plane messages
+// ---------------------------------------------------------------------------
+
+message SandboxHandle {
+  string backend = 1;
+  string sandbox_id = 2;
+  string node_id = 3;
+}
+
+message CreateRequest {
+  SandboxSpec spec = 1;
+  string callback_target = 2;
+}
+
+message CreateGroupRequest {
+  repeated SandboxSpec specs = 1;
+  string callback_target = 2;
+}
+
+message CreateResponse {
+  SandboxHandle handle = 1;
+  Capabilities capabilities = 2;
+  AgentEndpoint agent = 3;
+  bool warm_start = 4;
+}
+
+message CreateGroupResponse {
+  repeated CreateResponse members = 1;
+}
+
+message AgentEndpoint {
+  string address = 1;
+  map<string, string> headers = 2;
+  string callback_host_alias = 3;
+  int32 callback_port = 4;
+  // Direct gRPC endpoint on the hosting node for agentless data-plane traffic.
+  string data_plane = 5;
+  // Direct gRPC endpoint on the hosting node for activity touches.
+  string node_plane = 6;
+}
+
+message Capabilities {
+  repeated Feature features = 1;
+  ResumeLevel resume_level = 2;
+  repeated PauseMode pause_modes = 3;
+}
+
+enum PauseMode {
+  PAUSE_MODE_UNSPECIFIED = 0;
+  PAUSE_FREEZE = 1;
+  PAUSE_HIBERNATE = 2;
+}
+
+message PauseRequest {
+  SandboxHandle handle = 1;
+  PauseMode mode = 2;
+}
+
+message SnapshotRequest {
+  SandboxHandle handle = 1;
+  SnapshotKind kind = 2;
+}
+
+enum SnapshotKind {
+  SNAPSHOT_KIND_UNSPECIFIED = 0;
+  SNAPSHOT_FILESYSTEM = 1;
+  SNAPSHOT_FULL_STATE = 2;
+}
+
+message SnapshotRef {
+  string backend = 1;
+  string snapshot_id = 2;
+  SnapshotKind kind = 3;
+  map<string, string> metadata = 4;
+  ResumeLevel resume_level = 5;
+}
+
+message RestoreRequest {
+  SnapshotRef snapshot = 1;
+  SandboxSpec spec = 2;
+  string callback_target = 3;
+}
+
+enum SandboxStatus {
+  SANDBOX_STATUS_UNSPECIFIED = 0;
+  RUNNING = 1;
+  PAUSED = 2;
+  EXITED = 3;
+  TERMINATED = 4;
+}
+
+message StatusResponse {
+  SandboxStatus status = 1;
+}
+
+message ProvisionStatusRequest {
+  string ticket = 1;
+}
+
+message ProvisionStatusResponse {
+  string state = 1;
+  double elapsed_s = 2;
+  double since_progress_s = 3;
+}
+
+message RenewOwnerRequest {
+  string owner = 1;
+}
+
+message ExecRequest {
+  SandboxHandle handle = 1;
+  string command = 2;
+  string cwd = 3;
+  map<string, string> env = 4;
+  optional double timeout_s = 5;
+  optional double silence_timeout_s = 6;
+}
+
+message ExecResponse {
+  int32 exit_code = 1;
+  string stdout = 2;
+  string stderr = 3;
+  bool truncated = 4;
+}
+
+message ReadBytesRequest {
+  SandboxHandle handle = 1;
+  string path = 2;
+}
+
+message ReadBytesResponse {
+  bytes data = 1;
+}
+
+message WriteBytesRequest {
+  SandboxHandle handle = 1;
+  string path = 2;
+  bytes data = 3;
+}
+
+enum ExitReason {
+  EXIT_REASON_UNSPECIFIED = 0;
+  RELEASED = 1;
+  REAPED_IDLE = 2;
+  REAPED_LIFETIME = 3;
+  OOM = 4;
+  RECLAIMED_ORPHAN = 5;
+  FAILED = 6;
+  CONTAINER_EXITED = 7;
+  CONTAINER_RUNTIME_GONE = 8;
+}
+
+message DiagnosticsResponse {
+  SandboxHandle handle = 1;
+  SandboxStatus status = 2;
+  ExitReason exit_reason = 3;
+  string log_tail = 4;
+  map<string, string> inspect = 5;
+  ResourceUsage usage = 6;
+}
+
+message ResourceUsage {
+  optional int64 memory_bytes = 1;
+  optional int64 peak_memory_bytes = 2;
+  optional int64 cpu_total_ns = 3;
+}
+
+message ServiceDiagnosticsResponse {
+  RenewDiagnostics renew = 1;
+  FleetDiagnostics fleet = 2;
+  map<string, NodeDiagnostics> nodes = 3;
+}
+
+message RenewDiagnostics {
+  int64 attempts = 1;
+  int64 failures = 2;
+  int64 nodes_targeted = 3;
+  double last_duration_ms = 4;
+}
+
+message FleetDiagnostics {
+  int32 live_nodes = 1;
+  int32 stale_nodes = 2;
+  int32 records = 3;
+}
+
+message NodeDiagnostics {
+  int32 live_sandboxes = 1;
+  double last_report_age_s = 2;
+  bool draining = 3;
+  map<string, double> diagnostics = 4;
+}
+
+message ContractReport {
+  double owner_heartbeat_interval_s = 1;
+  double owner_silence_ttl_s = 2;
+  double owner_lease_s = 3;
+  double sweep_interval_s = 4;
+  double reservation_ttl_s = 5;
+  double runtime_probe_interval_s = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Node plane messages
+// ---------------------------------------------------------------------------
+
+message AdmitRequest {
+  SandboxSpec spec = 1;
+}
+
+message AdmitResponse {
+  bool admitted = 1;
+  string lease_id = 2;
+  repeated int32 gpu_indices = 3;
+  string refusal = 4;
+}
+
+message CreateOnRequest {
+  string lease_id = 1;
+  SandboxSpec spec = 2;
+  string callback_target = 3;
+  string backend = 4;
+}
+
+message BackendView {
+  string name = 1;
+  repeated Feature features = 2;
+  ResumeLevel resume_level = 3;
+  bool host_mounts = 4;
+}
+
+message NodeView {
+  string node_id = 1;
+  map<string, Headroom> class_headroom = 3;
+  Headroom envelope = 4;
+
+  int32 live_sandboxes = 5;
+  double cpu_used_pct = 6;
+  double mem_used_pct = 7;
+
+  repeated string image_digests = 8;
+  repeated string image_references = 9;
+  int32 gpu_free = 10;
+  repeated string labels = 11;
+  bool draining = 12;
+  repeated BackendView backends = 16;
+
+  Headroom granted = 17;
+  Headroom observed = 18;
+  double throttled_pct = 19;
+
+  map<string, int64> class_reserve_mb = 20;
+  map<string, int64> class_reserve_cpu_millis = 21;
+  uint64 report_seq = 22;
+  bool inventory_reported = 23;
+  bool inventory_truncated = 24;
+  repeated string live_sandbox_ids = 25;
+  repeated string live_owners = 26;
+  map<string, double> diagnostics = 27;
+
+  reserved 2, 13, 14, 15;
+  reserved "backend", "host_mounts", "features", "resume_level";
+}
+
+message Headroom {
+  int64 memory_mb = 1;
+  int64 cpu_millis = 2;
+  int32 gpu_count = 3;
+  int64 disk_mb = 4;
+}
+
+message SweepReport {
+  repeated string reaped_lifetime = 3;
+  repeated string reclaimed_orphan = 4;
+  int32 skipped_busy = 5;
+  int32 failures = 6;
+
+  reserved 1, 2;
+  reserved "paused", "reaped_idle";
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+message FleetReport {
+  repeated NodeView nodes = 1;
+  int32 drained_nodes = 2;
+  int32 reservations_open = 3;
+  int64 capacity_exhausted = 4;
+  int64 no_candidate = 5;
+  double locality_hit_ratio = 6;
+}
+
+message QuotaReport {
+  map<string, ClassQuota> classes = 1;
+}
+
+message ClassQuota {
+  double guaranteed_share = 1;
+  double max_share = 2;
+  Headroom granted = 3;
+  Headroom headroom = 4;
+  int32 queued = 5;
+  double wait_s_mean = 6;
+}
+
+message Empty {}
