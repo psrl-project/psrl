@@ -17,20 +17,35 @@ from vllm.forward_context import (
 )
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import weak_ref_tensors
+from vllm.utils.torch_utils import current_stream, weak_ref_tensors
 
 from vllm_patches.core import min_vllm_version, vLLMPatch
+from vllm_patches.env import GRAPH_TAG
 
 psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 
 
-@min_vllm_version("0.22.0")
+@min_vllm_version("0.30.0")
 class TMSCUDAGraphWrapperPatch(vLLMPatch[CUDAGraphWrapper]):
-    """
-    Replace `torch.cuda.graph()` with `torch_memory_saver.cuda_graph()`
+    """Capture the v1 model runner's CUDA graphs inside a TMS region.
 
-    Compatible with vLLM 0.22.0+
+    The v1 runner wraps its compiled model in `CUDAGraphWrapper` /
+    `BreakableCUDAGraphWrapper` (`vllm/v1/worker/gpu_model_runner.py`), so this
+    is the v1 counterpart of `TMSCudaGraphManagerPatch` (which covers the v2
+    runner's `CudaGraphManager`). Both are needed: vLLM selects the runner at
+    runtime and can fall back to v1 when a config enables a v2-unsupported
+    feature.
+
+    Mirrors `CUDAGraphWrapper.__call__` from vLLM 0.30.0 with a single change:
+    capture is entered through
+    `torch_memory_saver.cuda_graph(..., tag="graph")` instead of
+    `torch.cuda.graph(...)`, so the capture pool becomes part of the `graph`
+    region released by the TMS sleep backend.
+
+    Breakable capture never reaches this class's capture path (it uses
+    `BreakableCUDAGraphWrapper`, which drives `capture_begin`/`capture_end`
+    directly); it is covered by `vllm_patches.patches.breakable_cudagraph`.
     """
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any | None:
@@ -80,8 +95,12 @@ class TMSCUDAGraphWrapperPatch(vLLMPatch[CUDAGraphWrapper]):
 
             with ExitStack() as stack:
                 if self.cudagraph_options.gc_disable:
-                    # Skip repeated collections during piecewise capture. Background
-                    # callers still require the integer count returned by `gc.collect`.
+                    # during every model forward for piecewise cudagraph
+                    # mode, we will capture many pieces of cudagraphs
+                    # (roughly one per layer). running gc again and again
+                    # across layers will make the cudagraph capture very slow.
+                    # therefore, we only run gc for the first graph,
+                    # and disable gc for the rest of the graphs.
                     stack.enter_context(patch("gc.collect", lambda *args, **kwargs: 0))
                     stack.enter_context(
                         patch(
@@ -103,8 +122,8 @@ class TMSCUDAGraphWrapperPatch(vLLMPatch[CUDAGraphWrapper]):
                 with torch_memory_saver.cuda_graph(
                     cudagraph,
                     pool=self.graph_pool,
-                    stream=current_stream(),  # noqa: F821
-                    tag="graph",
+                    stream=current_stream(),
+                    tag=GRAPH_TAG,
                 ):
                     # `output` is managed by pytorch's cudagraph pool
                     output = self.runnable(*args, **kwargs)

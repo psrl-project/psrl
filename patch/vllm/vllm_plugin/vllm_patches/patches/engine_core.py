@@ -3,6 +3,8 @@ import logging
 import os
 from datetime import datetime, timezone
 
+from vllm_patches.env import KV_CACHE_TAG, WEIGHTS_TAG
+
 psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 
@@ -45,6 +47,9 @@ def _patch_engine_core_psrl_methods() -> None:
     ) -> int:
         return self.scheduler.psrl_unpin_gpu(tokens)
 
+    def psrl_unpin_all_gpu(self) -> int:
+        return self.scheduler.psrl_unpin_all_gpu()
+
     def psrl_get_runtime_snapshot(
         self,
     ) -> dict:
@@ -76,14 +81,13 @@ def _patch_engine_core_psrl_methods() -> None:
         if not self.is_scheduler_paused():
             raise RuntimeError("Memory release requires a paused scheduler.")
         self.model_executor.collective_rpc("sleep", kwargs={"level": level})
-        self.model_executor.sleeping_tags = {"weights", "kv_cache"}
-        if os.environ.get("PSRL_VLLM_PATCHES") == "TMS:GRAPH":
-            self.model_executor.sleeping_tags.add("graph")
+        self.model_executor.sleeping_tags = {WEIGHTS_TAG, KV_CACHE_TAG}
         self.model_executor.is_sleeping = True
 
     EngineCore.psrl_get_gpu_cache_info = psrl_get_gpu_cache_info
     EngineCore.psrl_pin_gpu = psrl_pin_gpu
     EngineCore.psrl_unpin_gpu = psrl_unpin_gpu
+    EngineCore.psrl_unpin_all_gpu = psrl_unpin_all_gpu
     EngineCore.psrl_get_runtime_snapshot = psrl_get_runtime_snapshot
     EngineCore.psrl_is_memory_sleeping = psrl_is_memory_sleeping
     EngineCore.psrl_wake_up_memory = psrl_wake_up_memory

@@ -23,7 +23,7 @@ ARG INSTALL_FLASH_ATTN_3=1
 # be revalidated whenever one of these defaults changes.
 ARG UCX_REF=v1.20.0
 ARG NIXL_REF=v1.2.0
-ARG VLLM_REF=v0.22.0
+ARG VLLM_REF=v0.30.0
 ARG VERL_REF=e5ca4acb
 ARG TRANSFER_QUEUE_REF=434f8c476b4be24bc087e6e95070e64efcc739f9
 ARG LMCACHE_REF=v0.4.6
@@ -236,7 +236,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
 # the same source-first patch pattern used by vime and fails during build when
 # a revision drifts away from its PSRL patch.
 COPY docker/patch/ ${PSRL_PATCH_DIR}/
-COPY patch/vllm/v0.22.0.patch ${PSRL_PATCH_DIR}/vllm.patch
+COPY patch/vllm/v0.30.0.patch ${PSRL_PATCH_DIR}/vllm.patch
 COPY patch/verl/e5ca4acb.patch ${PSRL_PATCH_DIR}/verl.patch
 
 # UCX and NIXL provide the PSRL model-transfer data plane. NIXL v1.2.0 follows

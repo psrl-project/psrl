@@ -96,12 +96,12 @@ python -c "from smg.router import Router; print('  ✓ smg.router binding instal
 echo "7. Install vllm and verl"
 if [ -z "$VLLM_PATH" ]; then
     pushd $THIRD_PARTY_PATH
-    git clone -b v0.22.0 https://github.com/vllm-project/vllm.git
+    git clone -b v0.30.0 https://github.com/vllm-project/vllm.git
     VLLM_PATH=$THIRD_PARTY_PATH/vllm
     popd
 fi
 pushd "$VLLM_PATH"
-git apply "${PSRL_PATH}/patch/vllm/v0.22.0.patch"
+git apply "${PSRL_PATH}/patch/vllm/v0.30.0.patch"
 python use_existing_torch.py
 python -m uv pip install -r requirements/build/cuda.txt
 python -m uv pip install --no-build-isolation -e .
