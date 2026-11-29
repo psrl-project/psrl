@@ -17,6 +17,7 @@ from psrl.trainer.constants_ppo import get_ppo_ray_runtime_env
 from psrl.trainer.ppo.utils import PSRL_Role
 from psrl.utils.config.deployment_mode import expand_ngpus_per_node, resolve_deployment_mode
 from psrl.utils.config.validation import validate_config
+from psrl.utils.logger import configure_verl_logging
 from psrl.workers.config.reward_model import resolve_active_loops
 from psrl.workers.elastic.pool_layout import ReplicaPlacement, elastic_pool_specs, plan_idle_replicas, plan_replicas
 
@@ -445,6 +446,7 @@ class TaskRunner:
             config: Training configuration object containing all parameters needed
                    for setting up and running the PPO training process.
         """
+        configure_verl_logging()
         resolve_deployment_mode(config)
         # Print the initial configuration. `resolve=True` will evaluate symbolic values.
         from pprint import pprint

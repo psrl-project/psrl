@@ -289,7 +289,13 @@ class MegatronConverter(BaseConverter):
                 f"Failed to convert concatenated qkv parameter {full_name} into {full_hf_name}: {e}"
             ) from e
 
-        qkv = torch.cat((q, k, v), dim=0)
+        # Flatten each component before concatenating on dim 0 so both MHA/visual and GQA
+        # produce canonical component-major [Q, K, V] order matching make_visual_qkv_tp_sharding.
+        if param.dim() == 1:
+            qkv = torch.cat((q.reshape(-1), k.reshape(-1), v.reshape(-1)), dim=0)
+        else:
+            hidden = param.size(1)
+            qkv = torch.cat((q.reshape(-1, hidden), k.reshape(-1, hidden), v.reshape(-1, hidden)), dim=0)
         if "visual.blocks" in full_hf_name and "qkv" in full_hf_name:
             qkv = reshape_visual_block_qkv(qkv, vision_head_size=self.model_info.get("vision_head_size"))
         self.sync_plan.add(
