@@ -7,8 +7,8 @@ import torch
 from omegaconf import DictConfig
 from PIL import Image
 from verl.utils import tensordict_utils as tu
-from verl.utils.chat_template import apply_chat_template, initialize_system_prompt
 from verl.utils.tokenizer import normalize_token_ids
+from verl.utils.tokenizer.chat_template import apply_chat_template, initialize_system_prompt
 
 from psrl.environments.base import ConversationType, Environment
 from psrl.utils.dataset.utils import as_object_sample
