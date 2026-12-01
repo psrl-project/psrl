@@ -318,7 +318,6 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         self.reward_loop_workers = []
         self.validation_reward_manager = None
         self.validation_reward_loop_workers = []
-        self.env_worker_manager = None
 
         self.reward_gateways: dict[str, ray.actor.ActorHandle] = {}
         self.reward_gateway_urls: dict[str, str] = {}
@@ -1876,13 +1875,6 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         psrl_logger.info(f"Rollout gateway launched at {self.rollout_gateway_url}.")
         psrl_logger.info(f"Session router launched at {self.session_router_url}.")
 
-        # Build env worker pool if enabled.
-        if self.config.psrl.env_worker.enable:
-            from psrl.workers.env_worker import EnvWorkerManager
-
-            self.env_worker_manager = EnvWorkerManager(self.config)
-            psrl_logger.info("Env worker pool built.")
-
         # create agent loop workers
         self.agent_loop_workers = []
         num_agent_workers = self.config.gen_actor_rollout_ref.rollout.agent.num_workers
@@ -3371,9 +3363,6 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             self.elastic_executor = None
         self.stop_global_coordinator()
         self.stop_reward_manager()
-        if self.env_worker_manager is not None:
-            self.env_worker_manager.shutdown()
-            self.env_worker_manager = None
         self.stop_ps_manager()
         self._shutdown_dump_executor()
 
