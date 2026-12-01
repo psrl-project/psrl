@@ -6,13 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import subprocess
-import time
-from pathlib import Path
 
-import aiohttp
-
-from psrl.utils.common.http_utils import find_available_port, get_host_info
 from psrl.workers.elastic.cluster_topology import InstanceStatus
 from psrl.workers.gen.session_scheduler import InstanceCapacity, SessionInfo, ThunderAgentScheduler
 
@@ -81,69 +75,46 @@ class PolicyAuxiliary:
                 ]
                 await self.gateway.request("POST", f"{self.session_url}/control/continue", json=updates)
 
-    async def start_cache_controller(self, model: ModelState) -> str:
+    def _build_lmcache_coordinator_config(self):
+        from omegaconf import OmegaConf
+
+        from psrl.utils.kv_cache.config import LMCacheConfig
+
+        raw = OmegaConf.to_container(self.config.psrl.get("lmcache", OmegaConf.create()), resolve=True) or {}
+        raw["coordinator_host"] = str(self.config.psrl.get("ps_manager_ip", "127.0.0.1"))
+        return LMCacheConfig(**raw)
+
+    async def start_cache_coordinator(self, model: ModelState) -> str:
+        """Start the shared LMCache MP coordinator subprocess before engine init."""
+        from psrl.utils.kv_cache.runtime import start_coordinator
+
         if self.controller is not None:
             if self.controller.poll() is None:
                 return self.controller_url
-            raise RuntimeError("LMCache controller has exited.")
-        _, host = get_host_info()
-        port = find_available_port(self.config.psrl.lmcache.controller_base_port)
-        directory = Path(os.path.expanduser(self.config.psrl.logging_path))
-        directory.mkdir(parents=True, exist_ok=True)
-        log_path = directory / "lmcache_controller.log"
-        with log_path.open("w") as output:
-            self.controller = subprocess.Popen(
-                ["lmcache_controller", "--host", host, "--port", str(port)],
-                stdout=output,
-                stderr=subprocess.STDOUT,
-            )
-        self.controller_url = f"http://{host}:{port}"
-        deadline = time.monotonic() + self.config.psrl.lmcache.controller_health_timeout_s
-        while self.controller.poll() is None and time.monotonic() < deadline:
-            try:
-                await self.gateway.request(
-                    "GET", f"{self.controller_url}/openapi.json", timeout=aiohttp.ClientTimeout(total=2)
-                )
-                return self.controller_url
-            except Exception:
-                await asyncio.sleep(1)
-        await self.close()
-        raise RuntimeError(f"LMCache controller failed to become healthy. See {str(log_path)!r}.")
+            raise RuntimeError("LMCache MP coordinator has exited.")
+        lmcache_cfg = self._build_lmcache_coordinator_config()
+        log_dir = os.path.expanduser(self.config.psrl.logging_path)
+        log_path = os.path.join(log_dir, "lmcache_coordinator.log")
+        self.controller = await start_coordinator(lmcache_cfg, log_path)
+        self.controller_url = f"http://{lmcache_cfg.coordinator_host}:{lmcache_cfg.coordinator_port}"
+        return self.controller_url
 
     async def initialize_cache_peers(self, model: ModelState) -> None:
+        """Verify that node-local LMCache MP servers registered with the coordinator."""
         if not self.controller_url:
-            raise RuntimeError("Start the LMCache controller before initializing peers.")
-        await asyncio.gather(
-            *(
-                replica.server.set_lmcache_controller_url.remote(self.controller_url)
-                for replica in model.replicas.values()
+            raise RuntimeError("Start the LMCache MP coordinator before verifying peers.")
+        payload = await self.gateway.request("GET", f"{self.controller_url}/instances")
+        instances = payload.get("instances", []) if isinstance(payload, dict) else (payload or [])
+        registered = {inst.get("instance_id") for inst in instances if isinstance(inst, dict)}
+        if not registered:
+            raise RuntimeError(
+                "LMCache MP coordinator reports no registered instances. "
+                "Verify that node-local MP servers started cleanly."
             )
-        )
-        registry, zmq_urls = {}, {}
-        for rid, replica in model.replicas.items():
-            name = f"psrl_instance_{replica.replica.replica_rank}"
-            response = await self.gateway.request(
-                "POST", f"{self.controller_url}/query_worker_info", json={"instance_id": name}
-            )
-            infos = sorted(response["worker_infos"], key=lambda info: info.get("worker_id", 0))
-            if not infos:
-                raise RuntimeError(f"LMCache controller has no registered ranks for {name!r}.")
-            registry[name] = [info.get("peer_init_url", "") for info in infos]
-            zmq_urls[rid] = [f"{info.get('ip', '')}:{info.get('port', 0)}" for info in infos]
-        await asyncio.gather(
-            *(
-                replica.server.kv_set_peer_registry.remote(registry, zmq_urls[rid])
-                for rid, replica in model.replicas.items()
-            )
-        )
 
     async def close(self) -> None:
         if self.controller is not None:
-            if self.controller.poll() is None:
-                self.controller.terminate()
-                try:
-                    await asyncio.to_thread(self.controller.wait, timeout=10)
-                except subprocess.TimeoutExpired:
-                    self.controller.kill()
-                    await asyncio.to_thread(self.controller.wait)
+            from psrl.utils.kv_cache.runtime import stop_process
+
+            await asyncio.to_thread(stop_process, self.controller)
             self.controller = None
