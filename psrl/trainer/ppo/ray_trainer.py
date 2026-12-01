@@ -1940,8 +1940,10 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         ray.get(self.ps_manager_handle.set_rollout_coordinator.remote(self.rollout_coordinator))
         # Start the LMCache Controller BEFORE init_model() so that LMCache workers
         # inside EngineCore can register immediately when they start.
-        if self.config.psrl.lmcache.get("enable", False) and self.config.psrl.lmcache.get("enable_p2p", False):
-            ray.get(self.rollout_coordinator.start_lmcache_controller.remote())
+        from psrl.workers.gen.smg_adapter import lmcache_coordinator_required
+
+        if lmcache_coordinator_required(self.config.psrl):
+            ray.get(self.rollout_coordinator.start_lmcache_coordinator.remote())
 
         # Rollout uses separate GPUs, so overlap its model loading with PS and actor initialization.
         rollout_init_executor = ThreadPoolExecutor(max_workers=1)

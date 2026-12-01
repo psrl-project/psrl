@@ -120,7 +120,7 @@ class GlobalCoordinator:
                     "check_should_sync": partial(self.weights.should_sync, model),
                     "check_no_activate_tasks": partial(self.weights.check_idle, model),
                     "check_and_migrate": partial(self.weights.migrate, model),
-                    "start_lmcache_controller": partial(self.auxiliary.start_cache_controller, model),
+                    "start_lmcache_coordinator": partial(self.auxiliary.start_cache_coordinator, model),
                     "init_lmcache_p2p": partial(self.auxiliary.initialize_cache_peers, model),
                 }
             )

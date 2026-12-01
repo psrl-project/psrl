@@ -20,8 +20,8 @@ if [ -z "$LMCACHE_PATH" ]; then
     popd
 fi
 pushd $LMCACHE_PATH
-git checkout v0.4.6
-git apply "${PSRL_PATH}/patch/lm_cache/a7f22be7.patch"
+git checkout v0.5.5
+git apply "${PSRL_PATH}/patch/lm_cache/05a013b2.patch"
 git apply "${PSRL_PATH}/patch/lm_cache/dependencies.patch"
 rm -rf ./*.so ./build
 python -m pip uninstall lmcache -y
