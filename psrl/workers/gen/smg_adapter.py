@@ -1,5 +1,6 @@
 import argparse
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -265,7 +266,6 @@ def build_worker_registration_payload(
     tp_size: int,
     pp_size: int,
     kv_block_size: int | None = None,
-    lmcache_instance_id: str | None = None,
     worker_id: str | None = None,
 ) -> dict[str, Any]:
     if role in ("rollout", "validate"):
@@ -285,10 +285,6 @@ def build_worker_registration_payload(
     # before the first KV event arrives (kv_event_monitor falls back to this).
     if kv_block_size:
         labels["kv_block_size"] = str(kv_block_size)
-    # SMG addresses cross-instance transfers by LMCache instance ID. The source
-    # servicer resolves per-rank peer URLs from its registry.
-    if lmcache_instance_id:
-        labels["lmcache_instance_id"] = lmcache_instance_id
     payload = {
         "url": url,
         "worker_type": "regular",
@@ -349,3 +345,42 @@ def _parse_timestamp(value):
         except ValueError:
             pass
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+@dataclass(frozen=True)
+class LMCacheEventFlags:
+    """Resolved off-GPU LMCache event-reporting flags for one rollout."""
+
+    kv_events: bool
+    coordinator_reporting: bool
+
+
+def resolve_lmcache_event_flags(psrl_config: Any) -> LMCacheEventFlags:
+    """Resolve the LMCache off-GPU event-reporting flags for one rollout."""
+    if not cfg_get(psrl_config, "lmcache.enable", False):
+        return LMCacheEventFlags(kv_events=False, coordinator_reporting=False)
+
+    cache_aware = is_cache_aware_method(
+        str(cfg_get(psrl_config, "rollout_coordination.routing_strategy.method", "request_num_balance"))
+    )
+    weight = float(
+        cfg_get(
+            psrl_config,
+            "rollout_coordination.routing_strategy.cache_aware_policy.lmcache_overlap_weight",
+            0.0,
+        )
+    )
+    kv_events = bool(cfg_get(psrl_config, "lmcache.enable_kv_events", False) or (cache_aware and weight > 0.0))
+    return LMCacheEventFlags(
+        kv_events=kv_events,
+        coordinator_reporting=bool(cfg_get(psrl_config, "lmcache.coordinator_event_reporting", False) or kv_events),
+    )
+
+
+def lmcache_coordinator_required(psrl_config: Any) -> bool:
+    """Return whether an LMCache MP coordinator process must run for this rollout."""
+    if not cfg_get(psrl_config, "lmcache.enable", False):
+        return False
+    if cfg_get(psrl_config, "lmcache.enable_p2p", False):
+        return True
+    return resolve_lmcache_event_flags(psrl_config).coordinator_reporting
