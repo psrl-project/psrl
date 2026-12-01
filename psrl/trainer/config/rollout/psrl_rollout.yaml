@@ -150,6 +150,16 @@ agent:
     name: null
 
   # Maximum number of retries for each trajectory in case of failures.
+  sandbox:
+    _target_: psrl.sandbox.config.SandboxManagerConfig
+    _recursive_: false
+    default_backend: p3b
+    backends:
+      p3b:
+        _target_: psrl.sandbox.backends.P3bBackend
+        endpoint: ${oc.env:PSRL_P3B_ENDPOINT,p3b-control:9000}
+        resource_class: rollout
+
   retry_limit: 1
 
   # Whether to raise error in agent loop.
