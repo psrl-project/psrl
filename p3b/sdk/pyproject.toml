@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sandboxd"
+version = "0.1.0"
+description = "High-performance gRPC Python SDK for the sandboxd sandbox service"
+requires-python = ">=3.10"
+dependencies = [
+    "grpcio>=1.60.0",
+    "protobuf>=5.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sandboxd*"]

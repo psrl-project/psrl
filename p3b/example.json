@@ -1,0 +1,17 @@
+{
+  "listen": "unix:///run/sandboxd.sock",
+  "node_id": "node-a",
+  "timing": { "node_ttl_s": 120, "rpc_timeout_s": 60 },
+  "fleet":  { "memory_mb": 32000, "cpu_millis": 16000, "disk_mb": 200000 },
+  "node":   { "memory_mb": 32000, "cpu_millis": 16000, "disk_mb": 200000,
+              "gpu_indices": [], "local_cpu_ceiling": 0.95, "local_mem_ceiling": 0.9 },
+  "classes": {
+    "rollout": { "guaranteed_share": 0.7 },
+    "grader":  { "guaranteed_share": 0.2 },
+    "prepare": { "guaranteed_share": 0.1 }
+  },
+  "backends": [
+    { "type": "docker", "mode": "direct", "socket": "/var/run/docker.sock", "api_version": "v1.40" }
+  ],
+  "default_backend": "docker"
+}
