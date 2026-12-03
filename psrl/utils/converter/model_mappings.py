@@ -965,3 +965,16 @@ def create_parameter_mapping(model_class: type | str, config) -> ParameterMappin
 
 # Global registry instance
 model_registry = ModelRegistry()
+
+
+def get_module_parallel_size(module: object | None, attr_name: str) -> int:
+    """Return a vLLM module's parallel size (`tp_size` or `ep_size`), or 1 when unsharded."""
+    if module is None:
+        return 1
+    size = getattr(module, attr_name, None)
+    if size is not None:
+        return int(size)
+    moe_config = getattr(module, "moe_config", None)
+    moe_parallel_config = getattr(moe_config, "moe_parallel_config", None)
+    size = getattr(moe_parallel_config, attr_name, None)
+    return 1 if size is None else int(size)

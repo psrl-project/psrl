@@ -1,0 +1,62 @@
+diff --git a/vllm/compilation/cuda_graph.py b/vllm/compilation/cuda_graph.py
+--- a/vllm/compilation/cuda_graph.py
++++ b/vllm/compilation/cuda_graph.py
+@@ -293,7 +293,7 @@
+                     # therefore, we only run gc for the first graph,
+                     # and disable gc for the rest of the graphs.
+                     stack.enter_context(
+-                        patch("gc.collect", lambda *args, **kwargs: None)
++                        patch("gc.collect", lambda *args, **kwargs: 0)
+                     )
+                     stack.enter_context(
+                         patch(
+diff --git a/vllm/v1/metrics/stats.py b/vllm/v1/metrics/stats.py
+--- a/vllm/v1/metrics/stats.py
++++ b/vllm/v1/metrics/stats.py
+@@ -212,6 +212,19 @@
+     cudagraph_stats: CUDAGraphStat | None = None
+ 
+     perf_stats: PerfStats | None = None
++
++    # PSRL additions. These ride inside `EngineCoreOutputs` (a msgspec.Struct)
++    # from the EngineCore process to the API-server process, so they must be
++    # declared on the class rather than attached dynamically.
++    req_id_to_prompt_token_num: dict[str, int] | None = None
++    """Per-request prompt token counts, used for DP load balancing."""
++    req_id_to_response_token_num: dict[str, int] | None = None
++    """Per-request generated token counts, used for DP load balancing."""
++    req_id_in_waiting: list[str] = field(default_factory=list)
++    """Request IDs waiting in the scheduler queue, used for elastic monitoring."""
++    preemption_req_ids: list[str] = field(default_factory=list)
++    """Request IDs preempted while the waiting queue exceeded the configured
++    threshold, forwarded to an external gateway for global re-scheduling."""
+ 
+ 
+ @dataclass
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -1470,6 +1470,23 @@
+                 # Replace the existing block IDs with the new ones.
+                 req_state.block_ids = new_block_ids
+ 
++            # Resync cached block IDs to the block-table row capacity when a
++            # sync KV-load rollback truncates num_computed_tokens without going
++            # through the resumed_from_preemption replace path. Keep in sync
++            # with the v2 clamp in
++            # `patch/vllm/vllm_plugin/vllm_patches/patches/block_table.py`.
++            block_tables = self.input_batch.block_table.block_tables
++            if len(req_state.block_ids) == len(block_tables):
++                for group_block_ids, block_table in zip(
++                    req_state.block_ids, block_tables
++                ):
++                    capacity = (
++                        block_table.max_num_blocks_per_req
++                        // block_table.blocks_per_kv_block
++                    )
++                    if len(group_block_ids) > capacity:
++                        del group_block_ids[capacity:]
++
+             if req_index is None:
+                 # The request is not in the persistent batch.
+                 # The request was either preempted and resumed later, or was not
