@@ -16,4 +16,4 @@ Let's fill this blanket page with a static page. At this stage we just ensure we
 3. For the segments in the process bar, use different color representing running on different rollout node. A trajectory could be moved from on node to another, therefore it's possbile the segments in a process bar change color in times.
 4. For each trajectory we would also provide a side window on the right side showing its details. a typicall trajectory is consists of multiple turns. each turn include four parts, internal reasoning, explain of thought, command, and result. But we only provide such details on the current turn, past turns is only a segment on the process bar.
 
-Please don't add other components I didn't ask, and a lower priority request would be, if possible make that page looks cool.
+Please don't add other components I didn't ask. Please keep thing as simple as we can. We shouldn't waste our effort in the fancy appearance, you know the best professors in CSAIL at MIT, they all have extremely simple personal pages.

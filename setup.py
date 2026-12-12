@@ -7,6 +7,7 @@ setup(
     packages=find_packages(where="."),
     package_data={
         "psrl": [
+            "dashboard/*.html",
             "trainer/config/*.yaml",
             "trainer/config/**/*.yaml",
             "eval/config/*.yaml",

@@ -1,5 +1,6 @@
 import logging
 import os
+from pathlib import Path
 
 import ray
 from aiohttp import web
@@ -8,14 +9,11 @@ psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "INFO"))
 
 
-async def index(request: web.Request) -> web.Response:
+async def index(request: web.Request) -> web.FileResponse:
     """
     Serve the dashboard page.
     """
-    return web.Response(
-        text="<!doctype html><html><body>hello world</body></html>",
-        content_type="text/html",
-    )
+    return web.FileResponse(Path(__file__).with_name("index.html"))
 
 
 @ray.remote(num_cpus=0)

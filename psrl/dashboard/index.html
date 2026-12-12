@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PSRL trajectories</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 24px; background: white; color: #111; }
+    button { font: inherit; color: inherit; }
+    h1 { margin: 0 0 8px; font-size: 1.8rem; }
+    h2 { margin: 0; font-size: 1.2rem; }
+    h3 { margin: 0 0 8px; font-size: 1rem; }
+    p { line-height: 1.5; }
+    .workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 34%); gap: 24px; }
+    .overview { min-width: 0; }
+    .overview-heading { display: flex; flex-wrap: wrap; justify-content: space-between;
+      align-items: center; gap: 12px; margin-bottom: 16px; }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; }
+    .node-key { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
+    .swatch { width: 10px; height: 10px; background: var(--node); }
+    .axis { display: flex; justify-content: space-between; padding: 0 8px 8px; font: 12px monospace; }
+    .trajectory { display: block; width: 100%; padding: 12px 8px; text-align: left;
+      background: white; border: 0; border-top: 1px solid #ccc; cursor: pointer; }
+    .trajectory:hover, .trajectory[aria-pressed="true"] { background: #f0f0f0; }
+    .trajectory:focus-visible { outline: 2px solid #111; outline-offset: -2px; }
+    .row-top, .row-bottom { display: flex; justify-content: space-between; gap: 12px; }
+    .task { display: flex; flex-wrap: wrap; gap: 8px; }
+    .trajectory-id { font-family: monospace; }
+    .elapsed { font-family: monospace; white-space: nowrap; }
+    .track { position: relative; height: 24px; margin: 10px 0; background: #e8e8e8; overflow: hidden; }
+    .segment { position: absolute; top: 0; bottom: 0; min-width: 2px; border-right: 1px solid white;
+      background: var(--node); color: white; display: flex; align-items: center;
+      justify-content: center; font: 11px monospace; overflow: hidden; }
+    .segment.current { outline: 2px solid #111; outline-offset: -2px; }
+    .row-bottom { font-size: 14px; }
+    .timeline-note { margin: 12px 0; font-size: 14px; line-height: 1.5; }
+    .detail { border-left: 1px solid #ccc; padding-left: 24px; min-width: 0; }
+    .detail-header { border-bottom: 1px solid #ccc; padding-bottom: 12px; }
+    .detail-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .detail-status { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .detail-section { margin: 20px 0; }
+    .detail-section p { margin: 0; white-space: pre-wrap; }
+    pre { margin: 0; padding: 8px; background: #f5f5f5; white-space: pre-wrap;
+      overflow-wrap: anywhere; font: 13px/1.5 monospace; }
+    @media (max-width: 760px) {
+      .workspace { grid-template-columns: minmax(0, 1fr); }
+      .detail { border-left: 0; border-top: 1px solid #ccc; padding: 16px 0 0; }
+    }
+  </style>
+</head>
+<body>
+    <h1>PSRL trajectories</h1>
+    <p>Static sample data. Select a trajectory to view its current turn.</p>
+    <main class="workspace">
+      <section class="overview" aria-labelledby="trajectories-heading">
+        <div class="overview-heading">
+          <h2 id="trajectories-heading">Running trajectories</h2>
+          <div class="legend" id="legend" aria-label="Rollout node colors"></div>
+        </div>
+        <div class="axis" aria-label="Elapsed time from trajectory start, zero to thirty minutes">
+          <span>0m</span><span>5m</span><span>10m</span><span>15m</span><span>20m</span><span>25m</span><span>30m</span>
+        </div>
+        <div id="trajectories"></div>
+        <div class="timeline-note">Each segment is one inference turn. Color identifies its rollout node.<br>
+          Empty space is time outside inference. Every track spans 30 minutes.</div>
+      </section>
+      <aside class="detail" id="trajectory-detail" aria-labelledby="detail-id">
+        <div class="detail-header">
+          <h2>Current turn</h2>
+          <p class="detail-title"><strong id="detail-id"></strong><span id="detail-turn"></span></p>
+          <p id="detail-task"></p>
+          <div class="detail-status"><span class="node-key" id="detail-node"></span><span id="detail-phase"></span></div>
+        </div>
+        <div class="detail-content" aria-live="polite" aria-atomic="true">
+          <section class="detail-section">
+            <h3>Internal reasoning</h3>
+            <p id="reasoning"></p>
+          </section>
+          <section class="detail-section">
+            <h3>Explanation of thought</h3>
+            <p id="explanation"></p>
+          </section>
+          <section class="detail-section">
+            <h3>Command</h3>
+            <pre id="command"></pre>
+          </section>
+          <section class="detail-section">
+            <h3>Result</h3>
+            <pre id="result"></pre>
+          </section>
+        </div>
+      </aside>
+    </main>
+  <script>
+    const windowMinutes = 30;
+    const nodes = [
+      { name: "Node 01", color: "#28754a" },
+      { name: "Node 02", color: "#7250a0" },
+      { name: "Node 03", color: "#246b9b" },
+      { name: "Node 04", color: "#a35d1f" },
+    ];
+    const trajectories = [
+      {
+        id: "TRJ-0842", task: "Fix timezone-aware datetime parsing", phase: "Executing command", elapsed: 18.7,
+        turns: [
+          { start: 0, end: 2.2, node: 0 }, { start: 2.6, end: 5.4, node: 0 },
+          { start: 6.2, end: 8.8, node: 1 }, { start: 9.4, end: 12.7, node: 1 },
+          { start: 13.3, end: 15.7, node: 2 }, { start: 16.3, end: 18.1, node: 2 },
+        ],
+        current: {
+          reasoning: "The parser now preserves the UTC offset. Check the regression case together with the existing datetime tests before making another edit.",
+          explanation: "I’m running the focused tests to check timezone offsets and confirm that naive datetime parsing still works.",
+          command: "$ python -m pytest tests/test_datetime.py -k 'timezone or offset' -v",
+          result: "collected 24 items / 18 deselected\n\ntest_utc_offset           PASSED\ntest_negative_offset      PASSED\ntest_naive_datetime       PASSED\ntest_roundtrip_offset     running…",
+        },
+      },
+      {
+        id: "TRJ-0843", task: "Resolve a symbolic algebra problem", phase: "Generating", elapsed: 6.4,
+        turns: [
+          { start: 0, end: 1.5, node: 1 }, { start: 1.9, end: 3.8, node: 1 },
+          { start: 4.3, end: 6.4, node: 3 },
+        ],
+        current: {
+          reasoning: "Substitute the candidate roots into the original expression and check the denominator restrictions.",
+          explanation: "I’ll verify the candidate solutions against the original equation.",
+          command: "Not issued. The model is generating this turn.",
+          result: "Waiting for the current model response…",
+        },
+      },
+      {
+        id: "TRJ-0844", task: "Trace a missing cache invalidation", phase: "Executing command", elapsed: 24.2,
+        turns: [
+          { start: 0, end: 2.9, node: 2 }, { start: 3.5, end: 6.1, node: 2 },
+          { start: 6.8, end: 9.6, node: 0 }, { start: 10.2, end: 12.6, node: 0 },
+          { start: 13.1, end: 15.8, node: 3 }, { start: 16.6, end: 19.5, node: 3 },
+          { start: 20.1, end: 21.8, node: 1 }, { start: 22.5, end: 23.8, node: 1 },
+        ],
+        current: {
+          reasoning: "The update handler changes the record but leaves the cached lookup intact. Check which invalidation hooks are registered.",
+          explanation: "I’m locating the cache hooks used by the update path.",
+          command: "$ rg -n 'invalidate|cache_key|on_update' src/",
+          result: "src/cache.py:42: def invalidate(key):\nsrc/models.py:108: cache_key = record.id\nSearching remaining files…",
+        },
+      },
+      {
+        id: "TRJ-0845", task: "Inspect a CSV import edge case", phase: "Generating", elapsed: 11.5,
+        turns: [
+          { start: 0, end: 2.3, node: 3 }, { start: 2.9, end: 5.8, node: 3 },
+          { start: 6.5, end: 8.6, node: 2 }, { start: 9.1, end: 11.5, node: 2 },
+        ],
+        current: {
+          reasoning: "The fixture contains a quoted newline. The importer should treat it as part of the field rather than a new record.",
+          explanation: "I’ll add a focused case for a field containing a newline.",
+          command: "Not issued. The model is generating this turn.",
+          result: "Waiting for the current model response…",
+        },
+      },
+      {
+        id: "TRJ-0846", task: "Repair nested configuration merging", phase: "Executing command", elapsed: 15.3,
+        turns: [
+          { start: 0, end: 2.6, node: 0 }, { start: 3.1, end: 5.2, node: 1 },
+          { start: 5.9, end: 8.7, node: 1 }, { start: 9.2, end: 11.5, node: 0 },
+          { start: 12.1, end: 14.8, node: 0 },
+        ],
+        current: {
+          reasoning: "The nested override should preserve sibling values. Run the configuration tests against the recursive merge change.",
+          explanation: "I’m checking nested overrides and empty mapping behavior.",
+          command: "$ python -m pytest tests/test_config.py -v",
+          result: "test_nested_override      PASSED\ntest_preserve_siblings    PASSED\ntest_empty_mapping        running…",
+        },
+      },
+      {
+        id: "TRJ-0847", task: "Investigate a tensor shape mismatch", phase: "Generating", elapsed: 3.6,
+        turns: [{ start: 0, end: 1.5, node: 2 }, { start: 2.0, end: 3.6, node: 2 }],
+        current: {
+          reasoning: "The batch dimension is present twice at the projection boundary. Inspect the reshape before changing the layer dimensions.",
+          explanation: "I’ll compare the input and projection shapes to locate the extra dimension.",
+          command: "Not issued. The model is generating this turn.",
+          result: "Waiting for the current model response…",
+        },
+      },
+    ];
+
+    const legend = document.getElementById("legend");
+    nodes.forEach((node) => {
+      const key = document.createElement("span");
+      key.className = "node-key";
+      key.style.setProperty("--node", node.color);
+      const swatch = document.createElement("i");
+      swatch.className = "swatch";
+      key.append(swatch, document.createTextNode(node.name));
+      legend.append(key);
+    });
+
+    const list = document.getElementById("trajectories");
+    const formatElapsed = (minutes) => {
+      const seconds = Math.round(minutes * 60);
+      return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+    };
+
+    function selectTrajectory(trajectory) {
+      list.querySelectorAll("button").forEach((row) => {
+        row.setAttribute("aria-pressed", String(row.dataset.id === trajectory.id));
+      });
+      const node = nodes[trajectory.turns.at(-1).node];
+      document.getElementById("detail-id").textContent = trajectory.id;
+      document.getElementById("detail-turn").textContent = `TURN ${String(trajectory.turns.length).padStart(2, "0")}`;
+      document.getElementById("detail-task").textContent = trajectory.task;
+      document.getElementById("detail-phase").textContent = trajectory.phase;
+      const nodeLabel = document.getElementById("detail-node");
+      nodeLabel.style.setProperty("--node", node.color);
+      const swatch = document.createElement("i");
+      swatch.className = "swatch";
+      nodeLabel.replaceChildren(swatch, document.createTextNode(node.name));
+      Object.entries(trajectory.current).forEach(([key, value]) => {
+        document.getElementById(key).textContent = value;
+      });
+    }
+
+    trajectories.forEach((trajectory) => {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "trajectory";
+      row.dataset.id = trajectory.id;
+      row.setAttribute("aria-controls", "trajectory-detail");
+      row.setAttribute("aria-pressed", "false");
+      row.innerHTML = `
+        <div class="row-top">
+          <div class="task"><span class="trajectory-id"></span><span class="task-name"></span></div>
+          <span class="elapsed"></span>
+        </div>
+        <div class="track" role="img"></div>
+        <div class="row-bottom">
+          <span class="phase"></span>
+          <span class="row-node"></span>
+        </div>`;
+      const currentNode = nodes[trajectory.turns.at(-1).node];
+      row.style.setProperty("--node", currentNode.color);
+      row.querySelector(".trajectory-id").textContent = trajectory.id;
+      row.querySelector(".task-name").textContent = trajectory.task;
+      row.querySelector(".elapsed").textContent = formatElapsed(trajectory.elapsed);
+      row.querySelector(".phase").textContent = trajectory.phase;
+      row.querySelector(".row-node").textContent = `Turn ${trajectory.turns.length} · ${currentNode.name}`;
+      const track = row.querySelector(".track");
+      track.setAttribute("aria-label", `${formatElapsed(trajectory.elapsed)} elapsed in a 30-minute window. ` +
+        trajectory.turns.map((turn, index) => `Turn ${index + 1}: ${nodes[turn.node].name}`).join(". "));
+      trajectory.turns.forEach((turn, index) => {
+        const segment = document.createElement("span");
+        const isCurrent = index === trajectory.turns.length - 1;
+        segment.className = `segment${isCurrent ? " current" : ""}`;
+        segment.style.left = `${turn.start / windowMinutes * 100}%`;
+        segment.style.width = `${(turn.end - turn.start) / windowMinutes * 100}%`;
+        segment.style.setProperty("--node", nodes[turn.node].color);
+        segment.textContent = String(index + 1).padStart(2, "0");
+        segment.title = `Turn ${index + 1} · ${nodes[turn.node].name} · ` +
+          `${formatElapsed(turn.start)}–${formatElapsed(turn.end)}`;
+        segment.setAttribute("aria-hidden", "true");
+        track.append(segment);
+      });
+      row.addEventListener("click", () => selectTrajectory(trajectory));
+      list.append(row);
+    });
+    selectTrajectory(trajectories[0]);
+  </script>
+</body>
+</html>
