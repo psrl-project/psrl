@@ -11,6 +11,7 @@
     h1 { margin: 0 0 8px; font-size: 1.8rem; }
     h2 { margin: 0; font-size: 1.2rem; }
     h3 { margin: 0 0 8px; font-size: 1rem; }
+    #detail-id { overflow-wrap: anywhere; }
     p { line-height: 1.5; }
     .workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 34%); gap: 24px; }
     .overview { min-width: 0; }
@@ -25,7 +26,7 @@
     .trajectory:hover, .trajectory[aria-pressed="true"] { background: #f0f0f0; }
     .trajectory:focus-visible { outline: 2px solid #111; outline-offset: -2px; }
     .row-top, .row-bottom { display: flex; justify-content: space-between; gap: 12px; }
-    .trajectory-id { font-family: monospace; }
+    .trajectory-id { font-family: monospace; overflow-wrap: anywhere; }
     .elapsed { font-family: monospace; white-space: nowrap; }
     .track { position: relative; height: 24px; margin: 10px 0; background: #e8e8e8; overflow: hidden; }
     .segment { position: absolute; top: 0; bottom: 0; min-width: 2px; border-right: 1px solid white;
@@ -50,21 +51,21 @@
 </head>
 <body>
     <h1>PSRL trajectories</h1>
-    <p>Static sample data. Select a trajectory to view its current turn.</p>
+    <p id="refresh-status" role="status">Waiting for rollout workers…</p>
     <main class="workspace">
       <section class="overview" aria-labelledby="trajectories-heading">
         <div class="overview-heading">
           <h2 id="trajectories-heading">Running trajectories</h2>
-          <div class="legend" id="legend" aria-label="Rollout node colors"></div>
+          <div class="legend" id="legend" aria-label="Rollout instance colors"></div>
         </div>
-        <div class="axis" aria-label="Elapsed time from trajectory start, zero to thirty minutes">
+        <div class="axis" aria-label="Minutes within the displayed thirty-minute window">
           <span>0m</span><span>5m</span><span>10m</span><span>15m</span><span>20m</span><span>25m</span><span>30m</span>
         </div>
         <div id="trajectories"></div>
-        <div class="timeline-note">Each segment is one inference turn. Color identifies its rollout node.<br>
-          Empty space is time outside inference. Every track spans 30 minutes.</div>
+        <div class="timeline-note">Each segment is one inference turn. Color identifies its rollout instance.<br>
+          Each track spans 30 minutes. Older trajectories show their latest 30 minutes.</div>
       </section>
-      <aside class="detail" id="trajectory-detail" aria-labelledby="detail-id">
+      <aside class="detail" id="trajectory-detail" aria-labelledby="detail-id" hidden>
         <div class="detail-header">
           <h2>Current turn</h2>
           <p class="detail-title"><strong id="detail-id"></strong><span id="detail-turn"></span></p>
@@ -84,152 +85,171 @@
       </aside>
     </main>
   <script>
-    const windowMinutes = 30;
-    const nodes = [
-      { name: "Node 01", color: "#28754a" },
-      { name: "Node 02", color: "#7250a0" },
-      { name: "Node 03", color: "#246b9b" },
-      { name: "Node 04", color: "#a35d1f" },
-    ];
-    const trajectories = [
-      {
-        id: "TRJ-0842", phase: "Executing command", elapsed: 18.7,
-        trajectory_id: "842",
-        initial_prompt: "Fix timezone-aware datetime parsing.\n\nUTC offsets must be preserved when parsing a datetime string. Naive datetime strings must continue to work. Add regression tests for positive and negative offsets, and run the focused datetime tests before submitting the patch.",
-        turns: [
-          { start: 0, end: 2.2, node: 0 }, { start: 2.6, end: 5.4, node: 0 },
-          { start: 6.2, end: 8.8, node: 1 }, { start: 9.4, end: 12.7, node: 1 },
-          { start: 13.3, end: 15.7, node: 2 }, { start: 16.3, end: 18.1, node: 2 },
-        ],
-        latest_output: "The parser now preserves the UTC offset. I’ll run the focused regression tests.\n\n```bash\npython -m pytest tests/test_datetime.py -k 'timezone or offset' -v\n```",
-      },
-      {
-        id: "TRJ-0843", phase: "Generating", elapsed: 6.4,
-        initial_prompt: "Solve the rational equation, check denominator restrictions, and verify each candidate root.",
-        turns: [
-          { start: 0, end: 1.5, node: 1 }, { start: 1.9, end: 3.8, node: 1 },
-          { start: 4.3, end: 6.4, node: 3 },
-        ],
-        latest_output: null,
-      },
-      {
-        id: "TRJ-0844", phase: "Executing command", elapsed: 24.2,
-        initial_prompt: "Find why updating a record leaves a stale cached lookup. Fix invalidation and add a regression test.",
-        turns: [
-          { start: 0, end: 2.9, node: 2 }, { start: 3.5, end: 6.1, node: 2 },
-          { start: 6.8, end: 9.6, node: 0 }, { start: 10.2, end: 12.6, node: 0 },
-          { start: 13.1, end: 15.8, node: 3 }, { start: 16.6, end: 19.5, node: 3 },
-          { start: 20.1, end: 21.8, node: 1 }, { start: 22.5, end: 23.8, node: 1 },
-        ],
-        latest_output: "I’ll locate the cache hooks used by the update path.\n\n```bash\nrg -n 'invalidate|cache_key|on_update' src/\n```",
-      },
-      {
-        id: "TRJ-0845", phase: "Generating", elapsed: 11.5,
-        initial_prompt: "Make the CSV importer correctly handle quoted fields containing newlines.",
-        turns: [
-          { start: 0, end: 2.3, node: 3 }, { start: 2.9, end: 5.8, node: 3 },
-          { start: 6.5, end: 8.6, node: 2 }, { start: 9.1, end: 11.5, node: 2 },
-        ],
-        latest_output: null,
-      },
-      {
-        id: "TRJ-0846", phase: "Executing command", elapsed: 15.3,
-        initial_prompt: "Fix recursive configuration merging so nested overrides preserve sibling values.",
-        turns: [
-          { start: 0, end: 2.6, node: 0 }, { start: 3.1, end: 5.2, node: 1 },
-          { start: 5.9, end: 8.7, node: 1 }, { start: 9.2, end: 11.5, node: 0 },
-          { start: 12.1, end: 14.8, node: 0 },
-        ],
-        latest_output: "I’ll check nested overrides and empty mapping behavior.\n\n```bash\npython -m pytest tests/test_config.py -v\n```",
-      },
-      {
-        id: "TRJ-0847", phase: "Generating", elapsed: 3.6,
-        initial_prompt: "Find the extra batch dimension at the projection boundary and correct the tensor reshape.",
-        turns: [{ start: 0, end: 1.5, node: 2 }, { start: 2.0, end: 3.6, node: 2 }],
-        latest_output: null,
-      },
-    ];
-
-    const legend = document.getElementById("legend");
-    nodes.forEach((node) => {
-      const key = document.createElement("span");
-      key.className = "node-key";
-      key.style.setProperty("--node", node.color);
-      const swatch = document.createElement("i");
-      swatch.className = "swatch";
-      key.append(swatch, document.createTextNode(node.name));
-      legend.append(key);
-    });
-
+    const windowSeconds = 30 * 60;
+    const refreshInterval = 3000;
+    const nodes = new Map();
+    const unknownNode = { name: "Instance not reported", color: "#666" };
     const list = document.getElementById("trajectories");
-    const formatElapsed = (minutes) => {
-      const seconds = Math.round(minutes * 60);
-      return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-    };
+    const legend = document.getElementById("legend");
+    const detail = document.getElementById("trajectory-detail");
+    const status = document.getElementById("refresh-status");
+    let trajectories = [];
+    let selectedKey = null;
+    let refreshing = false;
 
-    function selectTrajectory(trajectory) {
-      list.querySelectorAll("button").forEach((row) => {
-        row.setAttribute("aria-pressed", String(row.dataset.id === trajectory.id));
-      });
-      const node = nodes[trajectory.turns.at(-1).node];
-      document.getElementById("detail-id").textContent = trajectory.id;
-      document.getElementById("trajectory-id-row").hidden = trajectory.trajectory_id == null;
-      document.getElementById("trajectory-id").textContent = trajectory.trajectory_id ?? "";
-      document.getElementById("detail-turn").textContent = `TURN ${String(trajectory.turns.length).padStart(2, "0")}`;
-      document.getElementById("initial-prompt").textContent = trajectory.initial_prompt;
-      document.getElementById("detail-phase").textContent = trajectory.phase;
-      const nodeLabel = document.getElementById("detail-node");
-      nodeLabel.style.setProperty("--node", node.color);
-      const swatch = document.createElement("i");
-      swatch.className = "swatch";
-      nodeLabel.replaceChildren(swatch, document.createTextNode(node.name));
-      document.getElementById("latest-output").textContent =
-        trajectory.latest_output ?? "Waiting for the current model response…";
+    function trajectoryKey(trajectory) {
+      return JSON.stringify([trajectory.worker_index, trajectory.request_id, trajectory.started_at]);
     }
 
-    trajectories.forEach((trajectory) => {
-      const row = document.createElement("button");
-      row.type = "button";
-      row.className = "trajectory";
-      row.dataset.id = trajectory.id;
-      row.setAttribute("aria-controls", "trajectory-detail");
-      row.setAttribute("aria-pressed", "false");
-      row.innerHTML = `
-        <div class="row-top">
-          <span class="trajectory-id"></span>
-          <span class="elapsed"></span>
-        </div>
-        <div class="track" role="img"></div>
-        <div class="row-bottom">
-          <span class="phase"></span>
-          <span class="row-node"></span>
-        </div>`;
-      const currentNode = nodes[trajectory.turns.at(-1).node];
-      row.style.setProperty("--node", currentNode.color);
-      row.querySelector(".trajectory-id").textContent = trajectory.id;
-      row.querySelector(".elapsed").textContent = formatElapsed(trajectory.elapsed);
-      row.querySelector(".phase").textContent = trajectory.phase;
-      row.querySelector(".row-node").textContent = `Turn ${trajectory.turns.length} · ${currentNode.name}`;
-      const track = row.querySelector(".track");
-      track.setAttribute("aria-label", `${formatElapsed(trajectory.elapsed)} elapsed in a 30-minute window. ` +
-        trajectory.turns.map((turn, index) => `Turn ${index + 1}: ${nodes[turn.node].name}`).join(". "));
-      trajectory.turns.forEach((turn, index) => {
-        const segment = document.createElement("span");
-        const isCurrent = index === trajectory.turns.length - 1;
-        segment.className = `segment${isCurrent ? " current" : ""}`;
-        segment.style.left = `${turn.start / windowMinutes * 100}%`;
-        segment.style.width = `${(turn.end - turn.start) / windowMinutes * 100}%`;
-        segment.style.setProperty("--node", nodes[turn.node].color);
-        segment.textContent = String(index + 1).padStart(2, "0");
-        segment.title = `Turn ${index + 1} · ${nodes[turn.node].name} · ` +
-          `${formatElapsed(turn.start)}–${formatElapsed(turn.end)}`;
-        segment.setAttribute("aria-hidden", "true");
-        track.append(segment);
+    function nodeFor(instance) {
+      if (instance == null) return unknownNode;
+      const key = JSON.stringify(instance);
+      if (!nodes.has(key)) {
+        const hue = (nodes.size * 137.508) % 360;
+        nodes.set(key, { name: `${instance[0]} / DP ${instance[1]}`, color: `hsl(${hue.toFixed(3)}, 55%, 32%)` });
+      }
+      return nodes.get(key);
+    }
+
+    function nodeLabel(node) {
+      const label = document.createElement("span");
+      label.className = "node-key";
+      label.style.setProperty("--node", node.color);
+      const swatch = document.createElement("i");
+      swatch.className = "swatch";
+      label.append(swatch, document.createTextNode(node.name));
+      return label;
+    }
+
+    function formatElapsed(seconds) {
+      const elapsed = Math.max(0, Math.floor(seconds));
+      return `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`;
+    }
+
+    function phase(trajectory) {
+      const turn = trajectory.turns.at(-1);
+      if (turn == null) return "Starting rollout";
+      return turn.ended_at == null ? "Generating" : "Between model calls";
+    }
+
+    function selectTrajectory(trajectory) {
+      const key = trajectoryKey(trajectory);
+      const changed = key !== selectedKey;
+      selectedKey = key;
+      list.querySelectorAll("button").forEach((row) => {
+        row.setAttribute("aria-pressed", String(row.dataset.id === key));
       });
-      row.addEventListener("click", () => selectTrajectory(trajectory));
-      list.append(row);
-    });
-    selectTrajectory(trajectories[0]);
+      const turn = trajectory.turns.at(-1);
+      const trajectoryId = turn?.trajectory_id ?? trajectory.trajectory_id;
+      detail.hidden = false;
+      if (changed) detail.querySelector("details").open = false;
+      document.getElementById("detail-id").textContent = `Request ${trajectory.request_id}`;
+      document.getElementById("trajectory-id-row").hidden = trajectoryId == null;
+      document.getElementById("trajectory-id").textContent = trajectoryId ?? "";
+      document.getElementById("detail-turn").textContent = `Turn ${trajectory.turns.length}`;
+      document.getElementById("initial-prompt").textContent = trajectory.initial_prompt ?? "Prompt not available.";
+      document.getElementById("detail-phase").textContent = phase(trajectory);
+      document.getElementById("detail-node").replaceChildren(nodeLabel(nodeFor(turn?.rollout_instance_id)));
+      document.getElementById("latest-output").textContent = trajectory.latest_output ??
+        (turn?.ended_at == null ? "Waiting for the model response…" : "Model output not available.");
+    }
+
+    function renderSnapshot(snapshot) {
+      const focusedKey = document.activeElement?.classList.contains("trajectory")
+        ? document.activeElement.dataset.id : null;
+      trajectories = snapshot.trajectories;
+      list.replaceChildren();
+      legend.replaceChildren();
+      const visibleNodes = new Map();
+      const sampledAt = snapshot.sampled_at;
+      trajectories.forEach((trajectory) => {
+        const key = trajectoryKey(trajectory);
+        const elapsed = Math.max(0, sampledAt - trajectory.started_at);
+        const windowStart = Math.max(0, elapsed - windowSeconds);
+        const currentNode = nodeFor(trajectory.turns.at(-1)?.rollout_instance_id);
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "trajectory";
+        row.dataset.id = key;
+        row.setAttribute("aria-controls", "trajectory-detail");
+        row.setAttribute("aria-pressed", "false");
+        row.innerHTML = `
+          <div class="row-top">
+            <span class="trajectory-id"></span><span class="elapsed"></span>
+          </div>
+          <div class="track" role="img"></div>
+          <div class="row-bottom"><span class="phase"></span><span class="row-node"></span></div>`;
+        row.querySelector(".trajectory-id").textContent = `Request ${trajectory.request_id}`;
+        row.querySelector(".elapsed").textContent = formatElapsed(elapsed);
+        row.querySelector(".phase").textContent = phase(trajectory);
+        row.querySelector(".row-node").textContent = `Turn ${trajectory.turns.length} · ${currentNode.name}`;
+        const track = row.querySelector(".track");
+        track.setAttribute("aria-label", `${formatElapsed(elapsed)} elapsed. ` +
+          `Window starts at ${formatElapsed(windowStart)}. ` + trajectory.turns.map((turn, index) =>
+            `Turn ${index + 1}: ${nodeFor(turn.rollout_instance_id).name}`).join(". "));
+        trajectory.turns.forEach((turn, index) => {
+          const node = nodeFor(turn.rollout_instance_id);
+          visibleNodes.set(node.name, node);
+          const start = turn.started_at - trajectory.started_at;
+          const end = (turn.ended_at ?? sampledAt) - trajectory.started_at;
+          const left = Math.max(0, start - windowStart);
+          const right = Math.min(windowSeconds, end - windowStart);
+          if (right <= left) return;
+          const segment = document.createElement("span");
+          segment.className = index === trajectory.turns.length - 1 ? "segment current" : "segment";
+          segment.style.left = `${left / windowSeconds * 100}%`;
+          segment.style.width = `${(right - left) / windowSeconds * 100}%`;
+          segment.style.setProperty("--node", node.color);
+          segment.textContent = String(index + 1);
+          segment.title = `Turn ${index + 1} · ${node.name} · ` +
+            `${formatElapsed(start)}–${turn.ended_at == null ? "running" : formatElapsed(end)}`;
+          segment.setAttribute("aria-hidden", "true");
+          track.append(segment);
+        });
+        row.addEventListener("click", () => selectTrajectory(trajectory));
+        list.append(row);
+      });
+      visibleNodes.forEach((node) => legend.append(nodeLabel(node)));
+      const selected = trajectories.find((trajectory) => trajectoryKey(trajectory) === selectedKey) ?? trajectories[0];
+      if (selected != null) {
+        selectTrajectory(selected);
+      } else {
+        selectedKey = null;
+        detail.hidden = true;
+        list.textContent = sampledAt == null ? "Waiting for rollout workers…" : "No running trajectories.";
+      }
+      if (focusedKey != null) {
+        [...list.querySelectorAll("button")].find((row) => row.dataset.id === focusedKey)?.focus({ preventScroll: true });
+      }
+      status.textContent = sampledAt == null ? "Waiting for rollout workers…" :
+        `Updated every 3 seconds. Select a trajectory to view its current turn.`;
+      if (snapshot.unavailable_workers.length > 0) {
+        status.textContent += ` ${snapshot.unavailable_workers.length} worker(s) unavailable; showing responding workers.`;
+      }
+    }
+
+    async function refresh() {
+      if (refreshing) return;
+      refreshing = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2500);
+      try {
+        const response = await fetch("/api/trajectories", { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        renderSnapshot(await response.json());
+      } catch (error) {
+        status.textContent = `Cannot refresh trajectories (${error.message}). Retrying every 3 seconds.`;
+        list.textContent = "Trajectory data unavailable.";
+        legend.replaceChildren();
+        detail.hidden = true;
+      } finally {
+        clearTimeout(timeout);
+        refreshing = false;
+      }
+    }
+
+    refresh();
+    setInterval(refresh, refreshInterval);
   </script>
 </body>
 </html>

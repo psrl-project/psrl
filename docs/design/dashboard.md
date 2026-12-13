@@ -23,14 +23,14 @@ Before we fill "psrl/dashboard/index.html" with real data, we need to ensure tha
 1. For each trajectory, we need to record the initial prompt(this might be long and need folding), trajectories ID, the start/end timestamp for each turns, serving rollout instance identity(a trajectory might switch to other node sometimes). We also need to keep the latest turn’s available content.
 2. Expose get_running_trajectories() on each agent-loop worker. Return snapshots of active trajectories, removing them when then finished and went to the evaluating stage.
 
-I have to say I'm not sure where the system holds infos of running trajectory. I just hope it's possible to implement. If my design is reasonnable then start coding, if it's not very practical tell me why.
+Notes:
+`TrajectoryProgress` object is used for storing a traj. Both `PSRL_AgentLoopWorker` and `SessionState` holds `TrajectoryProgress` objects. The reason for this is that `PSRL_AgentLoopWorker` holds two path of inference: direct/session-based agent loops. The trajs for direct agent loops are completely hold by worker; The trajs for session-based loops are splited, turns are hold on state and must be read by "/control/trajectories" while other fields still stored on worker.
 
 ### Step 4: Read the real trajectories from rollout nodes.
 
 Finnaly we can fill "psrl/dashboard/index.html" with real data.
 
 1. We should proactively request data from each rollout node periodically. use 3 seconds as the interval.
-2. Each request we ask every running rollout node send us it's running trajectories. It should include start/end of each turns, and the output of the latest turn.
-3. Also we might need to render the runtime node for each turn since a trajectory might switch to other node from time to time.
+2. We might need to render each runtime node as a unique color since a trajectory might switch to other node in different turns occasionnaly.
 
-Please check, if my design is reasonnable then start coding, if it's not very practical tell me why.
+If you still have any blocking issues please report, otherwise start coding.

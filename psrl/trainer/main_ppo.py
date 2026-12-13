@@ -477,8 +477,6 @@ class TaskRunner:
         trainer = None
         dashboard = None
         try:
-            dashboard = DashboardServer.remote()
-            self.dashboard_url = ray.get(dashboard.start.remote())
             resource_pool_manager = self.init_resource_pool_mgr(config)
 
             # NOTE(linsh): Lazily import `PSRL_RayPPOTrainer` here to avoid implicit `ray.init()`
@@ -493,6 +491,10 @@ class TaskRunner:
             )
             # Initialize the workers of the trainer.
             trainer.init_workers()
+            # Set up the dashboard
+            dashboard = DashboardServer.remote()
+            self.dashboard_url = ray.get(dashboard.start.remote())
+            ray.get(dashboard.set_workers.remote(trainer.agent_loop_workers))
             # Start the training process.
             trainer.fit()
         finally:
