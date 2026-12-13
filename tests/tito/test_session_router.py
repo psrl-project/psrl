@@ -44,7 +44,9 @@ async def test_progress_captures_inflight_turns_and_serving_changes(client, rout
         release.set()
         await pending
 
-    await client.post(f"/sessions/{sid}/v1/chat/completions", json={"messages": [{"role": "user", "content": "later"}]})
+    await client.post(
+        f"/sessions/{sid}/v1/chat/completions", json={"messages": [{"role": "user", "content": "later"}]}
+    )
     response = await client.post("/control/trajectories", json=[sid])
     snapshot = response.json()[sid]
     assert json.loads(snapshot["initial_prompt"]) == prompt, "The first model prompt must survive later turns."
@@ -58,6 +60,7 @@ async def test_progress_captures_inflight_turns_and_serving_changes(client, rout
     router.states.pop(sid)
     response = await client.post("/control/trajectories", json=[sid])
     assert response.json() == {}, "Removed sessions must not be reported."
+
 
 # Mock SMG server
 mock_smg = FastAPI()

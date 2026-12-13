@@ -39,6 +39,7 @@ from psrl.workers.reward.utils import attach_reward_trajectories
 psrl_logger = logging.getLogger(__name__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 
+
 class AgentLoopBase(ABC):
     def __init__(
         self,
