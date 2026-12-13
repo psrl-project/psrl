@@ -9,10 +9,15 @@ class TrajectoryProgressTests(unittest.TestCase):
     def test_active_status_tracks_rollout_lifecycle(self):
         progress = TrajectoryProgress()
         self.assertFalse(progress.is_active())
+        self.assertEqual(progress.active_snapshot(), (False, {}))
         progress.start("request")
         self.assertTrue(progress.is_active())
+        active, snapshot = progress.active_snapshot()
+        self.assertTrue(active)
+        self.assertEqual(snapshot["request_id"], "request")
         progress.finish()
         self.assertFalse(progress.is_active())
+        self.assertEqual(progress.active_snapshot(), (False, {}))
 
     def test_turns_keep_their_serving_identity_and_only_latest_output(self):
         progress = TrajectoryProgress()
