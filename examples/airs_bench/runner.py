@@ -147,6 +147,8 @@ def run_mlgym_agent(payload: dict[str, Any]) -> dict[str, Any]:
 
         observation, _ = env.reset()
         info, trajectory = agent.run(env=env, observation=observation, return_type="info_trajectory")
+        if payload.get("on_rollout_finished") is not None:
+            payload["on_rollout_finished"]()
 
         submit_count = sum(1 for step in trajectory if "submit" in str(step.get("action", "")))
         validate_count = sum(1 for step in trajectory if "validate" in str(step.get("action", "")))

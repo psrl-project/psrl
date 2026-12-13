@@ -78,6 +78,7 @@ class MultiTurnAgentLoop(AgentLoopBase):
         overlong_terminate = await self.agent_data.update_from_env(observation, 0, False, info)
 
         if overlong_terminate:
+            self.progress.finish()
             return await self.agent_data.finalize_output(), TerminateReason.MAX_RESPONSE_LENGTH_EXCEEDED
 
         for _ in range(self.max_turns):
@@ -95,6 +96,7 @@ class MultiTurnAgentLoop(AgentLoopBase):
             action, overlong_terminate = await self.agent_data.update_from_model_token_ids(output)
 
             if overlong_terminate:
+                self.progress.finish()
                 return await self.agent_data.finalize_output(), TerminateReason.MAX_RESPONSE_LENGTH_EXCEEDED
 
             try:
@@ -108,14 +110,18 @@ class MultiTurnAgentLoop(AgentLoopBase):
                 done = env_step_output["done"]
                 info = env_step_output["info"]
             except asyncio.TimeoutError:
+                self.progress.finish()
                 return await self.agent_data.finalize_output(), TerminateReason.ENV_TIMEOUT
 
             overlong_terminate = await self.agent_data.update_from_env(observation, reward, done, info)
 
             if overlong_terminate:
+                self.progress.finish()
                 return await self.agent_data.finalize_output(), TerminateReason.MAX_RESPONSE_LENGTH_EXCEEDED
 
             if done:
+                self.progress.finish()
                 return await self.agent_data.finalize_output(), TerminateReason.FINISHED
 
+        self.progress.finish()
         return await self.agent_data.finalize_output(), TerminateReason.MAX_TURNS_EXCEEDED

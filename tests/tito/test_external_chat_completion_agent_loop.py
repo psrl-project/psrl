@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 from psrl.workers.agent_loop.loops.session_agent_loop import SessionAgentLoop, SessionAgentResult
 from psrl.workers.agent_loop.loops.utils import TerminateReason
+from psrl.workers.agent_loop.progress import TrajectoryProgress
 
 pytestmark = pytest.mark.cpu_test
 
@@ -20,6 +21,7 @@ class ExampleSessionAgentLoop(SessionAgentLoop):
 @pytest.mark.asyncio
 async def test_session_agent_loop_owns_external_agent_lifecycle():
     loop = ExampleSessionAgentLoop.__new__(ExampleSessionAgentLoop)
+    loop.progress = TrajectoryProgress()
     loop.rollout_config = SimpleNamespace(response_length=16)
     loop.session_router_url = "http://session-router"
     loop.trajectory_id_strategy = "manual"
@@ -69,6 +71,7 @@ async def test_session_agent_loop_owns_external_agent_lifecycle():
 @pytest.mark.asyncio
 async def test_auto_session_agent_loop_returns_all_resolved_trajectories():
     loop = ExampleSessionAgentLoop.__new__(ExampleSessionAgentLoop)
+    loop.progress = TrajectoryProgress()
     loop.rollout_config = SimpleNamespace(response_length=16)
     loop.session_router_url = "http://session-router"
     loop.trajectory_id_strategy = "auto"

@@ -40,6 +40,7 @@ class MultiTurnCompletionAgentLoop(SessionAgentLoop):
             session_id = await self.create_session(request)
             sampling_params = self.get_session_sampling_params(request)
             if await agent_data.update_from_env(observation, 0, False, info):
+                self.progress.finish()
                 return await agent_data.finalize_output(), TerminateReason.MAX_RESPONSE_LENGTH_EXCEEDED
 
             terminate_reason = TerminateReason.FINISHED
@@ -89,6 +90,7 @@ class MultiTurnCompletionAgentLoop(SessionAgentLoop):
             if terminate_reason == TerminateReason.FINISHED and not done:
                 terminate_reason = TerminateReason.MAX_TURNS_EXCEEDED
 
+            self.progress.finish()
             training_data = await self.get_primary_training_data(session_id)
             self.attach_training_data(agent_data, training_data)
             return await agent_data.finalize_output(), terminate_reason

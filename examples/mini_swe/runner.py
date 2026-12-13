@@ -206,6 +206,8 @@ def run_agent(payload: dict[str, Any]) -> dict[str, Any]:
         timing["prep_s"] = time.time() - run_start
         agent = _TimedAgent(model, environment, **agent_config)
         result = agent.run(payload["task"])
+        if payload.get("on_rollout_finished") is not None:
+            payload["on_rollout_finished"]()
         patch = result.get("submission", "") or ""
         try:
             environment.cleanup()

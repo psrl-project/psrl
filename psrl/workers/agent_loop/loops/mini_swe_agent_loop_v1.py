@@ -69,6 +69,7 @@ class MiniSWEAgentLoopV1(SessionAgentLoop):
             "max_turns": self.max_turns,
             "trajectory_id_strategy": self.trajectory_id_strategy,
             "actor_id": os.getenv("PSRL_ACTOR_ID", ""),
+            "on_rollout_finished": self.progress.finish,
         }
         timeout = _parse_timeout_secs(runtime_config.sandbox_config.environment.container_timeout) + 1200.0
         return await asyncio.wait_for(
@@ -138,6 +139,7 @@ class MiniSWEAgentLoopV1(SessionAgentLoop):
                 terminate_reason = TerminateReason.MAX_RESPONSE_LENGTH_EXCEEDED
             elif training_data["num_turns"] >= self.max_turns:
                 terminate_reason = TerminateReason.MAX_TURNS_EXCEEDED
+            self.progress.finish()
             finalized = await agent_data.finalize_output()
             return (finalized, terminate_reason) if finalized is not None else (None, TerminateReason.ABORTED)
         finally:
