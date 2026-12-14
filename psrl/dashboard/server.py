@@ -19,10 +19,10 @@ async def index(request: web.Request) -> web.FileResponse:
     return web.FileResponse(Path(__file__).with_name("index.html"))
 
 
-@ray.remote(num_cpus=0)
+@ray.remote(num_cpus=0, resources={"node:__internal_head__": 0.001})
 class DashboardServer:
     """
-    Host the training dashboard in an asynchronous Ray actor.
+    Host the training dashboard on the Ray head node.
     """
 
     def __init__(self):
@@ -85,7 +85,7 @@ class DashboardServer:
 
     async def start(self) -> str:
         """
-        Start serving on an available port and return the dashboard URL.
+        Start serving on port 8080 and return the dashboard URL.
         """
         app = web.Application()
         app.router.add_get("/", index)
@@ -93,7 +93,7 @@ class DashboardServer:
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
         host = ray.util.get_node_ip_address().strip("[]")
-        site = web.TCPSite(self.runner, host, 0)
+        site = web.TCPSite(self.runner, host, 8080)
         await site.start()
         port = self.runner.addresses[0][1]
         url_host = f"[{host}]" if ":" in host else host
