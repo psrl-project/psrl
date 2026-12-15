@@ -114,11 +114,11 @@ if [ -z "$VERL_PATH" ]; then
     git clone https://github.com/volcengine/verl.git
     VERL_PATH=$THIRD_PARTY_PATH/verl
     cd $VERL_PATH
-    git checkout e5ca4acb
+    git checkout dc709af
     popd
 fi
 pushd $VERL_PATH
-git apply "${PSRL_PATH}/patch/verl/e5ca4acb.patch"
+git apply "${PSRL_PATH}/patch/verl/dc709af.patch"
 python -m uv pip install -e .
 popd
 
@@ -135,6 +135,9 @@ python -m uv pip install -e .
 popd
 
 python -m uv pip install -e "${PSRL_PATH}/patch/vllm/vllm_plugin"
+
+# Install nvidia-resiliency-ext (nvrx) for Megatron async DCP checkpointing.
+python -m uv pip install --no-build-isolation "git+https://github.com/NVIDIA/nvidia-resiliency-ext.git@v0.7.0"
 
 echo "8. Install torch_memory_saver"
 python -m uv pip install git+https://github.com/fzyzcjy/torch_memory_saver.git@d64a6394d1e09c613fab90260054cecc2684586d --no-cache-dir --force-reinstall

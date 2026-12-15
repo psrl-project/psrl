@@ -6,7 +6,7 @@ Each core dependency has one complete patch for the upstream baseline below.
 |---|---|---|
 | UCX | v1.20.0 (`4b7a6ca8410f`) | `ucx/v1.20.0.patch` |
 | NIXL | 0.10.1 (`d5c127e558fd`) | `nixl/0.10.1.patch` |
-| veRL | `e5ca4acb1534` | `verl/e5ca4acb.patch` |
+| veRL | `dc709af` | `verl/dc709af.patch` |
 | vLLM | v0.22.0 (`0b3ba88f1659`) | `vllm/v0.22.0.patch` |
 
 `deprecated/` is an archive and is excluded from patch selection.

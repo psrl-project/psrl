@@ -24,11 +24,12 @@ ARG INSTALL_FLASH_ATTN_3=1
 ARG UCX_REF=v1.20.0
 ARG NIXL_REF=v1.2.0
 ARG VLLM_REF=v0.22.0
-ARG VERL_REF=e5ca4acb
+ARG VERL_REF=dc709af
 ARG TRANSFER_QUEUE_REF=434f8c476b4be24bc087e6e95070e64efcc739f9
 ARG LMCACHE_REF=v0.4.6
 ARG MEGATRON_REF=c049020
 ARG MEGATRON_BRIDGE_REF=94d1870
+ARG NVRX_REF=v0.7.0
 ARG TMS_REF=d64a6394d1e09c613fab90260054cecc2684586d
 ARG SMG_REF=psrl-dev
 ARG PSRL_COMMIT=main
@@ -237,7 +238,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
 # a revision drifts away from its PSRL patch.
 COPY docker/patch/ ${PSRL_PATCH_DIR}/
 COPY patch/vllm/v0.22.0.patch ${PSRL_PATCH_DIR}/vllm.patch
-COPY patch/verl/e5ca4acb.patch ${PSRL_PATCH_DIR}/verl.patch
+COPY patch/verl/dc709af.patch ${PSRL_PATCH_DIR}/verl.patch
 
 # UCX and NIXL provide the PSRL model-transfer data plane. NIXL v1.2.0 follows
 # the upstream CUDA 13 source-packaging flow without the legacy PSRL patch.
@@ -414,6 +415,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     git -C ${PSRL_THIRD_PARTY}/verl apply --check ${PSRL_PATCH_DIR}/verl.patch && \
     git -C ${PSRL_THIRD_PARTY}/verl apply ${PSRL_PATCH_DIR}/verl.patch && \
     uv pip install -e ${PSRL_THIRD_PARTY}/verl && \
+    uv pip install --no-build-isolation "git+https://github.com/NVIDIA/nvidia-resiliency-ext.git@${NVRX_REF}" && \
     git clone https://github.com/Ascend/TransferQueue.git ${PSRL_THIRD_PARTY}/TransferQueue && \
     git -C ${PSRL_THIRD_PARTY}/TransferQueue checkout ${TRANSFER_QUEUE_REF} && \
     git -C ${PSRL_THIRD_PARTY}/TransferQueue apply --check ${PSRL_PATCH_DIR}/transfer_queue.patch && \

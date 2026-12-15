@@ -174,8 +174,8 @@ def test_padding_preserves_prediction_position_teacher_layout():
 
 
 @pytest.mark.parametrize("mode", ["forward_kl_topk", "forward_kl_topk_tail"])
-@pytest.mark.parametrize("fp8", [False, True])
-def test_megatron_dispatch_preserves_student_packing(monkeypatch, mode, fp8):
+@pytest.mark.parametrize("quant_align_size", [None, 16])
+def test_megatron_dispatch_preserves_student_packing(monkeypatch, mode, quant_align_size):
     import sys
 
     from verl.trainer.distillation import megatron
@@ -191,7 +191,14 @@ def test_megatron_dispatch_preserves_student_packing(monkeypatch, mode, fp8):
     )
     logits = torch.zeros(1, 4, 8)
     losses.compute_topk_loss(
-        SimpleNamespace(strategy="megatron"), distill, data, logits, "thd", use_fp8_padding=fp8, local_cp_size=2
+        SimpleNamespace(strategy="megatron"),
+        distill,
+        data,
+        logits,
+        "thd",
+        quant_align_size=quant_align_size,
+        cp_layout="zigzag",
+        local_cp_size=2,
     )
     expected = {
         "student_logits": logits,
@@ -199,7 +206,8 @@ def test_megatron_dispatch_preserves_student_packing(monkeypatch, mode, fp8):
         "teacher_topk_ids": data["teacher_ids"],
         "config": distill,
         "data_format": "thd",
-        "use_fp8_padding": fp8,
+        "quant_align_size": quant_align_size,
+        "cp_layout": "zigzag",
         "local_cp_size": 2,
     }
     if mode == "forward_kl_topk_tail":
