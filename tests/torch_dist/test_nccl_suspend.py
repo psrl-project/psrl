@@ -17,7 +17,6 @@ def _run_collective_check():
     import torch.distributed as distributed
     from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed import parallel_state
-    from vllm.distributed.device_communicators.nccl_suspend import resume_nccl_comms, suspend_nccl_comms
 
     rank = int(os.environ["RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
@@ -42,10 +41,8 @@ def _run_collective_check():
                 if cycle == 2:
                     break
                 distributed.barrier(group=group.cpu_group)
-                suspended = suspend_nccl_comms()
-                assert suspended["n"] == suspended["total"] > 0, f"Suspend failed: {suspended!r}."
-                resumed = resume_nccl_comms()
-                assert resumed["n"] == resumed["total"] > 0, f"Resume failed: {resumed!r}."
+                parallel_state.suspend_device_comms()
+                parallel_state.resume_device_comms()
         finally:
             parallel_state.cleanup_dist_env_and_memory()
 

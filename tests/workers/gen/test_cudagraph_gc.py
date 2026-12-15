@@ -39,6 +39,7 @@ def capture_wrapper(request):
         "CUDAGraphEntry": lambda **kwargs: SimpleNamespace(cudagraph=None, **kwargs),
         "validate_cudagraph_capturing_enabled": lambda: None,
         "set_graph_pool_id": lambda pool: None,
+        "current_platform": SimpleNamespace(graph_pool_handle=lambda: None),
         "get_offloader": Mock,
         "current_stream": lambda: None,
         "weak_ref_tensors": lambda value: value,
@@ -47,6 +48,7 @@ def capture_wrapper(request):
             Tensor=type("Tensor", (), {}),
             cuda=SimpleNamespace(CUDAGraph=Mock, graph=lambda *args, **kwargs: nullcontext()),
         ),
+        "GRAPH_TAG": "graph",
         "torch_memory_saver": SimpleNamespace(cuda_graph=lambda *args, **kwargs: nullcontext()),
     }
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)

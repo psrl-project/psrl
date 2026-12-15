@@ -12,7 +12,6 @@ import pytest
 from psrl.workers.gen.rollout_scheduler import RolloutScheduler
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.core_client import AsyncMPClient
-from vllm_patches.patches.executor import TMSExecutorPatch
 
 pytestmark = pytest.mark.cpu_test
 
@@ -123,10 +122,18 @@ def test_runtime_client_probes_every_dp_engine_concurrently(engine_controls):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("graph_enabled", [False, True])
-def test_tms_sleep_tracks_only_the_memory_tags_that_were_released(monkeypatch, graph_enabled):
-    monkeypatch.setenv("PSRL_VLLM_PATCHES", "TMS:GRAPH" if graph_enabled else "TMS")
-    executor = SimpleNamespace(is_sleeping=False, collective_rpc=Mock())
-    TMSExecutorPatch.sleep(executor, level=2)
-    assert executor.sleeping_tags == ({"weights", "kv_cache", "graph"} if graph_enabled else {"weights", "kv_cache"})
-    assert executor.is_sleeping is True
+def test_psrl_sleep_memory_records_weights_and_kv_cache_tags(engine_controls):
+    core = object.__new__(EngineCore)
+    core.is_scheduler_paused = Mock(return_value=True)
+    core.model_executor = SimpleNamespace(is_sleeping=False, sleeping_tags=set(), collective_rpc=Mock())
+    core.psrl_sleep_memory(level=2)
+    core.model_executor.collective_rpc.assert_called_once_with("sleep", kwargs={"level": 2})
+    assert core.model_executor.sleeping_tags == {"weights", "kv_cache"}
+    assert core.model_executor.is_sleeping is True
+
+
+def test_psrl_unpin_all_gpu_delegates_to_scheduler(engine_controls):
+    core = object.__new__(EngineCore)
+    core.scheduler = SimpleNamespace(psrl_unpin_all_gpu=Mock(return_value=4))
+    assert core.psrl_unpin_all_gpu() == 4
+    core.scheduler.psrl_unpin_all_gpu.assert_called_once_with()

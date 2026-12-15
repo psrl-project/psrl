@@ -112,6 +112,9 @@ class RolloutConfig(_VeRLRolloutConfig):
     reward_kwargs: PoolingConfig = field(default_factory=PoolingConfig)
     pooling_config: PoolingConfig = field(default_factory=PoolingConfig)
     enable_weights_cpu_backup: bool = False
+
+    # Release idle NCCL communicator memory while sleeping. No-op on NCCL < 2.29.7.
+    enable_nccl_comm_suspend: bool = False
     multi_turn: MultiTurnConfig = field(default_factory=MultiTurnConfig)
     agent: AgentLoopConfig = field(default_factory=AgentLoopConfig)
     # The SMG router uses this template to render TITO session prompts.

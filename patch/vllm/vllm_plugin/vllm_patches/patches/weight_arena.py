@@ -73,7 +73,7 @@ def _assert_direct_moe_modules_supported(
     if not model_config.is_moe:
         return
 
-    from vllm.model_executor.layers.fused_moe.layer import FusedMoE
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
         UnquantizedMoeBackend,
     )
@@ -84,7 +84,7 @@ def _assert_direct_moe_modules_supported(
     fused_moe_count = 0
     expected_ep = bool(parallel_config.enable_expert_parallel)
     for module in model.modules():
-        if not isinstance(module, FusedMoE):
+        if not isinstance(module, RoutedExperts):
             continue
         fused_moe_count += 1
         quant_method = module.quant_method
@@ -102,12 +102,12 @@ def _assert_direct_moe_modules_supported(
                 "Direct MoE weight arena found inconsistent expert parallel state: "
                 f"parallel_config.enable_expert_parallel={expected_ep} module.use_ep={module.use_ep}."
             )
-        if module.use_ep and (module.ep_size <= 1 or module._expert_map is None):
+        if module.use_ep and (module.moe_config.moe_parallel_config.ep_size <= 1 or module._expert_map is None):
             raise RuntimeError(
                 "Direct MoE EP weight arena requires a non-trivial EP group and a materialized expert map."
             )
     if fused_moe_count == 0:
-        raise RuntimeError("vLLM marked the model as MoE but no FusedMoE modules were found.")
+        raise RuntimeError("vLLM marked the model as MoE but no RoutedExperts modules were found.")
 
 
 @torch.no_grad()

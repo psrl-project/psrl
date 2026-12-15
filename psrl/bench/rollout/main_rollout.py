@@ -139,7 +139,8 @@ class SimpleRolloutTester:
                 log_dir=self.config.rollout_test.get("profile_logs_dir", "./profile_logs"),
                 log_file=self.config.rollout_test.get("profile_log_file", "profile"),
             )
-            stat_loggers = [self.stats_collector]
+
+            stat_loggers = [lambda *_args, **_kwargs: self.stats_collector]
             psrl_logger.info(f"Stats collector initialized, logs will be saved to: {self.stats_collector.log_file}")
         else:
             self.stats_collector = None

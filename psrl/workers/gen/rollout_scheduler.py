@@ -10,7 +10,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine import EngineCoreEventType
 from vllm.v1.metrics.perf import PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
-from vllm.v1.request import Request, RequestStatus
+from vllm.v1.request import Request
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.utils import compute_iteration_details
 
@@ -23,6 +23,8 @@ psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 class RolloutScheduler(AsyncScheduler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Request IDs preempted while the waiting queue exceeded the threshold.
+        self.preemption_req_ids: list[str] = []
         # The server supplies prefill logging settings through scheduler attributes.
         sc = self.scheduler_config
         self._pcomp_enable: bool = bool(getattr(sc, "psrl_prefill_composition_enable", False))
@@ -37,8 +39,8 @@ class RolloutScheduler(AsyncScheduler):
             self._pcomp_logger.setLevel(logging.INFO)
             self._pcomp_logger.addHandler(FileOnlyHandler(logging_path, f"Prefill_I{replica_idx}"))
 
-    def schedule(self) -> SchedulerOutput:
-        sched_out = super().schedule()
+    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        sched_out = super().schedule(throttle_prefills)
         if self._pcomp_enable:
             self._pcomp_pending[id(sched_out)] = (sched_out, time.perf_counter())
         return sched_out
@@ -236,7 +238,7 @@ class RolloutScheduler(AsyncScheduler):
                 pinned += 1
         if blocks_to_touch:
             # NOTE(claude): Standard models pass one sequence because they have one KV-cache group.
-            block_pool.touch((blocks_to_touch,))
+            block_pool.touch(blocks_to_touch)
             for block in blocks_to_touch:
                 assert block.ref_cnt > 0, (
                     f"Invalid block reference count after touch: block_id={block.block_id}, ref_cnt={block.ref_cnt}."
@@ -276,22 +278,39 @@ class RolloutScheduler(AsyncScheduler):
         psrl_logger.debug(f"[LMCache] Scheduler GPU unpin: blocks={freed}, token_count={len(tokens)}.")
         return freed
 
-    def _preempt_request(self, request: Request, timestamp: float) -> None:
+    def psrl_unpin_all_gpu(self) -> int:
+        """
+        Unpin every GPU block PSRL pinned.
+
+        vLLM refuses to reset the prefix cache while any block is referenced, so
+        a weight update releases PSRL's pins before clearing the cache. Freeing
+        by id also covers blocks whose hash map entry was already dropped.
+
+        Returns:
+            int: Number of blocks unpinned.
+        """
+        if not hasattr(self, "_psrl_pinned_block_ids"):
+            return 0
+        block_pool = self.kv_cache_manager.block_pool
+        freed = 0
+        for block_id in sorted(self._psrl_pinned_block_ids):
+            block = block_pool.blocks[block_id]
+            if block.ref_cnt <= 0:
+                continue
+            block_pool.free_blocks([block])
+            freed += 1
+        self._psrl_pinned_block_ids.clear()
+        psrl_logger.debug(f"[LMCache] Scheduler GPU unpin-all: blocks={freed}.")
+        return freed
+
+    def _preempt_request(self, request: Request, timestamp: float, drop_stale_output: bool = False) -> None:
         """Preempt a request and put it back to the waiting queue.
 
-        NOTE: The request should be popped from the running queue outside of this
-        method.
+        The base method owns block freeing, in-flight output invalidation, and
+        the waiting-queue requeue. PSRL layers its own requeue bookkeeping on
+        top.
         """
-        assert request.status == RequestStatus.RUNNING, "Only running requests can be preempted"
-        self.kv_cache_manager.free(request)
-        self.encoder_cache_manager.free(request)
-        request.status = RequestStatus.PREEMPTED
-        request.num_computed_tokens = 0
-        if request.spec_token_ids:
-            request.spec_token_ids = []
-        request.num_preemptions += 1
-        if self.log_stats:
-            request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
+        super()._preempt_request(request, timestamp, drop_stale_output)
 
         # NOTE(claude): Record `QUEUED` immediately after `PREEMPTED` so resumed
         # scheduler wait time starts at requeue.
@@ -301,10 +320,6 @@ class RolloutScheduler(AsyncScheduler):
         # NOTE(claude): Save output count to detect the first decode token after preemption.
         request._psrl_cycle_output_token_baseline = request.num_output_tokens
 
-        # Put the request back to the waiting queue.
-        self.waiting.prepend_request(request)
-        # Notify external gateway if threshold is configured and waiting queue
-        # is already congested. Local requeuing would only worsen the load.
-        threshold = self.scheduler_config.preemption_notification_threshold
+        threshold = getattr(self.scheduler_config, "preemption_notification_threshold", None)
         if self.log_stats and threshold is not None and len(self.waiting) > threshold:
             self.preemption_req_ids.append(request.request_id)

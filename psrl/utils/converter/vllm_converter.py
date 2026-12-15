@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 
 import torch
 from torch.nn import Parameter
-from vllm.model_executor.layers.fused_moe.layer import FusedMoE
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -20,6 +20,7 @@ from psrl.utils.converter.base_converter import BaseConverter
 from psrl.utils.converter.model_mappings import (
     MappingType,
     ParameterMapping,
+    get_module_parallel_size,
     get_qkv_tp_layout,
     make_visual_qkv_tp_sharding,
     reshape_visual_block_qkv,
@@ -169,7 +170,7 @@ class VllmConverter(BaseConverter):
                             vision_head_size=self.model_info.get("vision_head_size"),
                         )
                         sharding = make_visual_qkv_tp_sharding(
-                            tp_size=getattr(module, "tp_size", 1),
+                            tp_size=get_module_parallel_size(module, "tp_size"),
                             tp_rank=self.tp_rank or 0,
                         )
                     sharding = self._adjust_kv_sharding(converted_name, sharding, module, self.model_info)
@@ -250,7 +251,7 @@ class VllmConverter(BaseConverter):
                 for new_param_name, new_param in new_params.items():
                     if "visual.blocks" in new_param_name and "qkv" in new_param_name:
                         sharding = make_visual_qkv_tp_sharding(
-                            tp_size=getattr(module, "tp_size", 1),
+                            tp_size=get_module_parallel_size(module, "tp_size"),
                             tp_rank=self.tp_rank or 0,
                         )
                     adjusted_sharding = self._adjust_kv_sharding(new_param_name, sharding, module, model_info)
@@ -288,7 +289,7 @@ class VllmConverter(BaseConverter):
         Convert the parameter, may need to split inplace
         if it matches a split mapping type (e.g., qkv_proj, gate_up_proj).
         """
-        tp_size = getattr(module, "tp_size", 1)
+        tp_size = get_module_parallel_size(module, "tp_size")
         for vllm_name, entry in fused_mappings.items():
             mapping_type = entry.mapping_type
             mappings = entry.mappings
@@ -406,7 +407,7 @@ class VllmConverter(BaseConverter):
                 except Exception as e:
                     raise ValueError(f"Failed to slice w13_weight parameter {full_name}: {e}") from e
                 out = {}
-                ep_size = getattr(module, "ep_size", 1)
+                ep_size = get_module_parallel_size(module, "ep_size")
                 # NOTE(zym): The `ep_rank` value is unreliable with DP one, so use `tp_rank`.
                 ep_rank = self.tp_rank if ep_size > 1 else 0
                 num_experts = model_info["num_experts"]
@@ -431,7 +432,7 @@ class VllmConverter(BaseConverter):
                 except Exception as e:
                     raise ValueError(f"Failed to slice w2_weight parameter {full_name}: {e}") from e
                 out = {}
-                ep_size = getattr(module, "ep_size", 1)
+                ep_size = get_module_parallel_size(module, "ep_size")
                 ep_rank = self.tp_rank if ep_size > 1 else 0
                 num_experts = model_info["num_experts"]
                 num_experts_per_ep_rank = num_experts // ep_size
@@ -491,7 +492,7 @@ class VllmConverter(BaseConverter):
 
         num_heads = model_info.get("num_heads")
         num_kv_heads = model_info.get("num_kv_heads")
-        tp_size = getattr(module, "tp_size", 1)
+        tp_size = get_module_parallel_size(module, "tp_size")
         if num_heads is None or num_kv_heads is None or tp_size <= 1:
             return sharding
 
@@ -514,7 +515,7 @@ class VllmConverter(BaseConverter):
         Generate sharding info for a parameter given its module and tp_rank.
         Returns a NIXLSharding object.
         """
-        tp_size = getattr(module, "tp_size", 1)
+        tp_size = get_module_parallel_size(module, "tp_size")
         if tp_size > 1:
             assert tp_size > self.tp_rank, (
                 f"Tensor parallel size ({tp_size}) must be "
@@ -540,12 +541,12 @@ class VllmConverter(BaseConverter):
                     shard_dim = 0
                 else:
                     shard_dim = 1
-            elif isinstance(module, FusedMoE):
-                if "w13" in param_name:
-                    shard_dim = 0
-                else:
-                    assert "w2" in param_name, f"FusedMoE param can only be w13 and w2, but get {param_name}"
+            elif isinstance(module, RoutedExperts):
+                if "w2" in param_name:
                     shard_dim = 1
+                else:
+                    # w13 and per-expert vectors such as DeepSeek-V3 router bias cut along expert dim.
+                    shard_dim = 0
             elif isinstance(module, ReplicatedLinear):
                 # NOTE(zym): `ReplicatedLinear` carries the global TP size despite
                 # storing a replicated parameter.

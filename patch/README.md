@@ -7,7 +7,7 @@ Each core dependency has one complete patch for the upstream baseline below.
 | UCX | v1.20.0 (`4b7a6ca8410f`) | `ucx/v1.20.0.patch` |
 | NIXL | 0.10.1 (`d5c127e558fd`) | `nixl/0.10.1.patch` |
 | veRL | `e5ca4acb1534` | `verl/e5ca4acb.patch` |
-| vLLM | v0.22.0 (`0b3ba88f1659`) | `vllm/v0.22.0.patch` |
+| vLLM | v0.30.0 | `vllm/v0.30.0.patch` |
 
 `deprecated/` is an archive and is excluded from patch selection.
 The vLLM Python plugin in `vllm/vllm_plugin/` is installed separately by
@@ -50,9 +50,8 @@ Use a clean index or a disposable checkout. Include added source files and tests
 and dependency declarations. Exclude build outputs and local editor settings.
 
 ```bash
-git -C third_party/vllm add vllm requirements/cuda.txt tests/v1/streaming_input/test_async_llm_streaming.py
-git -C third_party/vllm diff --cached --binary --full-index \
-  0b3ba88f165976e77ca5e6a7a3f5bba4562b80af > patch/vllm/v0.22.0.patch
+git -C third_party/vllm add vllm/v1/metrics/stats.py vllm/v1/worker/gpu_model_runner.py
+git -C third_party/vllm diff --cached --binary --full-index v0.30.0 > patch/vllm/v0.30.0.patch
 ```
 
 Update the baseline table and the installer checkout when changing the upstream
