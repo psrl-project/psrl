@@ -6,6 +6,7 @@ import traceback
 import uuid
 from collections import deque
 
+import aiohttp
 import hydra
 import ray
 import torch
@@ -143,6 +144,7 @@ class PSRL_AgentLoopWorker:
         )
 
         self.agent_programs = set()
+        self.running_agent_loops = {}
         self.put_tasks = set()
         self.pending_program_queue = deque()
         self.running_loop = None
@@ -338,6 +340,44 @@ class PSRL_AgentLoopWorker:
         task.add_done_callback(self._create_task_done_callback(task))
         self.agent_programs.add(task)
 
+    async def get_running_trajectories(self) -> list[dict]:
+        """
+        Snapshot active rollouts, including session-based model calls.
+
+        SessionRouter supplies external-agent turns in one bounded HTTP request.
+        Agent lifecycle is checked again after that request to exclude scoring.
+        """
+        loops = list(self.running_agent_loops.values())
+
+        sessions = {}
+        session_ids = [
+            loop.progress.session_id
+            for loop in loops
+            if loop.progress.session_id is not None and loop.progress.is_active()
+        ]
+        if session_ids:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as client:
+                async with client.post(
+                    f"{self.session_router_url.rstrip('/')}/control/trajectories",
+                    json=session_ids,
+                ) as response:
+                    response.raise_for_status()
+                    sessions = await response.json()
+
+        snapshots = []
+        for loop in loops:
+            active, snapshot = loop.progress.active_snapshot()
+            if not active:
+                continue
+            if loop.progress.session_id is not None:
+                session = sessions.get(loop.progress.session_id)
+                if session is None:
+                    continue
+                snapshot["turns"] = session["turns"]
+                snapshot["latest_output"] = session["latest_output"]
+            snapshots.append(snapshot)
+        return snapshots
+
     async def _run_agent_loop(
         self,
         agent_name: str,
@@ -371,6 +411,8 @@ class PSRL_AgentLoopWorker:
                 f"Full traceback:\n{tb_str}"
             )
             raise
+        finally:
+            self.running_agent_loops.pop(str(request_index), None)
 
     async def _run_agent_loop_inner(
         self,
@@ -412,6 +454,7 @@ class PSRL_AgentLoopWorker:
                     _partial_=True,
                 )
                 agent_loop = agent_loop_factory(context=context)
+                self.running_agent_loops[str(request_index)] = agent_loop
             except Exception as error:
                 # Initialization failures cannot be repaired by replacing the prompt.
                 await self.agent_loop_manager.fail_pipeline.remote(

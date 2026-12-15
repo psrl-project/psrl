@@ -127,6 +127,7 @@ class MLGymAgentLoop(SessionAgentLoop):
                 "event_loop": asyncio.get_running_loop(),
                 "max_turns": self.max_turns,
                 "trajectory_id_strategy": self.trajectory_id_strategy,
+                "on_rollout_finished": self.progress.finish,
             }
             return await asyncio.wait_for(
                 asyncio.get_running_loop().run_in_executor(_RUNNER_THREAD_POOL, run_mlgym_agent, payload),

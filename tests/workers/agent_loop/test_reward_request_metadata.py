@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 from psrl.workers.agent_loop.loops.generate_agent_loop import GenerateAgentLoop
+from psrl.workers.agent_loop.progress import TrajectoryProgress
 from psrl.workers.gen.utils import TokenOutput
 
 pytestmark = pytest.mark.cpu_test
@@ -19,6 +20,7 @@ pytestmark = pytest.mark.cpu_test
 @pytest.mark.parametrize("reward_score", [1.25, np.float32(1.25), np.float64(1.25), np.float32(0), np.float32(-0.5)])
 async def test_reward_request_preserves_validation_metadata(validate, reward_score):
     loop = object.__new__(GenerateAgentLoop)
+    loop.progress = TrajectoryProgress()
     loop.config = SimpleNamespace(reward=SimpleNamespace(launch_reward_fn_async=False))
     loop.reward_manager = SimpleNamespace(
         compute_score=AsyncMock(return_value={"reward_score": reward_score, "reward_extra_info": {}}),
@@ -39,8 +41,25 @@ async def test_reward_request_preserves_validation_metadata(validate, reward_sco
 @pytest.mark.asyncio
 async def test_aborted_reward_returns_none():
     loop = object.__new__(GenerateAgentLoop)
+    loop.progress = TrajectoryProgress()
     loop.config = SimpleNamespace(reward=SimpleNamespace(launch_reward_fn_async=False))
     loop.reward_manager = SimpleNamespace(compute_score=AsyncMock(return_value=None))
+    output = TokenOutput(prompt_ids=[1], response_ids=[2], response_mask=[1])
+    assert await loop.compute_reward_score(output, uid=7) is None, "An aborted reward must abort the output."
+
+
+@pytest.mark.asyncio
+async def test_rollout_is_hidden_before_final_reward_submission():
+    loop = object.__new__(GenerateAgentLoop)
+    loop.progress = TrajectoryProgress()
+    loop.progress.start("request")
+
+    async def score(_request):
+        assert loop.progress.snapshot() is None, "A completed rollout must be hidden while scoring."
+        return None
+
+    loop.config = SimpleNamespace(reward=SimpleNamespace(launch_reward_fn_async=False))
+    loop.reward_manager = SimpleNamespace(compute_score=score)
     output = TokenOutput(prompt_ids=[1], response_ids=[2], response_mask=[1])
     assert await loop.compute_reward_score(output, uid=7) is None, "An aborted reward must abort the output."
 

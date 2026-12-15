@@ -203,10 +203,13 @@ def test_worker_keeps_execution_slot_until_result_is_acknowledged(callback_failu
 
 @pytest.mark.parametrize("launch_async", [True, False])
 def test_agent_loop_uses_shared_reward_client(launch_async):
+    from psrl.workers.agent_loop.progress import TrajectoryProgress
+
     async def scenario():
         result = {"reward_score": 1.0, "reward_extra_info": {"answer": "correct"}}
         manager = SimpleNamespace(compute_score=SimpleNamespace(remote=AsyncMock(return_value=result)))
         loop = object.__new__(GenerateAgentLoop)
+        loop.progress = TrajectoryProgress()
         loop.reward_manager = RewardManagerClient(manager, 1)
         loop.config = SimpleNamespace(reward=SimpleNamespace(launch_reward_fn_async=launch_async))
         output = SimpleNamespace(

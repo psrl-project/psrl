@@ -13,6 +13,7 @@ from omegaconf import OmegaConf
 from psrl.workers.agent_loop.loops import utils as loop_utils
 from psrl.workers.agent_loop.loops.base_agent_loop import AgentLoopBase
 from psrl.workers.agent_loop.loops.session_agent_loop import SessionAgentLoop
+from psrl.workers.agent_loop.progress import TrajectoryProgress
 from psrl.workers.gen.utils import TokenOutput
 from verl.utils import tensordict_utils as tu
 
@@ -76,6 +77,7 @@ def worker(monkeypatch):
         }
     )
     worker.agent_loop_configs = {}
+    worker.running_agent_loops = {}
     worker.rollout_gateway_url = "http://rollout"
     worker.session_router_url = "http://session"
     worker.reward_manager = None
@@ -94,6 +96,75 @@ def worker(monkeypatch):
     worker.postprocess_output = AsyncMock()
     monkeypatch.setattr(SessionAgentLoop, "__init__", lambda self, context: None)
     return worker
+
+
+@pytest.mark.asyncio
+async def test_running_snapshots_exclude_finished_rollouts_and_are_independent(worker):
+    active = TrajectoryProgress()
+    active.start("running", initial_prompt="original prompt")
+    active.end_turn(active.begin_turn(), "model output", ("replica-a", 1))
+    finished = TrajectoryProgress()
+    finished.start("finished")
+    finished.finish()
+    worker.running_agent_loops = {
+        "running": SimpleNamespace(progress=active),
+        "finished": SimpleNamespace(progress=finished),
+    }
+    snapshots = await worker.get_running_trajectories()
+    assert len(snapshots) == 1, "Only an active rollout must be returned."
+    assert snapshots[0]["initial_prompt"] == "original prompt", "The initial prompt must be available."
+    snapshots[0]["turns"][0]["rollout_instance_id"][0] = "modified"
+    assert active.snapshot()["turns"][0]["rollout_instance_id"][0] == "replica-a", (
+        "Consumers must not mutate the recording state."
+    )
+    active.finish()
+    assert await worker.get_running_trajectories() == [], "Scoring trajectories must disappear."
+
+
+@pytest.mark.asyncio
+async def test_session_snapshot_keeps_workers_original_prompt(worker, monkeypatch):
+    progress = TrajectoryProgress()
+    progress.start("request", initial_prompt="original task prompt")
+    progress.session_id = "session-1"
+    worker.running_agent_loops = {"request": SimpleNamespace(progress=progress)}
+
+    class Response:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        def raise_for_status(self):
+            return None
+
+        async def json(self):
+            return {
+                "session-1": {
+                    "turns": [{"started_at": 1, "ended_at": 2, "rollout_instance_id": ["replica", 0]}],
+                    "latest_output": "assistant response",
+                    "initial_prompt": "model chat messages",
+                }
+            }
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        def post(self, url, json):
+            assert url.endswith("/control/trajectories"), "Session telemetry must use its read endpoint."
+            assert json == ["session-1"], "Only active session IDs must be requested."
+            return Response()
+
+    monkeypatch.setattr(worker_module.aiohttp, "ClientSession", lambda **kwargs: Client())
+    snapshots = await worker.get_running_trajectories()
+
+    assert snapshots[0]["initial_prompt"] == "original task prompt", "The dataset prompt must remain authoritative."
+    assert snapshots[0]["turns"][0]["rollout_instance_id"] == ["replica", 0]
+    assert snapshots[0]["latest_output"] == "assistant response"
 
 
 def _mini_swe_config():

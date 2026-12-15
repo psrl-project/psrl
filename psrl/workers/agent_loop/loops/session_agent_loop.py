@@ -69,11 +69,13 @@ class SessionAgentLoop(AgentLoopBase):
             headers=self.build_session_headers(request),
         )
         session_id = response["session_id"]
+        self.progress.session_id = session_id
         psrl_logger.debug("Created TITO session %r.", session_id)
         return session_id
 
     async def delete_session(self, session_id: str) -> None:
         """Delete one TITO session after its requests have drained."""
+        self.progress.finish()
         response = await delete(f"{self.session_router_url}/sessions/{session_id}")
         psrl_logger.debug("Deleted TITO session %r with status %r.", session_id, response.status)
 
@@ -110,6 +112,7 @@ class SessionAgentLoop(AgentLoopBase):
         async with self.session_scope(request) as session_id:
             async with self.generation_lease(bool(request.get("validate", False))):
                 result = await self.run_session(request, self.session_api_url(session_id))
+            self.progress.finish()
             training_data = await self.get_training_data(session_id)
             if not training_data or any(item["num_turns"] == 0 or not item["response_ids"] for item in training_data):
                 return None, TerminateReason.ROLLOUT_ERROR

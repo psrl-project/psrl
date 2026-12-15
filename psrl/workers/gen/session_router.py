@@ -15,6 +15,7 @@ from psrl.utils.common.http_utils import (
     request_raw,
 )
 from psrl.utils.rollout.turn_output_writer import TurnOutputWriter
+from psrl.workers.agent_loop.progress import TrajectoryProgress, model_output_text
 from psrl.workers.gen.smg_adapter import TITO_SESSIONS_PATH, TRAJECTORY_ID_STRATEGIES
 
 psrl_logger = logging.getLogger(__file__)
@@ -44,6 +45,7 @@ class SessionState:
     inflight: int = 0
     # Per-trajectory turn tracking: trajectory_id → current_turn
     trajectory_turns: dict[int, int] = field(default_factory=dict)
+    progress: TrajectoryProgress = field(default_factory=TrajectoryProgress)
     base_worker_id: str | None = None
     target_dp_rank: str | None = None
     # Subsequent turns require a version at least as fresh as the first serving
@@ -115,6 +117,7 @@ class SessionRouter:
         self.app.post("/sessions/{sid}/v1/chat/completions")(self.session_chat_completions)
         # Coordinator-facing hang/continue control plane.
         self.app.get("/control/sessions")(self.control_list_sessions)
+        self.app.post("/control/trajectories")(self.control_trajectories)
         self.app.post("/control/hang")(self.control_hang)
         self.app.post("/control/continue")(self.control_continue)
         self.app.api_route(
@@ -215,6 +218,12 @@ class SessionRouter:
             psrl_logger.debug(f"Force-pinned session turn: session_id={sid!r}, instance={pin_once_instance!r}.")
         body = await request.body()
         turn_index = state.get_trajectory_turn(trajectory_id or 0)
+        progress_turn = state.progress.begin_turn(trajectory_id)
+        if progress_turn == 0:
+            try:
+                state.progress.capture_prompt(json.loads(body).get("messages"))
+            except (ValueError, AttributeError):
+                pass
 
         result: HttpResponse | None = None
         try:
@@ -225,6 +234,18 @@ class SessionRouter:
                 headers=headers,
             )
         finally:
+            output = None
+            instance_id = None
+            if result is not None and result.status < 400:
+                try:
+                    output = model_output_text(result.json())
+                except (ValueError, TypeError, AttributeError):
+                    psrl_logger.warning(f"Could not capture model output for session {sid!r}.")
+                worker_id = result.headers.get("x-base-worker-id")
+                dp_rank = result.headers.get("x-target-dp-rank")
+                if worker_id is not None and dp_rank is not None and dp_rank.isdecimal():
+                    instance_id = (worker_id, int(dp_rank))
+            state.progress.end_turn(progress_turn, output, instance_id)
             # Record the turn before bookkeeping so an upstream error (e.g. a
             # context-overflow 400) is captured alongside the request that caused it.
             if self.turn_output_writer is not None:
@@ -270,6 +291,19 @@ class SessionRouter:
                     )
 
         return self.build_response(result)
+
+    async def control_trajectories(self, session_ids: list[str]) -> dict[str, dict]:
+        """
+        Return request timings and latest output for the requested live sessions.
+        """
+        snapshots = {}
+        for sid in session_ids:
+            state = self.states.get(sid)
+            if state is not None and not state.closing:
+                snapshot = state.progress.snapshot()
+                if snapshot is not None:
+                    snapshots[sid] = snapshot
+        return snapshots
 
     async def session_proxy(self, sid: str, path: str, request: Request) -> Response:
         state = await self._ensure_state(sid)
@@ -444,6 +478,7 @@ class SessionRouter:
             state = self.states.get(sid)
             if state is None:
                 state = SessionState(headers={SESSION_ID_HEADER: sid})
+                state.progress.start(sid)
                 self.states[sid] = state
             return state
 

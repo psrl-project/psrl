@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -5,9 +6,61 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import Response as FastAPIResponse
 from httpx import ASGITransport
+from psrl.utils.common.http_utils import HttpResponse
 from psrl.workers.gen.session_router import SessionRouter
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.asyncio
+async def test_progress_captures_inflight_turns_and_serving_changes(client, router, monkeypatch):
+    await client.post("/sessions", headers={"x-request-id": "request-1"})
+    sid = "test-sid-123"
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    identities = iter(["replica-a", "replica-b"])
+
+    async def upstream(method, path, content=None, headers=None):
+        del method, path, content, headers
+        entered.set()
+        await release.wait()
+        return HttpResponse(
+            status=200,
+            headers={"x-base-worker-id": next(identities), "x-target-dp-rank": "2"},
+            body=json.dumps({"choices": [{"message": {"content": "literal <output>"}}]}).encode(),
+        )
+
+    monkeypatch.setattr(router, "_request_upstream", upstream)
+    prompt = [{"role": "user", "content": "original prompt"}]
+    pending = asyncio.create_task(client.post(f"/sessions/{sid}/v1/chat/completions", json={"messages": prompt}))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        response = await client.post("/control/trajectories", json=[sid])
+        snapshot = response.json()[sid]
+        assert snapshot["turns"][0]["ended_at"] is None, "An in-flight request must have no end timestamp."
+        assert snapshot["turns"][0]["rollout_instance_id"] is None, "Serving identity must not be guessed."
+        assert snapshot["latest_output"] is None, "A pending response must not reuse an older output."
+    finally:
+        release.set()
+        await pending
+
+    await client.post(
+        f"/sessions/{sid}/v1/chat/completions", json={"messages": [{"role": "user", "content": "later"}]}
+    )
+    response = await client.post("/control/trajectories", json=[sid])
+    snapshot = response.json()[sid]
+    assert json.loads(snapshot["initial_prompt"]) == prompt, "The first model prompt must survive later turns."
+    assert snapshot["latest_output"] == "literal <output>", "Model text must remain literal."
+    assert [turn["rollout_instance_id"] for turn in snapshot["turns"]] == [["replica-a", 2], ["replica-b", 2]], (
+        "Each turn must retain its actual serving instance."
+    )
+    assert all(turn["ended_at"] >= turn["started_at"] for turn in snapshot["turns"]), (
+        "Completed requests must have start and end timestamps."
+    )
+    router.states.pop(sid)
+    response = await client.post("/control/trajectories", json=[sid])
+    assert response.json() == {}, "Removed sessions must not be reported."
+
 
 # Mock SMG server
 mock_smg = FastAPI()

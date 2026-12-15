@@ -30,6 +30,7 @@ from psrl.utils.rollout.vision_utils import (
 )
 from psrl.workers.agent_loop.context import AgentLoopContext
 from psrl.workers.agent_loop.loops.utils import TerminateReason
+from psrl.workers.agent_loop.progress import TrajectoryProgress
 from psrl.workers.elastic.sleep_wake_orchestrator import inference_lease
 from psrl.workers.gen.utils import TokenInput, TokenOutput
 from psrl.workers.ps.request_status_tracker import PSRL_RequestStatus
@@ -61,6 +62,7 @@ class AgentLoopBase(ABC):
         self.processor = context.processor
         self.traj_writer = TrajectoryWriter.from_config(self.config)
         self.timer = LoopTimer()
+        self.progress = TrajectoryProgress()
         self.dataset_cls = context.dataset_cls
         self.data_config = context.data_config.config
         self.apply_chat_template_kwargs = self.data_config.get("apply_chat_template_kwargs", {})
@@ -217,6 +219,7 @@ class AgentLoopBase(ABC):
         Returns:
             TokenOutput | None: The output with reward score, or None if the request was aborted.
         """
+        self.progress.finish()
         if not isinstance(outputs, list):
             outputs = [outputs]
         # NOTE(linsh): Only compute reward for the last trajectory.
@@ -273,7 +276,21 @@ class AgentLoopBase(ABC):
                 raise RuntimeError("Rollout gateway address is empty.")
             # `/generate` accepts pretokenized text and multimodal inputs.
             async with self.generation_lease(bool(request.get("validate", False))):
-                return await self._generate_via_generate_endpoint(request_input, sampling_params, is_sticky_session)
+                turn = self.progress.begin_turn()
+                if turn == 0:
+                    self.progress.capture_prompt(self.tokenizer.decode(request_input.input_ids))
+                output = None
+                try:
+                    output = await self._generate_via_generate_endpoint(
+                        request_input, sampling_params, is_sticky_session
+                    )
+                finally:
+                    self.progress.end_turn(
+                        turn,
+                        output=self.tokenizer.decode(output.response_ids) if output is not None else None,
+                        rollout_instance_id=output.rollout_instance_id if output is not None else None,
+                    )
+                return output
 
     def generation_lease(self, validate: bool):
         """Keep shared inference storage resident until a model request completes."""
@@ -699,6 +716,14 @@ class AgentLoopBase(ABC):
                 else:
                     psrl_logger.exception(f"Unsupported value: type={type(v)!r}, key={k!r}.")
 
+            initial_prompt = prompt.get("raw_prompt")
+            if isinstance(initial_prompt, np.ndarray):
+                initial_prompt = initial_prompt.tolist()
+            self.progress.start(
+                str(prompt["uid"]),
+                initial_prompt=initial_prompt,
+                trajectory_id=prompt.get("trajectory_id"),
+            )
             timeout = self.config.gen_actor_rollout_ref.rollout.agent.trajectory_timeout
             output, terminate_reason = await asyncio.wait_for(
                 self.run(prompt),
@@ -755,6 +780,8 @@ class AgentLoopBase(ABC):
                 )
                 return None, TerminateReason.ROLLOUT_ERROR
             raise
+        finally:
+            self.progress.finish()
 
     def _attach_loop_timing(self, output: "TokenOutput | list[TokenOutput]") -> None:
         """Stamp the per-trajectory wall-clock timing onto each output.

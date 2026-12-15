@@ -13,6 +13,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from verl.trainer.ppo.utils import need_critic, need_reference_policy
 from verl.utils.device import auto_set_device, is_cuda_available
 
+from psrl.dashboard.server import DashboardServer
 from psrl.trainer.constants_ppo import get_ppo_ray_runtime_env
 from psrl.trainer.ppo.utils import PSRL_Role
 from psrl.utils.config.deployment_mode import expand_ngpus_per_node, resolve_deployment_mode
@@ -476,6 +477,7 @@ class TaskRunner:
             tq_future.result()
 
         trainer = None
+        dashboard = None
         try:
             resource_pool_manager = self.init_resource_pool_mgr(config)
 
@@ -491,9 +493,15 @@ class TaskRunner:
             )
             # Initialize the workers of the trainer.
             trainer.init_workers()
+            # Set up the dashboard
+            dashboard = DashboardServer.remote()
+            self.dashboard_url = ray.get(dashboard.start.remote())
+            ray.get(dashboard.set_workers.remote(trainer.agent_loop_workers))
             # Start the training process.
             trainer.fit()
         finally:
+            if dashboard is not None:
+                ray.kill(dashboard)
             if trainer:
                 trainer.replay_buffer.close()
             tq.close()

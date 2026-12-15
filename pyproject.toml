@@ -51,6 +51,7 @@ include-package-data = true
 
 [tool.setuptools.package-data]
 psrl = [
+    "dashboard/*.html",
     "trainer/config/*.yaml",
     "trainer/config/**/*.yaml",
     "eval/config/*.yaml",
