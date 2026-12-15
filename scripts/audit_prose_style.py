@@ -43,6 +43,7 @@ EXCLUDED_PARTS = {
     ".git",
     ".mypy_cache",
     ".pytest_cache",
+    "_vendor",
     ".ruff_cache",
     "__pycache__",
     "deprecated",

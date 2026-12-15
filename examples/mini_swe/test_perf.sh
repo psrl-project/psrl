@@ -13,9 +13,8 @@ PSRL_PATH=$(python -c "import psrl; import os; print(os.path.dirname(os.path.dir
 # --- Pre-flight checks ---
 echo "=== Pre-flight checks ==="
 python -c "from minisweagent.agents.default import DefaultAgent; print('mini-swe-agent: OK')"
-python -c "import swebench; print('swebench', swebench.__version__, ': OK')"
-python -c "from examples.mini_swe.swebench_grader import grade_fresh_container, _grade_gym; print('swebench_grader (gym): OK')"
-python -c "from swebench.harness.log_parsers.python import parse_log_pytest; print('parse_log_pytest: OK')"
+python -c "from examples.mini_swe.swebench_grader import grade_fresh_container; print('swebench_grader (gym): OK')"
+python -c "from examples.mini_swe.grading.payload import grader_zip_bytes; print('grading payload', len(grader_zip_bytes()), 'bytes: OK')"
 ray status 2>/dev/null | head -5 || echo "WARNING: ray status failed"
 
 # Pre-flight: spot-check Docker images from training data
@@ -150,7 +149,7 @@ rollout_is_threshold=2.0
 use_dynamic_bsz=True
 offload=True
 
-PYTHONUNBUFFERED=1 python -m psrl.trainer.main_ppo --config-path=./config --config-name='ppo_trainer' model_engine=megatron \
+PYTHONUNBUFFERED=1 python -m psrl.trainer.main_ppo --config-path=./config --config-name='ppo_megatron_trainer' \
     psrl.ps_manager_ip=${LOCAL_IP} \
     psrl.rollout_n=${n_resp_per_prompt} \
     psrl.staleness=${staleness} \
@@ -237,7 +236,6 @@ PYTHONUNBUFFERED=1 python -m psrl.trainer.main_ppo --config-path=./config --conf
     train_actor_rollout_ref.actor.ppo_mini_batch_size=${train_prompt_mini_bsz} \
     train_actor_rollout_ref.actor.megatron.param_offload=False \
     train_actor_rollout_ref.actor.megatron.optimizer_offload=${offload} \
-    train_actor_rollout_ref.actor.megatron.grad_offload=${offload} \
     train_actor_rollout_ref.actor.megatron.tensor_model_parallel_size=${TRAIN_TP} \
     train_actor_rollout_ref.actor.megatron.pipeline_model_parallel_size=${TRAIN_PP} \
     train_actor_rollout_ref.actor.megatron.context_parallel_size=${TRAIN_CP} \
@@ -258,21 +256,21 @@ PYTHONUNBUFFERED=1 python -m psrl.trainer.main_ppo --config-path=./config --conf
     psrl.group_post_process.name=dynamic_sampling_filter \
     algorithm.filter_groups.metric=reward_score \
     \
-    reward.active_loops='[dapo]' \
-    reward.reward_loops.dapo.reward_kwargs.overlong_buffer_cfg.enable=${enable_overlong_buffer} \
-    reward.reward_loops.dapo.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len} \
-    reward.reward_loops.dapo.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor} \
-    reward.reward_loops.dapo.reward_kwargs.overlong_buffer_cfg.log=False \
-    reward.reward_loops.dapo.reward_kwargs.max_resp_len=${max_response_length} \
-    reward.reward_loops.dapo.reward_fn.0.path=${PSRL_PATH}/examples/mini_swe/reward.py \
-    reward.reward_loops.dapo.reward_fn.0.name=compute_score \
-    +reward.reward_loops.dapo.reward_fn.0.reward_kwargs.reward_mode=${reward_mode} \
+    reward.active_managers='[dapo]' \
+    reward.managers.dapo.reward_kwargs.overlong_buffer_cfg.enable=${enable_overlong_buffer} \
+    reward.managers.dapo.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len} \
+    reward.managers.dapo.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor} \
+    reward.managers.dapo.reward_kwargs.overlong_buffer_cfg.log=False \
+    reward.managers.dapo.reward_kwargs.max_resp_len=${max_response_length} \
+    reward.managers.dapo.reward_fn.0.path=${PSRL_PATH}/examples/mini_swe/reward.py \
+    reward.managers.dapo.reward_fn.0.name=compute_score \
+    +reward.managers.dapo.reward_fn.0.reward_kwargs.reward_mode=${reward_mode} \
     \
-    +data.train_files="$train_files" \
+    data.train_files="$train_files" \
     data.reward_model_dicts.0.reward_loop_type=dapo \
     data.reward_model_dicts.0.reward_fn=compute_score \
-    +data.val_files="$test_files" \
-    +data.prompt_key=prompt \
+    data.val_files="$test_files" \
+    data.prompt_key=prompt \
     data.truncation='error' \
     data.max_prompt_length=${max_prompt_length} \
     data.max_response_length=${max_response_length} \
