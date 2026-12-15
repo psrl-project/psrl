@@ -12,8 +12,7 @@ PSRL_PATH=$(python -c "import psrl; import os; print(os.path.dirname(os.path.dir
 # --- Pre-flight checks ---
 echo "=== Pre-flight checks ==="
 python -c "from minisweagent.agents.default import DefaultAgent; print('mini-swe-agent: OK')"
-python -c "import swebench; print('swebench', swebench.__version__, ': OK')"
-python -c "from swesmith.profiles import registry; print('swesmith registry:', len(registry.data), 'profiles: OK')"
+python -c "from examples.mini_swe.grading.payload import grader_zip_bytes; print('grading payload', len(grader_zip_bytes()), 'bytes: OK')"
 python -c "from examples.mini_swe.swebench_grader import grade_fresh_container; print('swebench_grader: OK')"
 ray status 2>/dev/null | head -5 || echo "WARNING: ray status failed"
 echo "=== Pre-flight done ==="
@@ -122,7 +121,7 @@ use_dynamic_bsz=True
 packing_length=$(( (max_prompt_length + max_response_length) * 1 ))
 offload=True
 
-PYTHONUNBUFFERED=1 python -m psrl.trainer.main_ppo --config-path="${PSRL_PATH}/psrl/trainer/config" --config-name='ppo_trainer' \
+PYTHONUNBUFFERED=1 python -m psrl.trainer.main_ppo --config-path=./config --config-name='ppo_trainer' \
     psrl.ps_manager_ip=${LOCAL_IP} \
     psrl.rollout_n=${n_resp_per_prompt} \
     psrl.staleness=${staleness} \
@@ -210,21 +209,21 @@ PYTHONUNBUFFERED=1 python -m psrl.trainer.main_ppo --config-path="${PSRL_PATH}/p
     psrl.group_post_process.name=dynamic_sampling_filter \
     algorithm.filter_groups.metric=reward_score \
     \
-    reward.active_loops='[dapo]' \
-    reward.reward_loops.dapo.reward_fn.0.path=${PSRL_PATH}/examples/mini_swe/reward.py \
-    reward.reward_loops.dapo.reward_fn.0.name=compute_score \
-    +reward.reward_loops.dapo.reward_fn.0.reward_kwargs.reward_mode=${reward_mode} \
-    reward.reward_loops.dapo.reward_kwargs.overlong_buffer_cfg.enable=${enable_overlong_buffer} \
-    reward.reward_loops.dapo.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len} \
-    reward.reward_loops.dapo.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor} \
-    reward.reward_loops.dapo.reward_kwargs.overlong_buffer_cfg.log=False \
-    reward.reward_loops.dapo.reward_kwargs.max_resp_len=${max_response_length} \
+    reward.active_managers='[dapo]' \
+    reward.managers.dapo.reward_fn.0.path=${PSRL_PATH}/examples/mini_swe/reward.py \
+    reward.managers.dapo.reward_fn.0.name=compute_score \
+    +reward.managers.dapo.reward_fn.0.reward_kwargs.reward_mode=${reward_mode} \
+    reward.managers.dapo.reward_kwargs.overlong_buffer_cfg.enable=${enable_overlong_buffer} \
+    reward.managers.dapo.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len} \
+    reward.managers.dapo.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor} \
+    reward.managers.dapo.reward_kwargs.overlong_buffer_cfg.log=False \
+    reward.managers.dapo.reward_kwargs.max_resp_len=${max_response_length} \
     \
-    +data.train_files="$train_files" \
+    data.train_files="$train_files" \
     data.reward_model_dicts.0.reward_loop_type=dapo \
     data.reward_model_dicts.0.reward_fn=compute_score \
-    +data.val_files="$test_files" \
-    +data.prompt_key=prompt \
+    data.val_files="$test_files" \
+    data.prompt_key=prompt \
     data.truncation='error' \
     data.max_prompt_length=${max_prompt_length} \
     data.max_response_length=${max_response_length} \
