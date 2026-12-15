@@ -1,0 +1,76 @@
+- name: mini_swe_claude_code
+  _target_: psrl.workers.agent_loop.loops.mini_swe_harness_agent_loop.MiniSWEHarnessAgentLoop
+  sandbox_config: &sandbox_config
+    # Use p3b so sandbox admission and resource pricing go through one daemon ledger.
+    sandbox_cpu_count: 2
+    environment:
+      image: "swebench-sentinel-override-per-instance"
+      cwd: "/testbed"
+      container_timeout: "2h"
+    rollout_environment:
+      # Must cover whatever the agent runs inside the sandbox (pytest, type checkers). An
+      # undersized limit gets the whole container OOM-killed and the episode loses its work.
+      memory: "30g"
+      # Node capacity class. Each class holds a guaranteed slice of the node envelope, so the
+      # rollout and grader sandboxes below cannot starve each other in p3b.
+      resource_class: rollout
+    grader_environment:
+      memory: "30g"
+      resource_class: grader
+  harness:
+    kind: claude_code
+    executable: claude
+    # Post-rollout integrity scan dispatches on the trajectory output format, so
+    # this must match what the CLI emits (`--output-format stream-json`).
+    trajectory_format: claude_code_stream_json
+    permission_mode: acceptEdits
+    # Preserve Claude Code's stock system prompt. Mini-SWE task and integrity
+    # constraints are supplied by `build_harness_prompt` as the user message.
+    setting_sources: user
+    tools: null
+    allowed_permissions:
+      - "Bash(*)"
+      - "Read(*)"
+      - "Edit(*)"
+      - "Write(*)"
+      - WebSearch
+      - WebFetch
+      - Glob
+      - Grep
+      - LS
+      - NotebookRead
+      - NotebookEdit
+      - TodoWrite
+      - Task
+    max_output_tokens: 16384
+    thinking_enabled: true
+    thinking_budget_tokens: null
+    reasoning_effort: null
+    interleaved_thinking: true
+    supported_capabilities:
+      - thinking
+      - adaptive_thinking
+      - interleaved_thinking
+    disable_prompt_caching: true
+    disable_experimental_betas: false
+    subagents_enabled: false
+    compaction:
+      enabled: true
+      compact_percent: 87.5
+    # Canonical tool-call format guidance appended to the Claude Code system prompt
+    # (--append-system-prompt): system_prompt_mode: append -> injected, none -> not injected.
+    system_prompt_mode: none
+
+- name: mini_swe_codex
+  _target_: psrl.workers.agent_loop.loops.mini_swe_harness_agent_loop.MiniSWEHarnessAgentLoop
+  sandbox_config: *sandbox_config
+  harness:
+    kind: codex
+    executable: codex
+    trajectory_format: codex_jsonl
+    # Drives Codex's `model_reasoning_effort` and the catalog's default reasoning
+    # level, while the adapter's model catalog enables `apply_patch`.
+    reasoning_effort: medium
+    compaction:
+      enabled: true
+      compact_percent: 75
