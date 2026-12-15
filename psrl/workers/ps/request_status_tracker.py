@@ -331,6 +331,32 @@ class RequestStatusTracker:
             self._request_id_to_status[req_id] = status[i]
             self._status_to_request_ids[status[i]].add(req_id)
 
+    def is_request_aborted(self, request_id: int) -> bool:
+        """Return whether `request_id` is currently marked aborted without consuming it."""
+        return request_id in self._abort_request_ids
+
+    def readmit_requests(self, request_ids: list[int] | int, *, is_validate: bool = False) -> None:
+        """Clear abort records and re-register request IDs as PENDING for a fresh attempt."""
+        if not isinstance(request_ids, list):
+            request_ids = [request_ids]
+        rollout_n = self.val_rollout_n if is_validate else self.rollout_n
+        for req_id in request_ids:
+            self._abort_request_ids.discard(req_id)
+            status = self._request_id_to_status.pop(req_id, None)
+            if status is not None:
+                self._status_to_request_ids[status].discard(req_id)
+            self._request_infos[req_id] = EntryInfo(
+                prompt_id=req_id // rollout_n,
+                request_idx=req_id % rollout_n,
+                rollout_instance_id=INVALID_ROLLOUT_INSTANCE_ID,
+                model_version=-1,
+                n_trajectory=1,
+                is_validate=is_validate,
+            )
+            self._request_id_to_status[req_id] = PSRL_RequestStatus.PENDING
+            self._status_to_request_ids[PSRL_RequestStatus.PENDING].add(req_id)
+        psrl_logger.info(f"Readmitted requests for a fresh attempt: {request_ids}.")
+
     def _check_aborted_request(self, request_id: int, remove: bool = True) -> bool:
         """Check if the request is aborted and remove it from the status tracker if needed.
 
@@ -640,12 +666,18 @@ class RequestStatusTracker:
         assert version >= 0, "Version must be a non-negative integer."
 
         abort_request_ids = set()
+        lowest_still_running = None
         for req_id, info in self._request_infos.items():
-            if req_id in self._abort_request_ids:
+            if req_id in self._abort_request_ids or info.is_validate:
                 continue
-            if not info.is_validate and info.model_version == version:
+            if info.model_version == version:
                 abort_request_ids.add(req_id)
-        self._running_min_version = max(self._running_min_version, version + 1)
+            elif lowest_still_running is None or info.model_version < lowest_still_running:
+                lowest_still_running = info.model_version
+        if lowest_still_running is None or lowest_still_running > version:
+            self._running_min_version = max(self._running_min_version, version + 1)
+        elif lowest_still_running < self._running_min_version:
+            self._running_min_version = lowest_still_running
         return abort_request_ids
 
     def update_request_version(self, request_id: list[int] | int, new_version: int):

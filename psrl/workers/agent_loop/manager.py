@@ -78,6 +78,15 @@ class BoundedIdSet:
         return len(self._ids)
 
 
+def _root_cause(failure_summary: str | None, terminate_reason) -> str:
+    """Format a worker-captured diagnosis, never returning blank text."""
+    body = (failure_summary or "").strip()
+    if body:
+        return body
+    reason = terminate_reason.value if terminate_reason is not None else "<unset>"
+    return f"<the worker captured no underlying exception; terminate_reason={reason}>"
+
+
 class PSRL_AgentLoopManager:
     def __init__(
         self,
@@ -214,12 +223,28 @@ class PSRL_AgentLoopManager:
         # Preserve an all-failed validation result for waiters that register late.
         self._val_round_all_failed: bool = False
 
-        # Count consecutive failed refills and reset on successful occupancy. Unbounded failure means no progress.
+        # Per-round validation retry state (keeps the evaluation set fixed across transient faults).
+        self.val_retry_limit = max(1, int(self.config.psrl.agentic_rl.get("val_retry_limit", 1)))
+        self._val_attempts: dict[int, int] = {}
+        self._val_round_prompts: dict[int, TensorDict] = {}
+
+        # Live training prompt rows and per-child retry counts for in-place member refill.
+        self._train_round_prompts: dict[int, TensorDict] = {}
+        self.train_member_retry_limit = max(1, int(self.config.psrl.agentic_rl.get("train_member_retry_limit", 3)))
+        self._train_member_attempts: dict[int, int] = {}
+
+        # Refill and capacity admission breakers (train only).
         self.refill_failure_threshold = self.config.psrl.agentic_rl.get("refill_failure_threshold", 32)
+        self.capacity_failure_threshold = self.config.psrl.agentic_rl.get("capacity_failure_threshold", 4)
         self._consecutive_group_failures = 0
+        self._capacity_failure_streak = 0
         self._group_failure_reasons: Counter = Counter()
+        self._coordination_failures: Counter = Counter()
+        self._grading_capacity_faults: set[int] = set()
+        self._shutting_down = False
         # Consumers must see failures even when they register after inference has stopped.
         self._pipeline_failure: str | None = None
+        self.buffer_wait_log_interval_s = float(self.config.psrl.agentic_rl.get("buffer_wait_log_interval_s", 60))
 
         # Build logger
         self.log_prefix = "AgentLoopManager"
@@ -298,6 +323,8 @@ class PSRL_AgentLoopManager:
         # a fresh group as already-failed. The train record is deliberately untouched.
         self._failed_val_group_ids.clear()
         self._val_round_all_failed = False
+        self._val_attempts.clear()
+        self._val_round_prompts.clear()
 
     def _requires_reward_commit(self) -> bool:
         return self.config.reward.launch_reward_fn_async or bool(
@@ -333,6 +360,7 @@ class PSRL_AgentLoopManager:
 
     async def stop_busy_loop(self):
         """Stop the busy loop and wait for all tasks to complete."""
+        self._shutting_down = True
         if (
             (not self.train_dispatch_task or self.train_dispatch_task.done())
             and (not self.val_dispatch_task or self.val_dispatch_task.done())
@@ -386,6 +414,7 @@ class PSRL_AgentLoopManager:
                         version_tag=[r["version_tag"] for r in val_results],
                         n_trajectory=[r.get("n_trajectory", 1) for r in val_results],
                         is_validate=True,
+                        terminate_reason=[r.get("terminate_reason") for r in val_results],
                     )
                 except Exception:
                     request_ids = [r["request_id"] for r in val_results]
@@ -534,46 +563,74 @@ class PSRL_AgentLoopManager:
 
         tu.assign_non_tensor_stack(data, "version_tag", [-1] * len(data))
         psrl_logger.info(f"Retry dispatch: requests={len(data)}, prompts={len(data) // rollout_n}.")
-        await self._inner_dispatch_data(data, is_validate=False)
+        dispatched = await self._inner_dispatch_data(data, is_validate=False)
 
         # Account retry dispatches in the staleness throttle so that
         # `_train_dispatch_data` doesn't over-dispatch on top of retry bursts.
-        self._request_counter += len(data)
-        return len(data)
+        self._request_counter += dispatched
+        return dispatched
 
-    def _reset_group_failure_streak(self) -> None:
-        """Clear the refill breaker's failure streak after a group is occupied.
-
-        One occupied group proves the rollout pipeline can still produce trainable
-        data, so the preceding failures were sporadic rather than deterministic.
-        Resetting here is what keeps a long run from tripping on accumulated noise.
-        """
+    def _reset_group_failure_streak(self, *, capacity_fault: bool = False) -> None:
+        """Clear the refill breaker's failure streaks after a group is occupied."""
+        if not capacity_fault:
+            self._capacity_failure_streak = 0
         if self._consecutive_group_failures:
             self._consecutive_group_failures = 0
             self._group_failure_reasons.clear()
 
     def _record_group_failure(self, terminate_reason: TerminateReason | None) -> None:
-        """Account one failed training group against the refill breaker.
-
-        Args:
-            terminate_reason (TerminateReason | None): Why the rollout produced no
-                data. Recorded so the breaker can name the dominant cause instead of
-                reporting a bare count.
-        """
-        self._consecutive_group_failures += 1
+        """Account one failed training group against the run's breakers."""
         reason = terminate_reason.value if terminate_reason is not None else TerminateReason.UNKNOWN.value
+        if self._shutting_down:
+            psrl_logger.info("Group failure during shutdown ignored for the refill breaker: reason=%s.", reason)
+            return
+        if terminate_reason is TerminateReason.SANDBOX_CAPACITY_TIMEOUT:
+            self._coordination_failures[reason] += 1
+            self._record_capacity_failure(reason, phase="rollout admission")
+            return
+        counted = terminate_reason is None or terminate_reason.counts_toward_refill_breaker()
+        if not counted:
+            self._coordination_failures[reason] += 1
+            self._report_coordination_failures()
+            return
+
+        self._consecutive_group_failures += 1
         self._group_failure_reasons[reason] += 1
 
         if self._consecutive_group_failures >= self.refill_failure_threshold:
-            breakdown = ", ".join(f"{reason}={count}" for reason, count in self._group_failure_reasons.most_common())
+            breakdown = ", ".join(f"{r}={count}" for r, count in self._group_failure_reasons.most_common())
             self.fail_pipeline(
                 f"{self._consecutive_group_failures} consecutive rollout group failures with no group "
                 f"succeeding in between (threshold={self.refill_failure_threshold}). "
                 f"Terminate reasons: {breakdown}. Every failed group was replaced by a fresh prompt, so "
-                f"the buffer never filled and training made no progress. This is an environment or task "
-                f"harness fault rather than a transient error. Raise "
+                f"the buffer never filled and training made no progress. Raise "
                 f"psrl.agentic_rl.refill_failure_threshold only if these failures are genuinely sporadic."
             )
+
+    def _record_capacity_failure(self, reason: str, *, phase: str) -> None:
+        """Account one training group lost to capacity admission and fail fast on starvation."""
+        if self.capacity_failure_threshold <= 0:
+            self._report_coordination_failures()
+            return
+        self._capacity_failure_streak += 1
+        if self._capacity_failure_streak < self.capacity_failure_threshold:
+            return
+        breakdown = ", ".join(f"{name}={count}" for name, count in self._coordination_failures.most_common())
+        self.fail_pipeline(
+            f"{self._capacity_failure_streak} consecutive training groups could not get a sandbox during "
+            f"{phase} (threshold={self.capacity_failure_threshold}). Coordination reasons: {breakdown}."
+        )
+
+    def _report_coordination_failures(self) -> None:
+        """Log periodic summaries for coordination faults without tripping the harness breaker."""
+        total = sum(self._coordination_failures.values())
+        if total < self.refill_failure_threshold or total % self.refill_failure_threshold:
+            return
+        breakdown = ", ".join(f"{reason}={count}" for reason, count in self._coordination_failures.most_common())
+        psrl_logger.error(
+            f"{total} rollout groups failed for coordination reasons: {breakdown}. "
+            "Check sandbox capacity admission and lifecycle settings."
+        )
 
     def fail_pipeline(
         self,
@@ -745,47 +802,135 @@ class PSRL_AgentLoopManager:
             accumulated_buffer_size.pop(buffer_id, None)
         return add_buffer
 
+    def _retain_group_prompts(self, batch: TensorDict, *, is_validate: bool) -> None:
+        """Retain per-parent prompt rows so failed members can be re-dispatched in place."""
+        if is_validate and self.val_retry_limit <= 1:
+            return
+        rollout_n = self.val_rollout_n if is_validate else self.rollout_n
+        parent_ids = tu.get(batch, "parent_id") if rollout_n > 1 else tu.get(batch, "uid")
+        rows_by_parent: dict[int, list[int]] = {}
+        for row, parent_id in enumerate(parent_ids):
+            rows_by_parent.setdefault(int(parent_id), []).append(row)
+        target = self._val_round_prompts if is_validate else self._train_round_prompts
+        for parent_id, rows in rows_by_parent.items():
+            target[parent_id] = batch[rows]
+
+    def _forget_group_prompts(self, parent_id: int, *, is_validate: bool) -> None:
+        """Release retained prompt rows and retry counts once a group finishes or is replaced."""
+        if is_validate:
+            self._val_round_prompts.pop(parent_id, None)
+            self._val_attempts.pop(parent_id, None)
+        else:
+            self._train_round_prompts.pop(parent_id, None)
+            for uid in range(parent_id * self.rollout_n, (parent_id + 1) * self.rollout_n):
+                self._train_member_attempts.pop(uid, None)
+
+    async def _refill_member(
+        self,
+        parent_id: int,
+        failed_uid: int,
+        is_validate: bool,
+        terminate_reason: TerminateReason | None,
+        failure_summary: str | None = None,
+    ) -> bool:
+        """Re-run one failed child in place, leaving its group and siblings intact."""
+        retry_limit = self.val_retry_limit if is_validate else self.train_member_retry_limit
+        if terminate_reason is not None and not (terminate_reason.is_coordination_fault or terminate_reason.is_error):
+            return False
+
+        if not await self.ps_manager_handle.is_request_aborted.remote(failed_uid):
+            return True
+
+        group = (self._val_round_prompts if is_validate else self._train_round_prompts).get(parent_id)
+        rollout_n = self.val_rollout_n if is_validate else self.rollout_n
+        index = failed_uid - parent_id * rollout_n
+        if group is None or not (0 <= index < group.shape[0]):
+            return False
+        if is_validate:
+            attempts = self._val_attempts.get(parent_id, 1)
+            if attempts >= retry_limit:
+                return False
+        else:
+            attempts = self._train_member_attempts.get(failed_uid, 0) + 1
+            if attempts > retry_limit:
+                return False
+
+        prompt = group[index : index + 1]
+        await self.ps_manager_handle.readmit_requests.remote([failed_uid], is_validate=is_validate)
+        tu.assign_non_tensor_stack(prompt, "version_tag", [self.curr_ps_version_tag if is_validate else -1])
+        if await self._inner_dispatch_data(prompt, is_validate=is_validate, retain_prompts=False) != 1:
+            return False
+
+        if is_validate:
+            self._val_attempts[parent_id] = attempts + 1
+        else:
+            self._train_member_attempts[failed_uid] = attempts
+            self._request_counter += 1
+        psrl_logger.warning(
+            "notify_group_failed: refilled member uid=%s parent_id=%s attempt=%d/%d "
+            "(reason=%s, validate=%s), siblings left running.\n%s",
+            failed_uid,
+            parent_id,
+            attempts + 1 if is_validate else attempts,
+            retry_limit,
+            terminate_reason.value if terminate_reason is not None else TerminateReason.UNKNOWN.value,
+            is_validate,
+            _root_cause(failure_summary, terminate_reason)[:2000],
+        )
+        return True
+
     async def notify_group_failed(
         self,
         parent_id: int,
         failed_uid: int,
         is_validate: bool,
         terminate_reason: TerminateReason | None = None,
+        failure_summary: str | None = None,
     ):
-        """Recover a rollout group after one child fails without producing data.
-
-        Args:
-            parent_id (int): Prompt id of the group that lost a child.
-            failed_uid (int): Child request id that failed.
-            is_validate (bool): Whether the group belongs to a validation round.
-            terminate_reason (TerminateReason | None): Why the child produced no data.
-                Recorded on the train path so the refill breaker can name the cause.
-        """
+        """Recover a rollout group after one child fails without producing data."""
         async with AsyncBusyPollingRayLock(self.ps_manager_handle):
             rollout_n = self.val_rollout_n if is_validate else self.rollout_n
+            if await self._refill_member(parent_id, failed_uid, is_validate, terminate_reason, failure_summary):
+                return
+
             failed_group_ids = self._failed_val_group_ids if is_validate else self._failed_train_group_ids
             if parent_id in failed_group_ids:
-                psrl_logger.warning(
-                    f"Duplicate group failure: parent_id={parent_id}, "
-                    f"is_validate={is_validate}, failed_uid={failed_uid}. Skipping."
+                psrl_logger.debug(
+                    "Duplicate group failure: parent_id=%s, is_validate=%s, failed_uid=%s. Skipping.",
+                    parent_id,
+                    is_validate,
+                    failed_uid,
                 )
                 return
             failed_group_ids.add(parent_id)
+            self._grading_capacity_faults.discard(parent_id)
+
+            psrl_logger.error(
+                "notify_group_failed: root cause for parent_id=%s failed_uid=%s (terminate_reason=%s):\n%s",
+                parent_id,
+                failed_uid,
+                terminate_reason.value if terminate_reason is not None else "<unset>",
+                _root_cause(failure_summary, terminate_reason),
+            )
 
             all_child_uids = [parent_id * rollout_n + i for i in range(rollout_n)]
+            if not is_validate:
+                self._forget_group_prompts(parent_id, is_validate=False)
             sibling_uids = [uid for uid in all_child_uids if uid != failed_uid]
-            if sibling_uids:
-                psrl_logger.info(
-                    "notify_group_failed: aborting %d sibling uids=%s for parent_id=%s.",
-                    len(sibling_uids),
-                    sibling_uids,
+            abort_uids = all_child_uids if not is_validate else sibling_uids
+            if abort_uids:
+                psrl_logger.warning(
+                    "notify_group_failed: aborting %d child uids=%s for parent_id=%s while replacing group.",
+                    len(abort_uids),
+                    abort_uids,
                     parent_id,
                 )
-                await self.ps_manager_handle.abort_requests.remote(sibling_uids, blocking=False)
+                await self.ps_manager_handle.abort_requests.remote(abort_uids, blocking=False)
 
             await self._purge_tracker_group(parent_id, rollout_n, is_validate)
 
             if is_validate:
+                self._forget_group_prompts(parent_id, is_validate=True)
                 if self.val_buffer_size is None or self.val_buffer_size <= 0:
                     psrl_logger.warning(
                         "notify_group_failed: val_buffer_size=%s, cannot shrink for parent_id=%s.",
@@ -801,34 +946,17 @@ class PSRL_AgentLoopManager:
                 )
                 for buffer_id, accumulated_size in list(self.val_accumulated_buffer_size.items()):
                     if accumulated_size == self.val_buffer_size and buffer_id not in self.val_data_buffers:
-                        psrl_logger.info(
-                            "notify_group_failed (val): buffer_id=%d now meets "
-                            "adjusted val_buffer_size=%d, assembling and firing.",
-                            buffer_id,
-                            self.val_buffer_size,
-                        )
                         await self._flush_ready_buffer(buffer_id, is_validate=True)
 
-                # Wake pending waiters with an empty batch when every validation group
-                # fails, preventing a permanent wait.
                 if self.val_buffer_size <= 0:
-                    # Latch the all-failed state so a waiter registering after this
-                    # last failure (race) still observes it instead of blocking.
                     self._val_round_all_failed = True
                     empty_batch = KVBatchMeta(keys=[], tags=[], partition_id="val")
                     for waiter_buffer_id in list(self._val_buffer_waiters.keys()):
-                        psrl_logger.warning(
-                            "notify_group_failed (val): all groups failed (val_buffer_size=0). "
-                            "waking waiter for buffer_id=%d with an empty batch to avoid deadlock.",
-                            waiter_buffer_id,
-                        )
                         for fut in self._val_buffer_waiters[waiter_buffer_id]:
                             if not fut.done():
                                 fut.set_result(empty_batch)
                         del self._val_buffer_waiters[waiter_buffer_id]
             else:
-                # Replace each failed training group directly so the target success
-                # count remains unchanged. Dataset sampling cycles until shutdown.
                 self._record_group_failure(terminate_reason)
                 dispatched = await self._refill_failed_group(
                     n_prompts=1,
@@ -872,25 +1000,41 @@ class PSRL_AgentLoopManager:
         self.curr_ps_version_tag = version
         psrl_logger.info(f"Initialized resume PS version: version={version}.")
 
-    async def _inner_dispatch_data(self, data: TensorDict, is_validate: bool = False):
-        """Update request status to RUNNING in PSManager, then fan out to workers."""
-        # Rows are ordered as contiguous groups of `rollout_n` children per parent.
+    async def _inner_dispatch_data(
+        self,
+        data: TensorDict,
+        is_validate: bool = False,
+        *,
+        retain_prompts: bool = True,
+    ) -> int:
+        """Update request status to RUNNING in PSManager, then fan out accepted rows to workers."""
         uids = tu.get(data, "uid")
         versions = tu.get(data, "version_tag")
 
-        # Update request status from PENDING to RUNNING
         update_status_success = await self.ps_manager_handle.update_request_status.remote(
             uids,
             PSRL_RequestStatus.RUNNING,
             model_version=versions,
             is_validate=is_validate,
         )
-        if not update_status_success:
-            return
+        results = (
+            list(update_status_success)
+            if isinstance(update_status_success, list)
+            else [bool(update_status_success)] * len(uids)
+        )
+        accepted = [i for i, ok in enumerate(results) if ok]
+        if not accepted:
+            return 0
+        if len(accepted) < len(uids):
+            data = data[accepted]
+
+        if retain_prompts and not is_validate:
+            self._retain_group_prompts(data, is_validate=False)
 
         dispatch_plan = self.get_dispatch_plan(data, is_validate=is_validate)
         for worker_index, batch in dispatch_plan.items():
             self.agent_loop_workers[worker_index].add_agent_program.remote(batch)
+        return len(accepted)
 
     def get_dispatch_plan(self, data: TensorDict, is_validate: bool = False) -> dict[int, TensorDict]:
         """Round-robin dispatch plan keyed by worker index, co-locating siblings.
@@ -922,6 +1066,7 @@ class PSRL_AgentLoopManager:
         version_tag: int | list[int],
         n_trajectory: int | list[int] = 1,
         is_validate: bool = False,
+        terminate_reason: TerminateReason | list[TerminateReason | None] | None = None,
     ) -> list[PayloadState]:
         """Flat-arg RPC invoked by rollout workers once a request finishes.
 
@@ -947,14 +1092,22 @@ class PSRL_AgentLoopManager:
                 version_tag,
             )
             n_trajectories = n_trajectory if isinstance(n_trajectory, list) else [n_trajectory] * len(request_ids)
+            terminate_reasons = (
+                terminate_reason if isinstance(terminate_reason, list) else [terminate_reason] * len(request_ids)
+            )
         else:
-            request_ids, prompt_ids, rollout_instance_ids, version_tags, n_trajectories = (
+            request_ids, prompt_ids, rollout_instance_ids, version_tags, n_trajectories, terminate_reasons = (
                 [request_id],
                 [prompt_id],
                 [rollout_instance_id],
                 [version_tag],
                 [n_trajectory],
+                [terminate_reason],
             )
+        if not is_validate:
+            for pid, reason in zip(prompt_ids, terminate_reasons):
+                if reason is TerminateReason.GRADER_CAPACITY_TIMEOUT:
+                    self._grading_capacity_faults.add(int(pid))
 
         if not request_ids:
             return []
@@ -1157,10 +1310,17 @@ class PSRL_AgentLoopManager:
                     continue
                 for job_position in job_positions:
                     dispositions[job_position] = PayloadState.OCCUPIED
+                occupied_prompt_id = getattr(prompt_entry_info, "prompt_id", None)
+                if occupied_prompt_id is not None:
+                    self._forget_group_prompts(int(occupied_prompt_id), is_validate=is_validate)
                 if not is_validate:
-                    # A group reaching OCCUPIED is the only proof that rollouts can
-                    # still produce trainable data, so it is the breaker's reset point.
-                    self._reset_group_failure_streak()
+                    starved = occupied_prompt_id in self._grading_capacity_faults
+                    self._grading_capacity_faults.discard(occupied_prompt_id)
+                    if starved:
+                        reason = TerminateReason.GRADER_CAPACITY_TIMEOUT.value
+                        self._coordination_failures[reason] += 1
+                        self._record_capacity_failure(reason, phase="grading admission")
+                    self._reset_group_failure_streak(capacity_fault=starved)
 
                 psrl_logger.debug(
                     f"Occupied prompt: entry={prompt_entry_info!r}, buffer_id={buffer_id}, occupy_num={occupy_num}."
@@ -1836,8 +1996,36 @@ class PSRL_AgentLoopManager:
         psrl_logger.info(f"Waiting for training buffer: buffer_id={buffer_id}.")
         fut = asyncio.get_event_loop().create_future()
         self._train_buffer_waiters.setdefault(buffer_id, []).append(fut)
-        batch_meta = await fut
-        return batch_meta
+        return await self._await_buffer_future(fut, buffer_id=buffer_id, is_validate=False)
+
+    async def _await_buffer_future(self, fut: asyncio.Future, *, buffer_id: int, is_validate: bool) -> KVBatchMeta:
+        """Await a buffer future, logging periodic progress until it resolves."""
+        while True:
+            done, _ = await asyncio.wait({fut}, timeout=self.buffer_wait_log_interval_s)
+            if fut in done:
+                return fut.result()
+            self._raise_if_pipeline_failed()
+            psrl_logger.warning(self._buffer_wait_progress(buffer_id, is_validate))
+
+    def _buffer_wait_progress(self, buffer_id: int, is_validate: bool) -> str:
+        """Describe why a buffer is still incomplete."""
+        if is_validate:
+            accumulated = self.val_accumulated_buffer_size.get(buffer_id)
+            expected = self.val_buffer_size
+        else:
+            accumulated = self.train_accumulated_buffer_size.get(buffer_id)
+            expected = self.ready_entries_per_buffer
+        pending = "" if expected is None or accumulated is None else f" pending_groups={expected - accumulated}"
+        retries = "" if not is_validate else f" val_attempts={sum(self._val_attempts.values())}"
+        return (
+            f"Buffer wait: buffer_id={buffer_id} validate={is_validate} "
+            f"accumulated={accumulated}/{expected} "
+            f"refill_failures={sum(self._group_failure_reasons.values())} "
+            f"consecutive_group_failures={self._consecutive_group_failures} "
+            f"coordination_failures={sum(self._coordination_failures.values())} "
+            f"capacity_failures={self._capacity_failure_streak}/{self.capacity_failure_threshold}"
+            f"{pending}{retries}."
+        )
 
     async def wait_for_training_chunk(self, buffer_id: int, chunk_index: int) -> tuple["KVBatchMeta", bool]:
         """
@@ -1917,7 +2105,7 @@ class PSRL_AgentLoopManager:
         psrl_logger.info(f"Waiting for validation buffer: buffer_id={buffer_id}.")
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self._val_buffer_waiters.setdefault(buffer_id, []).append(fut)
-        return await fut
+        return await self._await_buffer_future(fut, buffer_id=buffer_id, is_validate=True)
 
     async def generate_validate_sequences(self) -> int:
         """Dispatch a validation batch and return its buffer ID."""
@@ -1927,6 +2115,7 @@ class PSRL_AgentLoopManager:
         prompt_num = len(test_batch) // self.val_rollout_n
         self.set_val_buffer_size(prompt_num)
         await self.ps_manager_handle.set_val_staleness_inventory_capacity.remote(prompt_num)
+        self._retain_group_prompts(test_batch, is_validate=True)
 
         # Batch dispatch: register all request IDs and send the full batch in one
         # call for maximal dispatch throughput and vLLM batching efficiency.

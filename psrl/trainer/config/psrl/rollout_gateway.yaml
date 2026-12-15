@@ -31,3 +31,16 @@ grpc_registration_health_rpc_timeout_s: 5.0
 # Buffer and replay KV events after sequence gaps.
 # Disabled because inline monitoring tolerates gaps and avoids replay indexing failures.
 enable_kv_event_replay: False
+
+# Enable TITO debug comparator in SMG.
+tito_debug: False
+
+# TITO session snapshot wire format (`compact` stores each tree node once, `expanded` returns per-trajectory copies).
+tito_snapshot_format: compact
+
+# Tool-input canonicalizer for TITO prefix hashing (`none` or `claude_code`).
+tito_tool_normalization: claude_code
+tito_workdir: /testbed
+
+# Drop abandoned rollback leaves from TITO session snapshots.
+tito_drop_dead_leaves: True

@@ -648,6 +648,10 @@ class PSManager(RequestStatusTracker):
                     entry_info.rollout_instance_id = [entry_info.rollout_instance_id[i] for i in update_idxs]
                 if isinstance(entry_info.model_version, list):
                     entry_info.model_version = [entry_info.model_version[i] for i in update_idxs]
+                if isinstance(entry_info.n_trajectory, list) and len(entry_info.n_trajectory) == len(
+                    entry_info.request_idx
+                ):
+                    entry_info.n_trajectory = [entry_info.n_trajectory[i] for i in update_idxs]
                 psrl_logger.info(
                     f"Aborted requests from buffer {buffer_id}, entry {entry_id}, prompt {prompt_id}. "
                     f"Old request indices: {entry_info.request_idx}. "
@@ -719,6 +723,12 @@ class PSManager(RequestStatusTracker):
                 f"Checking abort for version: {version_to_abort}. "
                 f"Required buffer range: {buffer_range}. Ready buffers: {ready_buffer_ids}."
             )
+            if version_to_abort in self.staleness_inventory.get_buffers_not_ready():
+                psrl_logger.info(
+                    f"Not aborting version {version_to_abort}: its buffer is still not ready, "
+                    "so its running requests are the ones that will complete it."
+                )
+                break
             if buffer_range.issubset(ready_buffer_ids):
                 curr_abort_versions.add(version_to_abort)
                 self.check_abort_versions.discard(version_to_abort)

@@ -20,6 +20,7 @@ from psrl.utils.logger import (
     log_dual_events,
 )
 from psrl.utils.server.command import Command, CommandExtension, CommandType
+from psrl.utils.transfer_queue.payload import response_lengths
 from psrl.workers.ps.request_status_tracker import PSRL_RequestStatus
 
 psrl_logger = logging.getLogger(__name__)
@@ -314,15 +315,9 @@ class RewardLoopManager(CommandExtension):
         data["reward_extra_info"] = reward_extra_infos
         data["reward_score"] = reward_scores
 
-        response_data = await tq.async_kv_batch_get(
-            keys=real_keys,
-            partition_id=reward_batch.partition_id,
-            select_fields=["response_mask"],
-        )
-        response_mask = response_data["response_mask"]
-        rm_scores = torch.zeros_like(response_mask, dtype=torch.float32)
-        rm_scores[:, -1] = torch.as_tensor(reward_scores, dtype=rm_scores.dtype, device=rm_scores.device)
-        data["rm_scores"] = rm_scores
+        lengths = await self._response_lengths(real_keys, reward_batch.partition_id)
+        rm_scores = self._build_rm_scores(lengths, reward_scores.tolist())
+        data["rm_scores"] = list_of_dict_to_tensordict([{"rm_scores": row} for row in rm_scores])["rm_scores"]
 
         await tq.async_kv_batch_put(
             keys=real_keys,
@@ -337,7 +332,6 @@ class RewardLoopManager(CommandExtension):
             "reward_score": 0.0,
             "reward_extra_info": {},
             "reward_metrics": {},
-            "response_len": 1,
         }
 
     def _next_attempt_id(self) -> int:
@@ -434,8 +428,6 @@ class RewardLoopManager(CommandExtension):
                 )
             if result.get("error") is not None:
                 reward = {"reward_error": result["error"]}
-            if reward is not None:
-                reward["response_len"] = result["response_len"]
             await self._set_reward_for_request_keys(result["request_keys"], reward)
 
     async def _set_reward_for_request_keys(self, request_keys: list[str], reward: dict[str, Any] | None):
@@ -454,7 +446,6 @@ class RewardLoopManager(CommandExtension):
                         **teacher.pop(field_name, {}),
                     }
                 per_key_reward.update(teacher)
-                per_key_reward["response_len"] = teacher["teacher_logprobs"].shape[0]
             self.request_key_to_attempt.pop(request_key, None)
             self.request_key_to_worker.pop(request_key, None)
             if request_key in self.request_key_to_future:
@@ -571,9 +562,38 @@ class RewardLoopManager(CommandExtension):
     def _requires_teacher(self) -> bool:
         return bool(getattr(getattr(self.config, "distillation", None), "enabled", False)) and not self.is_validate
 
+    @staticmethod
+    def _build_rm_scores(lengths: list[int], scores: list[float]) -> list[torch.Tensor]:
+        """Build one per-token `rm_scores` row per trajectory from its own response length."""
+        rows = []
+        for length, score in zip(lengths, scores, strict=True):
+            row = torch.zeros(int(length), dtype=torch.float32)
+            if row.numel():
+                row[-1] = float(score)
+            rows.append(row)
+        return rows
+
+    async def _response_lengths(self, keys: list[str], partition_id: str) -> list[int]:
+        """Return each key's own response length in tokens, ordered like `keys`."""
+        data = await tq.async_kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["responses"])
+        responses = data["responses"]
+        per_row = response_lengths(responses)
+        if per_row is not None and per_row.numel() == len(keys):
+            return [int(length) for length in per_row.tolist()]
+        return [int(responses.shape[-1])] * len(keys)
+
     async def _commit_rewards(self, request_keys: list[str], padding_keys: set[str]) -> None:
         """Publish scalar rewards and per-trajectory targets before exposing readiness."""
+        if not request_keys:
+            return
+        partition_id = "val" if self.is_validate else "train"
+        real_keys = [key for key in request_keys if key not in padding_keys]
+        real_lengths = await self._response_lengths(real_keys, partition_id) if real_keys else []
+        key_to_length = dict(zip(real_keys, real_lengths, strict=True))
+
         fields = []
+        lengths = []
+        scores = []
         for request_key in request_keys:
             if request_key in padding_keys:
                 reward = self._default_reward_result()
@@ -585,7 +605,8 @@ class RewardLoopManager(CommandExtension):
             if reward is not None and "reward_error" in reward:
                 raise RuntimeError(f"Reward computation failed for {request_key!r}: {reward['reward_error']}.")
             row = (reward or self._default_reward_result()).copy()
-            response_length = max(row.pop("response_len", 1), 1)
+            row.pop("response_len", None)
+            response_length = 1 if request_key in padding_keys else key_to_length[request_key]
             if self._requires_teacher():
                 loss = self.config.distillation.distillation_loss
                 use_topk = get_distillation_loss_settings(loss.loss_mode).use_topk
@@ -599,19 +620,21 @@ class RewardLoopManager(CommandExtension):
                 validate_teacher_targets(row, response_length, width, padding=request_key in padding_keys)
             if "teacher_weight" in row:
                 row["teacher_weight"] = torch.tensor(row["teacher_weight"], dtype=torch.float32)
-            scores = torch.zeros(response_length, dtype=torch.float32)
-            scores[-1] = float(row.get("reward_score", 0.0))
-            row["rm_scores"] = scores
+            lengths.append(response_length)
+            scores.append(float(row.get("reward_score", 0.0)))
             fields.append(row)
-        if request_keys:
-            await tq.async_kv_batch_put(
-                keys=request_keys,
-                partition_id="val" if self.is_validate else "train",
-                fields=list_of_dict_to_tensordict(fields),
-            )
-            for key in request_keys:
-                self.request_key_to_reward.pop(key, None)
-                self.request_key_to_future.pop(key, None)
+
+        rm_scores = self._build_rm_scores(lengths, scores)
+        for row, rm_score in zip(fields, rm_scores, strict=True):
+            row["rm_scores"] = rm_score
+        await tq.async_kv_batch_put(
+            keys=request_keys,
+            partition_id=partition_id,
+            fields=list_of_dict_to_tensordict(fields),
+        )
+        for key in request_keys:
+            self.request_key_to_reward.pop(key, None)
+            self.request_key_to_future.pop(key, None)
 
     async def wait_for_reward_of_requests(self, requests: KVBatchMeta) -> KVBatchMeta:
         """Wait for reward fields and publish them atomically to the correct partition."""

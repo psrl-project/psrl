@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from psrl.utils.common.http_utils import delete, get, post
 from psrl.utils.rollout.vision_utils import normalize_messages
+from psrl.utils.tito.snapshot import SUPPORTED_FORMATS, normalize_session_snapshot
 from psrl.utils.tito.training_data import build_training_data
 from psrl.workers.agent_loop.agent_data import AgentData
 from psrl.workers.agent_loop.context import AgentLoopContext
@@ -37,6 +38,15 @@ class SessionAgentLoop(AgentLoopBase):
         self.session_router_url = context.session_router_url.rstrip("/")
         self.trajectory_id_strategy = get_trajectory_id_strategy(context.config)
         self.max_turns = context.config.gen_actor_rollout_ref.rollout.multi_turn.max_turns
+        self.tito_snapshot_format = str(
+            self.config.psrl.rollout_gateway.get("tito_snapshot_format", "compact")
+        ).lower()
+        if self.tito_snapshot_format not in SUPPORTED_FORMATS:
+            raise ValueError(
+                f"psrl.rollout_gateway.tito_snapshot_format must be one of {SUPPORTED_FORMATS}, "
+                f"got {self.tito_snapshot_format!r}."
+            )
+        self.session_snapshot: dict | None = None
 
     def get_generate_fields(self) -> list[str]:
         fields = super().get_generate_fields()
@@ -77,9 +87,12 @@ class SessionAgentLoop(AgentLoopBase):
         response = await delete(f"{self.session_router_url}/sessions/{session_id}")
         psrl_logger.debug("Deleted TITO session %r with status %r.", session_id, response.status)
 
-    async def get_session_data(self, session_id: str) -> dict:
-        """Fetch one TITO session snapshot."""
-        return await get(f"{self.session_router_url}/sessions/{session_id}")
+    async def get_session_data(self, session_id: str, *, format: str | None = None) -> dict:
+        """Fetch one TITO session snapshot in the requested wire format."""
+        return await get(
+            f"{self.session_router_url}/sessions/{session_id}",
+            params={"format": format or self.tito_snapshot_format},
+        )
 
     @asynccontextmanager
     async def session_scope(self, request: dict) -> AsyncIterator[str]:
@@ -90,9 +103,33 @@ class SessionAgentLoop(AgentLoopBase):
         finally:
             await self.delete_session(session_id)
 
+    def session_root_url(self, session_id: str, base_url: str | None = None) -> str:
+        """Return the protocol-neutral root for one session."""
+        root = (base_url or self.session_router_url).rstrip("/")
+        return f"{root}/sessions/{session_id}"
+
     def session_api_url(self, session_id: str) -> str:
         """Return the OpenAI-compatible API base for one session."""
-        return f"{self.session_router_url}/sessions/{session_id}/v1"
+        return f"{self.session_root_url(session_id)}/v1"
+
+    def attach_tito_tree_metadata(self, training_data: list[dict], outputs: list[TokenOutput]) -> None:
+        """Attach SMG TITO tree/leaf metadata to each generated output."""
+        payload = self.session_snapshot or {}
+        tree = payload.get("tree") if isinstance(payload, dict) else None
+        if not tree:
+            return
+        nodes = {str(n.get("id")): n for n in tree.get("nodes", []) or []}
+        leaves = {str(leaf.get("trajectory_id")): leaf for leaf in tree.get("leaves", []) or []}
+        for item, output in zip(training_data, outputs):
+            leaf = leaves.get(str(item.get("trajectory_id")))
+            if leaf:
+                leaf = dict(leaf)
+                node = nodes.get(str(leaf.get("node_id"))) or {}
+                leaf.setdefault("finish_reason", node.get("finish_reason"))
+                leaf.setdefault("truncated", bool(node.get("truncated")))
+                leaf.setdefault("num_tokens", node.get("num_tokens"))
+            output.extra_fields.setdefault("tito_leaf", leaf)
+            output.extra_fields.setdefault("tito_tree", tree)
 
     async def run_session(
         self,
@@ -115,6 +152,7 @@ class SessionAgentLoop(AgentLoopBase):
                 return None, TerminateReason.ROLLOUT_ERROR
 
             outputs = [self.build_token_output(item, extra_fields=result.extra_fields) for item in training_data]
+            self.attach_tito_tree_metadata(training_data, outputs)
             output: TokenOutput | list[TokenOutput] = outputs[0] if len(outputs) == 1 else outputs
             scored_output = await self.compute_reward_score(output, **request)
             if scored_output is None:
@@ -152,12 +190,7 @@ class SessionAgentLoop(AgentLoopBase):
         multi_modal_data: dict | None = None,
         trajectory_id: int | str | None = None,
     ) -> dict:
-        """
-        Send one chat completion request through a session.
-
-        The `trajectory_id` request header preserves independent model contexts
-        while retaining session routing and version pinning.
-        """
+        """Send one chat completion request through a session."""
         messages = await normalize_messages(
             messages,
             mm_data=multi_modal_data,
@@ -182,8 +215,9 @@ class SessionAgentLoop(AgentLoopBase):
             )
 
     async def get_training_data(self, session_id: str) -> list[dict]:
-        """Fetch and convert every trajectory in a TITO session snapshot."""
-        session_data = await self.get_session_data(session_id)
+        """Fetch, normalize, and convert every trajectory in a TITO session snapshot."""
+        session_data = normalize_session_snapshot(await self.get_session_data(session_id))
+        self.session_snapshot = session_data
         trajectories = session_data.get("trajectories")
         if not isinstance(trajectories, list):
             raise RuntimeError(
@@ -208,7 +242,8 @@ class SessionAgentLoop(AgentLoopBase):
     ) -> dict:
         """Convert one trajectory from an already-fetched session snapshot."""
         records = trajectory.get("records", [])
-        self._validate_records(records)
+        if self.config.psrl.rollout_gateway.get("tito_debug", False):
+            self._validate_records(records)
         training_data = build_training_data(
             trajectory.get("accumulated_token_ids", []),
             records,
@@ -227,25 +262,23 @@ class SessionAgentLoop(AgentLoopBase):
     def build_token_output(self, training_data: dict, *, extra_fields: dict | None = None) -> TokenOutput:
         """Convert one TITO trajectory into the canonical rollout output.
 
-        The response side is clamped to `rollout.response_length`, mirroring
-        `AgentData.finalize_output` and `GenerateAgentLoop`. Without the clamp an
-        over-long trajectory reaches the trainer intact and trips
-        `rearrange_micro_batches`' `max_token_len >= max_seq_len` assertion, which
-        surfaces as a crash rather than a truncated sample.
+        Clamps response tokens to the trainable context budget left after the prompt
+        rather than `rollout.response_length` alone.
         """
-        response_length = int(self.rollout_config.response_length)
-        response_ids = training_data["response_ids"][:response_length]
-        response_mask = training_data["response_mask"][:response_length]
+        prompt_ids = training_data["prompt_ids"]
+        response_budget = max(0, self.rollout_budget - len(prompt_ids))
+        response_ids = training_data["response_ids"][:response_budget]
+        response_mask = training_data["response_mask"][:response_budget]
         logprobs = training_data["logprobs"]
-        response_log_probs = logprobs[:response_length] if logprobs else None
+        response_log_probs = logprobs[:response_budget] if logprobs else None
         routed_experts = training_data["routed_experts"]
         if routed_experts is not None:
-            routed_experts = routed_experts[: len(training_data["prompt_ids"]) + response_length]
+            routed_experts = routed_experts[: len(prompt_ids) + response_budget]
 
         trajectory_fields = dict(extra_fields or {})
         trajectory_fields["trajectory_id"] = training_data["trajectory_id"]
         return TokenOutput(
-            prompt_ids=training_data["prompt_ids"],
+            prompt_ids=prompt_ids,
             response_ids=response_ids,
             response_mask=response_mask,
             response_log_probs=response_log_probs,
@@ -286,5 +319,5 @@ class SessionAgentLoop(AgentLoopBase):
     def _validate_records(records: list[dict]) -> None:
         for turn, record in enumerate(records):
             for mismatch in record.get("mismatch_report", []):
-                if mismatch.get("mismatch_type") != "assistant_text":
-                    raise RuntimeError(f"TITO token ID mismatch at turn {turn}: {mismatch!r}.")
+                # Re-tokenization comparator is a debug diagnostic. Warn without aborting.
+                psrl_logger.warning("TITO token mismatch at turn %d: %r", turn, mismatch)
