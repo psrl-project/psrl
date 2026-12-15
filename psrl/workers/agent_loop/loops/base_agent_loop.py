@@ -11,8 +11,8 @@ import torch
 from PIL import Image
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 from verl.utils import tensordict_utils as tu
-from verl.utils.chat_template import apply_chat_template, initialize_system_prompt
 from verl.utils.tokenizer import build_multimodal_processor_inputs, normalize_token_ids
+from verl.utils.tokenizer.chat_template import apply_chat_template, initialize_system_prompt
 
 from psrl.utils.common.http_io_thread import get_http_io_thread
 from psrl.utils.common.http_utils import (
