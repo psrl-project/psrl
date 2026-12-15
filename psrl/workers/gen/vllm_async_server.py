@@ -503,6 +503,16 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
 
         self.kv_cache_manager = await self._build_kv_cache_manager()
         args.update(self.kv_cache_manager.get_engine_kwargs())
+        if self.config.get("sampler_distribution", "disabled") != "disabled":
+            from psrl.utils.sampler_distribution import SamplerCapture
+
+            width = SamplerCapture.from_rollout_config(self.config).width
+            if args["logprobs_mode"] != "processed_logprobs":
+                raise ValueError("Sampler distribution capture requires logprobs_mode=processed_logprobs.")
+            configured_max = args.get("max_logprobs", width)
+            if configured_max != -1 and configured_max < width:
+                raise ValueError(f"vLLM max_logprobs must be at least {width} for sampler capture.")
+            args["max_logprobs"] = configured_max
 
         # SMG consumes the merged GPU and LMCache event stream through localhost.
         kv_events_args = self._build_kv_events_args()

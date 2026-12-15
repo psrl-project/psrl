@@ -1,4 +1,6 @@
-from omegaconf import DictConfig
+from dataclasses import fields as dataclass_fields
+
+from omegaconf import DictConfig, OmegaConf, open_dict
 from verl.utils.config import omega_conf_to_dataclass
 
 from psrl.trainer.ppo.batch_schedule import (
@@ -210,6 +212,74 @@ def validate_opd_config(config: DictConfig) -> None:
             raise ValueError("Dataset OPD teacher does not exactly match an active reward loop.")
 
 
+def mirror_bypass_config_to_actor(config: DictConfig) -> None:
+    """Mirror `algorithm.rollout_correction` into actor static `policy_loss` before worker init."""
+    rollout_correction = config.algorithm.get("rollout_correction", None) or {}
+    if not rollout_correction.get("bypass_mode", False):
+        return
+    actor_policy_loss = config.train_actor_rollout_ref.actor.policy_loss
+    configured_loss_mode = actor_policy_loss.get("loss_mode", "vanilla")
+    if configured_loss_mode not in ("vanilla", "bypass_mode"):
+        raise ValueError(
+            "algorithm.rollout_correction.bypass_mode=True requires "
+            "train_actor_rollout_ref.actor.policy_loss.loss_mode=bypass_mode, "
+            f"got {configured_loss_mode!r}."
+        )
+    with open_dict(actor_policy_loss):
+        actor_policy_loss["rollout_correction"] = OmegaConf.create(OmegaConf.to_container(rollout_correction))
+        actor_policy_loss["loss_mode"] = "bypass_mode"
+
+
+def validate_score_centering_config(config: DictConfig) -> None:
+    """Resolve `sampler_distribution=auto`, mirror bypass config, and validate score centering."""
+    rollout_config = config.gen_actor_rollout_ref.rollout
+    capture_mode = rollout_config.get("sampler_distribution", "disabled")
+    if capture_mode == "auto":
+        from psrl.utils.sampler_distribution import resolve_capture_mode
+
+        resolved = resolve_capture_mode("auto", top_p=rollout_config.top_p, top_k=rollout_config.top_k)
+        with open_dict(rollout_config):
+            rollout_config.sampler_distribution = resolved
+        capture_mode = resolved
+    if capture_mode not in ("disabled", "topk", "support"):
+        raise ValueError(f"Unknown sampler_distribution mode {capture_mode!r}.")
+    if capture_mode in ("topk", "support"):
+        from psrl.utils.sampler_distribution import SamplerCapture, configure_capture
+
+        capture = SamplerCapture.from_rollout_config(rollout_config)
+        configure_capture(
+            {
+                "temperature": rollout_config.temperature,
+                "top_p": rollout_config.top_p,
+                "top_k": rollout_config.top_k,
+                "min_p": rollout_config.get("min_p", 0.0),
+            },
+            capture,
+            protocol="chat",
+        )
+        if rollout_config.logprobs_mode != "processed_logprobs":
+            raise ValueError("Sampler capture requires rollout.logprobs_mode=processed_logprobs.")
+        if OmegaConf.select(rollout_config, "mtp.enable", default=False) or OmegaConf.select(
+            rollout_config, "engine_kwargs.vllm.speculative_config", default=None
+        ):
+            raise ValueError("Sampler capture requires a non-speculative rollout sampler.")
+
+    mirror_bypass_config_to_actor(config)
+    rollout_correction = config.algorithm.get("rollout_correction", None) or {}
+    if rollout_correction.get("score_centering", False):
+        from verl.trainer.config.algorithm import RolloutCorrectionConfig
+
+        known_fields = {f.name for f in dataclass_fields(RolloutCorrectionConfig)}
+        RolloutCorrectionConfig(**{k: v for k, v in rollout_correction.items() if k in known_fields})
+        if capture_mode == "disabled":
+            raise ValueError(
+                "algorithm.rollout_correction.score_centering requires "
+                "gen_actor_rollout_ref.rollout.sampler_distribution=topk, support, or auto."
+            )
+        if (config.get("distillation") or {}).get("enabled", False):
+            raise ValueError("score centering cannot be combined with distillation.")
+
+
 def validate_config(
     config: DictConfig,
     use_reference_policy: bool,
@@ -227,6 +297,7 @@ def validate_config(
     validate_nixl_actor_offload(config)
     validate_reward_loops(config)
     validate_opd_config(config)
+    validate_score_centering_config(config)
 
     train_n_gpus = config.psrl.deployment.train_ngpus_per_node * config.psrl.deployment.train_nnodes
     if not config.train_actor_rollout_ref.actor.use_dynamic_bsz:
