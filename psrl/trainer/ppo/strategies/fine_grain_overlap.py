@@ -56,6 +56,14 @@ class FineGrainOverlapStrategy(StepStrategy):
                 "clamps to mini_batch."
             )
 
+        loss_agg_mode = t.config.train_actor_rollout_ref.actor.get("loss_agg_mode", "token-mean")
+        if self.overlap_scope == "pre_step" and loss_agg_mode == "session-mean-token-mean":
+            raise ValueError(
+                "overlap_scope=pre_step is not compatible with actor.loss_agg_mode=session-mean-token-mean: "
+                "pre_step applies chunk-local per-session normalization. "
+                "Use overlap_scope=recompute or set psrl.fine_grain_overlap.granularity=none."
+            )
+
         ray.get(t.agent_loop_manager.set_chunk_size.remote(self.chunk_groups))
         psrl_logger.info(
             "FineGrainOverlapStrategy initialized: granularity=%r chunk_groups=%d overlap_scope=%r.",
@@ -185,6 +193,8 @@ class FineGrainOverlapStrategy(StepStrategy):
                 break
 
         full_batch = KVBatchMeta.concat(chunks)
+
+        self.maybe_collect_pmr(full_batch, metrics, timing_raw)
 
         # --- recompute scope: advantage + updates run on the full batch ---
         if self.overlap_scope == "recompute":

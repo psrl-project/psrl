@@ -1,6 +1,10 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+import torch
+
+from psrl.utils.routed_experts import canonicalize_routed_experts
+
 # (worker_id, data_parallel_rank)
 RolloutInstanceId = tuple[str, int]
 INVALID_ROLLOUT_INSTANCE_ID: RolloutInstanceId = ("", -1)
@@ -8,6 +12,24 @@ INVALID_ROLLOUT_INSTANCE_ID: RolloutInstanceId = ("", -1)
 # Default configuration constants
 DEFAULT_TIMEOUT = 60.0
 DEFAULT_MAX_CONNECTIONS = 2000
+
+
+def rollout_token_budget(rollout_config: Any) -> int:
+    """
+    Return the trainable context budget shared by prompt and response tokens.
+
+    A multi-turn trajectory is one sample whose real limit is the total context,
+    so prompt and response share one budget. Capping the response at
+    `rollout.response_length` alone would drop the final turns of a long episode.
+
+    Args:
+        rollout_config (Any): A rollout config exposing `prompt_length` and
+            `response_length`, either a structured config or an OmegaConf node.
+
+    Returns:
+        int: The prompt plus response token budget.
+    """
+    return int(rollout_config.prompt_length) + int(rollout_config.response_length)
 
 
 @dataclass
@@ -79,8 +101,6 @@ class TokenOutput:
 
     def as_dict(self) -> dict[str, Any]:
         """Convert the TokenOutput dataclass to a dictionary."""
-        import torch
-
         output = {
             "prompt_ids": self.prompt_ids,
             "response_ids": self.response_ids,
@@ -127,9 +147,13 @@ class TokenOutput:
                     "Importance sampling needs one logprob per response token."
                 )
 
-        routed_experts = output.pop("routed_experts", None)
+        routed_experts = canonicalize_routed_experts(
+            output.pop("routed_experts", None),
+            prompt_length=len(self.prompt_ids),
+            response_length=len(self.response_ids),
+        )
         if routed_experts is not None:
-            output["routed_experts"] = torch.tensor(routed_experts, dtype=torch.int64)
+            output["routed_experts"] = routed_experts
 
         reward_score = output.get("reward_score", None)
         if reward_score is not None:

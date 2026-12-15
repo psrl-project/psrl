@@ -2,12 +2,30 @@
 Utility helpers for working with TransferQueue's KVBatchMeta.
 """
 
+import logging
 from collections import Counter
+from collections.abc import Mapping
 from enum import Enum
 from typing import Any
 
+import torch
 import transfer_queue as tq
 from transfer_queue import KVBatchMeta
+
+psrl_logger = logging.getLogger(__file__)
+
+# Fields indexed by a position within the trajectory's response. They describe the same
+# tokens from different angles, so a row's length is one fact they must all agree on.
+RESPONSE_ALIGNED_FIELDS = (
+    "response_mask",
+    "loss_mask",
+    "rm_scores",
+    "rollout_log_probs",
+    "old_log_probs",
+    "entropy",
+    "ref_log_prob",
+    "values",
+)
 
 
 class PayloadState(Enum):
@@ -32,6 +50,82 @@ def request_payload_keys(request_id: int, n_trajectory: int) -> list[str]:
     if n_trajectory == 1:
         return [str(request_id)]
     return [f"{request_id}_{i}" for i in range(n_trajectory)]
+
+
+def response_lengths(field: torch.Tensor | list | tuple | None) -> torch.Tensor | None:
+    """Return each row's token count for a response-aligned field, or None when unreadable."""
+    if field is None:
+        return None
+    if hasattr(field, "offsets"):
+        return field.offsets().diff()
+    if isinstance(field, torch.Tensor):
+        if field.dim() == 1:
+            return torch.tensor([field.numel()])
+        return None
+    if isinstance(field, (list, tuple)):
+        return torch.tensor([int(element.numel()) for element in field])
+    return None
+
+
+def assert_response_aligned_lengths(
+    fields: Mapping[str, Any],
+    *,
+    reference: str = "responses",
+    stage: str,
+) -> torch.Tensor | None:
+    """Fail unless every response-aligned field has the same per-row length as `reference`.
+
+    A batch pads each field on its own (`TensorDict.to_padded_tensor` pads a field to that
+    field's own maximum), so a length mismatch stays invisible until it changes a tensor's
+    width downstream. Checking at stage boundaries fails fast and names the offending field.
+    """
+    reference_lengths = response_lengths(fields.get(reference))
+    if reference_lengths is None:
+        raise AssertionError(
+            f"[length-contract] stage={stage}: reference field {reference!r} is missing or its per-row "
+            f"length cannot be read, so the contract cannot be checked. Fields: {sorted(fields)}."
+        )
+    if reference_lengths.numel() == 0:
+        return reference_lengths
+    longest = int(reference_lengths.max())
+
+    offenders: dict[str, list[tuple[int, int, int]]] = {}
+    truncated: dict[str, tuple[int, int]] = {}
+    for name, field in fields.items():
+        if name == reference:
+            continue
+        lengths = response_lengths(field)
+        if lengths is None:
+            if isinstance(field, torch.Tensor) and not hasattr(field, "offsets") and field.dim() == 2:
+                width = int(field.shape[1])
+                if width < longest:
+                    truncated[name] = (width, longest)
+            continue
+        if lengths.numel() != reference_lengths.numel():
+            raise AssertionError(
+                f"[length-contract] stage={stage}: field {name!r} has {lengths.numel()} rows but "
+                f"{reference!r} has {reference_lengths.numel()}."
+            )
+        divergent = (lengths != reference_lengths).nonzero().flatten().tolist()
+        if divergent:
+            offenders[name] = [(int(row), int(reference_lengths[row]), int(lengths[row])) for row in divergent[:5]]
+
+    psrl_logger.debug(
+        f"[length-contract] stage={stage}: rows={reference_lengths.numel()} reference={reference} "
+        f"min={int(reference_lengths.min())} max={longest} offenders={sorted(offenders)} "
+        f"truncated={sorted(truncated)}."
+    )
+    if truncated:
+        raise AssertionError(
+            f"[length-contract] stage={stage}: {len(truncated)} field(s) are narrower than the longest "
+            f"response, each value being (field width, longest {reference}): {truncated}."
+        )
+    if offenders:
+        raise AssertionError(
+            f"[length-contract] stage={stage}: {len(offenders)} field(s) disagree with {reference!r} on "
+            f"per-row length, each value being (row, {reference}, field): {offenders}."
+        )
+    return reference_lengths
 
 
 def _require_terminal_state(state: PayloadState) -> None:
@@ -102,20 +196,7 @@ def validate_ready_payload(
 
 
 def kv_batch_meta_update_tags(batch: KVBatchMeta, key: str, value) -> KVBatchMeta:
-    """Return a new KVBatchMeta with ``key`` set to ``value`` in every tag.
-
-    If ``value`` is a list it must have the same length as ``batch``, and
-    each element is assigned to the corresponding tag. Otherwise the scalar
-    ``value`` is broadcast to all tags.
-
-    Args:
-        batch: Source ``KVBatchMeta``.
-        key: Tag field name to set / overwrite.
-        value: Scalar (broadcast) or list (per-sample) new value.
-
-    Returns:
-        A new ``KVBatchMeta`` instance with updated tags.
-    """
+    """Return a new KVBatchMeta with ``key`` set to ``value`` in every tag."""
     n = len(batch)
     if isinstance(value, list):
         if len(value) != n:

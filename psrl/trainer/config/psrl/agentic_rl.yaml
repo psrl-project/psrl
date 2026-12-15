@@ -10,6 +10,22 @@ thinking_template: multi_traj
 # Any completed group resets the counter, so intermittent failures do not accumulate.
 refill_failure_threshold: 32
 
+# Abort after this many consecutive training groups fail sandbox or grading capacity admission.
+# Set to 0 to wait indefinitely.
+capacity_failure_threshold: 4
+
+# Whether workers hand failed rollouts to AgentLoopManager for refill/recovery.
+manager_retry_on_error: True
+
+# In-place retry budget per failed training group member before falling back to whole-group replacement.
+train_member_retry_limit: 3
+
+# Attempts per validation prompt before shrinking the evaluation set (1 disables retries).
+val_retry_limit: 1
+
+# Interval (seconds) between progress log lines while waiting on an incomplete buffer.
+buffer_wait_log_interval_s: 60
+
 # Per-trajectory text dump written by all agent loops via TrajectoryWriter.
 # Files land at <dir>/v{version}/{uid}.txt (one per rollout trajectory).
 trajectory_output:

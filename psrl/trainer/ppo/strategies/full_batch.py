@@ -9,10 +9,13 @@ step body.
 from __future__ import annotations
 
 import ray
+import transfer_queue as tq
 from verl.trainer.distillation.losses import is_distillation_enabled
+from verl.utils import tensordict_utils as tu
 from verl.utils.debug import marked_timer
 
 from psrl.trainer.ppo.strategies.base import StepStrategy, psrl_logger
+from psrl.trainer.ppo.utils import graded_ratio
 from psrl.utils.logger import EventType, log_dual_events
 
 
@@ -49,6 +52,8 @@ class FullBatchStepStrategy(StepStrategy):
                 event_type=EventType.SWITCH,
             ):
                 t.switch_to_trainer_mode()
+
+        self.maybe_collect_pmr(batch, metrics, timing_raw)
 
         if t.config.trainer.balance_batch:
             batch = t._balance_batch(batch, metrics=metrics)
@@ -92,6 +97,28 @@ class FullBatchStepStrategy(StepStrategy):
                 event_type=EventType.OTHER,
             ):
                 batch = ray.get(t.reward_manager.normalize_reward.remote(batch))
+
+        min_graded_ratio = float(t.config.algorithm.get("min_graded_ratio", 0.0) or 0.0)
+        if min_graded_ratio > 0:
+            real_keys = [key for key, tag in zip(batch.keys, batch.tags) if not tag.get("is_padding", False)]
+            reason_data = tq.kv_batch_get(
+                keys=real_keys,
+                partition_id=batch.partition_id,
+                select_fields=["terminate_reason"],
+            )
+            reasons = [str(value) for value in tu.get(reason_data, "terminate_reason")]
+            ratio = graded_ratio(reasons)
+            metrics["episode/graded_ratio"] = ratio
+            if ratio < min_graded_ratio:
+                metrics["episode/skipped_low_graded_ratio"] = 1.0
+                psrl_logger.warning(
+                    "Skipping the actor update at step %s: graded ratio %.3f is below the %.3f gate.",
+                    t.global_steps,
+                    ratio,
+                    min_graded_ratio,
+                )
+                self._run_ckpt_and_validate(batch, metrics, timing_raw, actor_updated=False)
+                return batch
 
         with marked_timer("adv", timing_raw, color="brown"):
             with log_dual_events(

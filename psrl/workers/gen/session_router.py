@@ -2,7 +2,9 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from urllib.parse import quote
 
 import aiohttp
 from fastapi import FastAPI, Request
@@ -15,6 +17,13 @@ from psrl.utils.common.http_utils import (
     request_raw,
 )
 from psrl.utils.rollout.turn_output_writer import TurnOutputWriter
+from psrl.workers.gen.harness.protocol import (
+    anthropic_error_body,
+    anthropic_error_response,
+    anthropic_stream_response,
+    openai_stream_response,
+    responses_stream_response,
+)
 from psrl.workers.gen.smg_adapter import TITO_SESSIONS_PATH, TRAJECTORY_ID_STRATEGIES
 
 psrl_logger = logging.getLogger(__file__)
@@ -31,6 +40,7 @@ STATUS_ENV = "env"
 
 SESSION_ID_HEADER = "x-smg-tito-session-id"
 TRAJECTORY_ID_HEADER = "x-smg-tito-trajectory-id"
+RESPONSES_LOGPROBS_INCLUDE = "message.output_text.logprobs"
 
 
 @dataclass(slots=True)
@@ -42,24 +52,14 @@ class SessionState:
     drained: asyncio.Event = field(default_factory=asyncio.Event)
     closing: bool = False
     inflight: int = 0
-    # Per-trajectory turn tracking: trajectory_id → current_turn
     trajectory_turns: dict[int, int] = field(default_factory=dict)
     base_worker_id: str | None = None
     target_dp_rank: str | None = None
-    # Subsequent turns require a version at least as fresh as the first serving
-    # instance.
     version_tag: str | None = None
-    # --- Hang/continue scheduling (ThunderAgent port) ---
-    # Accumulated token footprint of the session (max prompt+completion observed).
     total_tokens: int = 0
-    # "running" | "hung": whether the coordinator has hung this session.
     hang_state: str = SESSION_RUNNING
-    # In-flight hang requests take effect at the next turn boundary.
     marked_for_hang: bool = False
-    # Set means "may proceed". A hung session blocks at the next turn entry until
-    # the coordinator continues it (sets the event). Initialized set in __post_init__.
     continue_event: asyncio.Event = field(default_factory=asyncio.Event)
-    # A continue target pins only the next turn. `None` leaves routing to SMG.
     pin_once_instance: tuple[str, str] | None = None
 
     def __post_init__(self) -> None:
@@ -67,7 +67,6 @@ class SessionState:
             self.drained.set()
         else:
             self.drained.clear()
-        # A fresh session is running: allow it to proceed.
         self.continue_event.set()
 
     @property
@@ -76,13 +75,10 @@ class SessionState:
         return STATUS_GENERATE if self.inflight > 0 else STATUS_ENV
 
     def get_trajectory_turn(self, trajectory_id: int) -> int:
-        """Get the current turn for a trajectory, initializing to 0 if new."""
         return self.trajectory_turns.get(trajectory_id, 0)
 
     def advance_trajectory_turn(self, trajectory_id: int) -> None:
-        """Advance the turn counter for a specific trajectory."""
-        current = self.trajectory_turns.get(trajectory_id, 0)
-        self.trajectory_turns[trajectory_id] = current + 1
+        self.trajectory_turns[trajectory_id] = self.trajectory_turns.get(trajectory_id, 0) + 1
 
 
 class SessionRouter:
@@ -113,7 +109,9 @@ class SessionRouter:
         self.app.get("/sessions/{sid}")(self.get_session)
         self.app.delete("/sessions/{sid}")(self.delete_session)
         self.app.post("/sessions/{sid}/v1/chat/completions")(self.session_chat_completions)
-        # Coordinator-facing hang/continue control plane.
+        self.app.post("/sessions/{sid}/v1/responses")(self.session_responses)
+        self.app.post("/sessions/{sid}/v1/messages/count_tokens")(self.session_anthropic_count_tokens)
+        self.app.post("/sessions/{sid}/v1/messages")(self.session_messages)
         self.app.get("/control/sessions")(self.control_list_sessions)
         self.app.post("/control/hang")(self.control_hang)
         self.app.post("/control/continue")(self.control_continue)
@@ -136,8 +134,12 @@ class SessionRouter:
                 state.headers = self.session_headers(request.headers, session_id)
         return self.build_response(result)
 
-    async def get_session(self, sid: str) -> Response:
-        result = await self._request_upstream("GET", f"{TITO_SESSIONS_PATH}/{sid}")
+    async def get_session(self, sid: str, request: Request) -> Response:
+        snapshot_format = request.query_params.get("format")
+        path = f"{TITO_SESSIONS_PATH}/{sid}"
+        if snapshot_format:
+            path = f"{path}?format={quote(snapshot_format, safe='')}"
+        result = await self._request_upstream("GET", path)
         state = self.states.get(sid)
         if state is not None:
             async with state.lock:
@@ -151,14 +153,11 @@ class SessionRouter:
         state = await self._ensure_state(sid)
         async with state.lock:
             state.closing = True
-            # Unblock any turn hung at the hang point so the session can drain
-            # and be torn down instead of deadlocking on continue_event.
             state.hang_state = SESSION_RUNNING
             state.marked_for_hang = False
             state.continue_event.set()
 
         await state.drained.wait()
-
         result = await self._request_upstream("DELETE", f"{TITO_SESSIONS_PATH}/{sid}")
 
         async with self.states_lock:
@@ -167,11 +166,95 @@ class SessionRouter:
         return self.build_response(result)
 
     async def session_chat_completions(self, sid: str, request: Request) -> Response:
-        """Handle a chat completion request within a TITO session."""
-        state = await self._ensure_state(sid)
+        """Handle Chat Completions, synthesizing SSE after a completed turn."""
+        return await self._handle_protocol_request(sid, request, "chat", "v1/chat/completions", openai_stream_response)
 
-        # SMG owns trajectory resolution in auto mode, so the SessionRouter only
-        # tracks caller-selected IDs in manual mode.
+    async def session_responses(self, sid: str, request: Request) -> Response:
+        """Proxy OpenAI Responses natively, buffering one complete training turn."""
+        return await self._handle_protocol_request(
+            sid, request, "responses", "v1/responses", responses_stream_response
+        )
+
+    async def session_messages(self, sid: str, request: Request) -> Response:
+        """Proxy Anthropic Messages natively, buffering one complete training turn."""
+        return await self._handle_protocol_request(sid, request, "messages", "v1/messages", anthropic_stream_response)
+
+    async def session_anthropic_count_tokens(self, sid: str, request: Request) -> Response:
+        """Return the optional Anthropic token-count hint without a second tokenizer path."""
+        await self._ensure_state(sid)
+        await request.body()
+        return JSONResponse(content={"input_tokens": 0})
+
+    @staticmethod
+    def _protocol_error(protocol: str, status_code: int, message: str) -> JSONResponse:
+        if protocol == "messages":
+            return JSONResponse(status_code=status_code, content=anthropic_error_body(status_code, message))
+        error_type = "invalid_request_error" if status_code == 400 else "api_error"
+        return JSONResponse(status_code=status_code, content={"error": {"type": error_type, "message": message}})
+
+    async def _handle_protocol_request(
+        self,
+        sid: str,
+        request: Request,
+        protocol: str,
+        upstream_path: str,
+        stream_renderer: Callable[..., Response],
+    ) -> Response:
+        prepared = await self.prepare_protocol_request(request, protocol)
+        if isinstance(prepared, Response):
+            return prepared
+        content, stream = prepared
+
+        result, response_body = await self.run_protocol_turn(sid, request, content, upstream_path=upstream_path)
+        if result.status >= 400:
+            return anthropic_error_response(result) if protocol == "messages" else self.build_response(result)
+        if stream:
+            if response_body is None:
+                return self._protocol_error(protocol, 502, f"backend returned an invalid {protocol} response")
+            return stream_renderer(response_body, headers=result.headers)
+        return self.build_response(result)
+
+    async def prepare_protocol_request(
+        self,
+        request: Request,
+        protocol: str,
+    ) -> tuple[bytes, bool] | Response:
+        """Buffer one JSON request, ensure TITO logprob fields, and force a non-streaming turn."""
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self._protocol_error(protocol, 400, "request body must be valid JSON")
+        if not isinstance(body, dict):
+            return self._protocol_error(protocol, 400, "request body must be an object")
+
+        stream = body.get("stream") is True
+        body["stream"] = False
+        if protocol == "chat":
+            body["logprobs"] = True
+            body.setdefault("top_logprobs", 0)
+        elif protocol == "responses":
+            body.setdefault("top_logprobs", 0)
+            include = body.get("include")
+            if include is None:
+                body["include"] = [RESPONSES_LOGPROBS_INCLUDE]
+            elif isinstance(include, list):
+                if RESPONSES_LOGPROBS_INCLUDE not in include:
+                    include.append(RESPONSES_LOGPROBS_INCLUDE)
+            else:
+                return self._protocol_error(protocol, 400, "include must be a list")
+
+        return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode(), stream
+
+    async def run_protocol_turn(
+        self,
+        sid: str,
+        request: Request,
+        content: bytes,
+        *,
+        upstream_path: str,
+    ) -> tuple[HttpResponse, Mapping[str, object] | None]:
+        """Run one completed protocol turn with shared TITO bookkeeping."""
+        state = await self._ensure_state(sid)
         trajectory_id = (
             int(request.headers.get(TRAJECTORY_ID_HEADER, "0")) if self.trajectory_id_strategy == "manual" else None
         )
@@ -180,7 +263,11 @@ class SessionRouter:
         while True:
             async with state.lock:
                 if state.closing:
-                    return JSONResponse(status_code=409, content={"error": "session is closing"})
+                    return HttpResponse(
+                        status=409,
+                        body=b'{"error":"session is closing"}',
+                        headers={"content-type": "application/json"},
+                    ), None
                 if state.hang_state != SESSION_HUNG:
                     break
                 continue_event = state.continue_event
@@ -189,55 +276,57 @@ class SessionRouter:
 
         async with state.lock:
             if state.closing:
-                return JSONResponse(status_code=409, content={"error": "session is closing"})
+                return HttpResponse(
+                    status=409,
+                    body=b'{"error":"session is closing"}',
+                    headers={"content-type": "application/json"},
+                ), None
             session_headers = state.headers.copy()
             base_worker_id = state.base_worker_id
             target_dp_rank = state.target_dp_rank
             version_tag = state.version_tag
-            # Consume the one-shot pin (if any) so only this turn is force-pinned.
             pin_once_instance = state.pin_once_instance
             state.pin_once_instance = None
             state.inflight += 1
             state.drained.clear()
 
         headers = self.add_session_headers(request, session_headers)
+        headers["accept"] = "application/json"
+        headers["content-type"] = "application/json"
         if base_worker_id is not None:
             headers["x-base-worker-id"] = base_worker_id
         if target_dp_rank is not None:
             headers["x-target-dp-rank"] = target_dp_rank
         if version_tag is not None:
             headers["x-version-tag"] = version_tag
-        # The one-shot pin expires before any partial-rollout redispatch.
         if pin_once_instance is not None:
             headers["x-base-worker-id"] = pin_once_instance[0]
             headers["x-target-dp-rank"] = pin_once_instance[1]
             headers["x-force-pin-once"] = "true"
             psrl_logger.debug(f"Force-pinned session turn: session_id={sid!r}, instance={pin_once_instance!r}.")
-        body = await request.body()
         turn_index = state.get_trajectory_turn(trajectory_id or 0)
 
         result: HttpResponse | None = None
+        response_body: Mapping[str, object] | None = None
         try:
-            result = await self._request_upstream(
-                "POST",
-                "v1/chat/completions",
-                content=body,
-                headers=headers,
-            )
+            result = await self._request_upstream("POST", upstream_path, content=content, headers=headers)
+            if result.status < 400:
+                try:
+                    parsed = result.json()
+                    if isinstance(parsed, Mapping):
+                        response_body = parsed
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    response_body = None
         finally:
-            # Record the turn before bookkeeping so an upstream error (e.g. a
-            # context-overflow 400) is captured alongside the request that caused it.
             if self.turn_output_writer is not None:
                 self.turn_output_writer.write_turn(
                     session_id=sid,
                     turn=turn_index,
-                    request_body=body,
+                    request_body=content,
                     response_body=result.body if result is not None else None,
                     trajectory_id=trajectory_id,
                     status=result.status if result is not None else None,
                 )
-            # Single combined critical section: close out inflight bookkeeping
-            # and, on success, advance the trajectory's turn counter.
             async with state.lock:
                 state.inflight = max(0, state.inflight - 1)
                 if state.inflight == 0:
@@ -251,16 +340,10 @@ class SessionRouter:
                     version_tag = result.headers.get("x-version-tag")
                     if version_tag is not None:
                         state.version_tag = version_tag
-
-                    # Prompt usage includes accumulated TITO context, so adding
-                    # completion usage yields the live footprint.
-                    self._update_total_tokens(state, result)
-
+                    self._update_total_tokens(state, response_body)
                     if trajectory_id is not None:
                         state.advance_trajectory_turn(trajectory_id)
 
-                # Deferred-hang conversion: a hang requested mid-turn takes effect
-                # now that this trajectory has returned and the session is idle.
                 if state.marked_for_hang and state.inflight == 0:
                     state.marked_for_hang = False
                     state.hang_state = SESSION_HUNG
@@ -269,7 +352,7 @@ class SessionRouter:
                         f"Applied deferred session hang: session_id={sid!r}, trajectory_id={trajectory_id!r}."
                     )
 
-        return self.build_response(result)
+        return result, response_body
 
     async def session_proxy(self, sid: str, path: str, request: Request) -> Response:
         state = await self._ensure_state(sid)
@@ -288,8 +371,6 @@ class SessionRouter:
 
     async def control_list_sessions(self) -> Response:
         """Return a snapshot of every live session for the coordinator scheduler."""
-        # Snapshot the states dict first so we don't hold states_lock while
-        # acquiring per-session locks.
         items = list(self.states.items())
         sessions = []
         for sid, state in items:
@@ -310,12 +391,7 @@ class SessionRouter:
         return JSONResponse(content={"sessions": sessions})
 
     async def control_hang(self, request: Request) -> Response:
-        """
-        Hang the requested sessions.
-
-        Idle sessions hang immediately. In-flight sessions hang at the next turn
-        boundary.
-        """
+        """Hang the requested sessions (immediately if idle, else at next turn boundary)."""
         payload = await self._read_control_ids(request)
         applied, deferred, missing = [], [], []
         for sid in payload:
@@ -340,12 +416,7 @@ class SessionRouter:
         return JSONResponse(content={"hung": applied, "deferred": deferred, "missing": missing})
 
     async def control_continue(self, request: Request) -> Response:
-        """
-        Continue the requested sessions.
-
-        Optional worker IDs pin only the next turn. Without them, SMG selects the
-        next worker.
-        """
+        """Continue the requested sessions with optional one-shot instance pin."""
         pins = await self._read_control_pins(request)
         applied, missing = [], []
         for sid, instance in pins.items():
@@ -357,8 +428,6 @@ class SessionRouter:
                 state.marked_for_hang = False
                 state.hang_state = SESSION_RUNNING
                 if instance is not None:
-                    # Update the routing hint and arm the one-shot pin for the
-                    # next turn (consumed in session_chat_completions).
                     state.base_worker_id = instance[0]
                     state.target_dp_rank = instance[1]
                     state.pin_once_instance = instance
@@ -371,36 +440,20 @@ class SessionRouter:
 
     @staticmethod
     async def _read_control_ids(request: Request) -> list[str]:
-        """Parse a control request body into a list of session ids.
-
-        Accepts ``[{"session_id": ...}, ...]``, ``["sid", ...]``, or
-        ``{"sessions": [...]}``.
-        """
         try:
             body = await request.json()
         except Exception:
             return []
         if isinstance(body, dict):
             body = body.get("sessions", [])
-        ids: list[str] = []
-        for item in body or []:
-            if isinstance(item, dict):
-                sid = item.get("session_id")
-            else:
-                sid = item
-            if sid is not None:
-                ids.append(str(sid))
-        return ids
+        return [
+            str(sid)
+            for item in (body or [])
+            if (sid := item.get("session_id") if isinstance(item, dict) else item) is not None
+        ]
 
     @staticmethod
     async def _read_control_pins(request: Request) -> dict[str, tuple[str, str] | None]:
-        """Parse a continue request body into ``{session_id: instance | None}``.
-
-        Accepts ``[{"session_id": ..., "base_worker_id": ..., "target_dp_rank": ...}, ...]``
-        or ``{"sessions": [...]}``. ``instance`` is ``(base_worker_id, target_dp_rank)``
-        when both are supplied, else ``None`` (route normally). Bare-string items
-        (``["sid", ...]``) are accepted and map to ``None``.
-        """
         try:
             body = await request.json()
         except Exception:
@@ -413,9 +466,11 @@ class SessionRouter:
                 sid = item.get("session_id")
                 base_worker_id = item.get("base_worker_id")
                 target_dp_rank = item.get("target_dp_rank")
-                instance = None
-                if base_worker_id is not None and target_dp_rank is not None:
-                    instance = (str(base_worker_id), str(target_dp_rank))
+                instance = (
+                    (str(base_worker_id), str(target_dp_rank))
+                    if base_worker_id is not None and target_dp_rank is not None
+                    else None
+                )
             else:
                 sid = item
                 instance = None
@@ -424,14 +479,15 @@ class SessionRouter:
         return pins
 
     @staticmethod
-    def _update_total_tokens(state: SessionState, result: HttpResponse) -> None:
-        """Update state.total_tokens from a chat-completion response's usage block."""
-        try:
-            usage = result.json().get("usage") or {}
-            prompt = int(usage.get("prompt_tokens", 0))
-            completion = int(usage.get("completion_tokens", 0))
-        except Exception:
+    def _update_total_tokens(state: SessionState, response_body: Mapping[str, object] | None) -> None:
+        """Update state.total_tokens from Chat, Responses, or Messages usage."""
+        if response_body is None:
             return
+        usage = response_body.get("usage")
+        if not isinstance(usage, Mapping):
+            return
+        prompt = int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
+        completion = int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
         footprint = prompt + completion
         if footprint > state.total_tokens:
             state.total_tokens = footprint
@@ -465,22 +521,9 @@ class SessionRouter:
                 max_retries=1,
             )
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            psrl_logger.warning(
-                "SessionRouter upstream transport error for %s %s: %s.",
-                method,
-                path,
-                exc,
-            )
-            body = json.dumps(
-                {
-                    "error": f"backend transport error: {type(exc).__name__}: {exc}",
-                }
-            ).encode()
-            return HttpResponse(
-                status=502,
-                body=body,
-                headers={"content-type": "application/json"},
-            )
+            psrl_logger.warning("SessionRouter upstream transport error for %s %s: %s.", method, path, exc)
+            body = json.dumps({"error": f"backend transport error: {type(exc).__name__}: {exc}"}).encode()
+            return HttpResponse(status=502, body=body, headers={"content-type": "application/json"})
 
     async def _ensure_client(self) -> aiohttp.ClientSession:
         existing = self.client
@@ -506,8 +549,7 @@ class SessionRouter:
 
     @staticmethod
     def extract_session_id(result: HttpResponse) -> str:
-        session_id = result.json()["session_id"]
-        return session_id
+        return result.json()["session_id"]
 
     @staticmethod
     def session_headers(headers, sid: str) -> dict[str, str]:
@@ -520,6 +562,7 @@ class SessionRouter:
             "x-version-tag",
             "x-base-worker-id",
             "x-target-dp-rank",
+            "x-smg-prompt-too-long-limit",
         }
         session_headers = {key.lower(): value for key, value in headers.items() if key.lower() in allowed}
         session_headers[SESSION_ID_HEADER] = sid
@@ -530,8 +573,6 @@ class SessionRouter:
         request: Request,
         session_headers: dict[str, str],
     ) -> dict[str, str]:
-        # Session headers are defaults and request-scoped values take precedence.
-        # The session identity is reserved and can only come from SessionState.
         request_headers = filter_http_headers(request.headers)
         request_headers.pop(SESSION_ID_HEADER, None)
         if self.trajectory_id_strategy == "auto":
