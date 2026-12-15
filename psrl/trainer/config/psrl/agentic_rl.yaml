@@ -43,4 +43,18 @@ turn_output:
   # Whether to include the response body (roughly doubles the file size).
   include_response: True
 
+# Subagent trajectory selection and capture policy stored per TITO session.
+subagent_training:
+  # off | main_only | all | selected
+  mode: main_only
+  train_agents: []
+  # owner | context
+  shared_prefix: owner
+  reward: session
+  loss_weight:
+    main: 1.0
+    subagent: 1.0
+  require_primary_capture: true
+  val_mode: main_only
+
 # TODO(lhy): Move multi-turn agent settings from `rollout.yaml` to `psrl.yaml`.

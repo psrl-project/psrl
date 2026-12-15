@@ -340,6 +340,14 @@ def validate_config(
             )
 
     batch_agg_mode = config.psrl.agentic_rl.get("batch_agg_mode", TRAJECTORY_AGG_MODE)
+    from psrl.utils.subagent_training import SubagentTrainingPolicy
+
+    subagent_policy = SubagentTrainingPolicy.from_mapping(config.psrl.agentic_rl.get("subagent_training", {}))
+    if {subagent_policy.mode, subagent_policy.val_mode} & {"all", "selected"}:
+        assert batch_agg_mode == REQUEST_AGG_MODE, (
+            "psrl.agentic_rl.subagent_training mode/val_mode 'all' or 'selected' requires "
+            "psrl.agentic_rl.batch_agg_mode='request'."
+        )
     assert batch_agg_mode in SUPPORTED_BATCH_AGG_MODES, (
         f"psrl.agentic_rl.batch_agg_mode must be one of {sorted(SUPPORTED_BATCH_AGG_MODES)}, got {batch_agg_mode!r}."
     )

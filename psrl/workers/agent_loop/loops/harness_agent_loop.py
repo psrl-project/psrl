@@ -285,7 +285,7 @@ class HarnessAgentLoop(SessionAgentLoop):
             harness_started = time.perf_counter()
             try:
                 harness_result = await harness.run(
-                    self.harness_config.task_prompt(task.prompt),
+                    self.harness_config.task_prompt(task.prompt, harness_runtime.workdir),
                     harness_runtime,
                     deadline_s=agent_deadline_s,
                 )
@@ -384,7 +384,8 @@ class HarnessAgentLoop(SessionAgentLoop):
             self._stamp_reward_info(outputs, training_data, reward_info)
             self.attach_tito_tree_metadata(training_data, outputs)
             output_value: TokenOutput | list[TokenOutput] = outputs[0] if len(outputs) == 1 else outputs
-            scored_output = await self.compute_reward_score(output_value, **request)
+            primary_index = next((i for i, item in enumerate(training_data) if item.get("session_primary")), None)
+            scored_output = await self.compute_reward_score(output_value, primary_index=primary_index, **request)
             if scored_output is None:
                 return None, TerminateReason.ABORTED
             return scored_output, self.get_harness_terminate_reason(training_data)
