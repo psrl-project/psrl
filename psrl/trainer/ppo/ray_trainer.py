@@ -3046,10 +3046,13 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             if is_distillation_enabled(self.config.get("distillation"))
             else False
         )
+        rollout_correction = self.config.algorithm.get("rollout_correction", None) or {}
+        score_centering = bool(rollout_correction.get("score_centering", False))
         base_extra_info = {
             "calculate_entropy": calculate_entropy,
             "multi_turn": self.config.gen_actor_rollout_ref.rollout.multi_turn.enable,
             "distillation_use_topk": distillation_use_topk,
+            "score_centering": score_centering,
             "compute_loss": True,
         }
         actor_metrics = self._run_scheduled_update(
