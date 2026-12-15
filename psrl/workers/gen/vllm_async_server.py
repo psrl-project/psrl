@@ -17,7 +17,6 @@ from omegaconf import OmegaConf
 from ray.actor import ActorHandle
 from smg_grpc_proto import vllm_engine_pb2, vllm_engine_pb2_grpc
 from smg_grpc_servicer.vllm.preemption import PreemptionStatLogger
-from smg_grpc_servicer.vllm.servicer import VllmEngineServicer
 from torch.distributed.tensor import DTensor
 from torch.multiprocessing.reductions import reduce_tensor
 from verl.single_controller.ray import RayWorkerGroup
@@ -54,7 +53,7 @@ from vllm.v1.engine.async_llm import AsyncLLM
 import grpc
 from psrl.utils.common.nixl_metadata import ClientInfoUpdates
 from psrl.utils.common.tms_env import prepend_python_library_path
-from psrl.utils.kv_cache import KVCacheManager, LMCacheConfig
+from psrl.utils.kv_cache import KVCacheManager, LMCacheConfig, enable_for_pool
 from psrl.utils.logger import (
     DualOutputHandler,
     EventType,
@@ -66,7 +65,13 @@ from psrl.utils.logger import (
 )
 from psrl.utils.ray import shared_pull_model_context_async
 from psrl.workers.config import RolloutConfig
-from psrl.workers.gen.smg_adapter import build_worker_registration_payload, cfg_get, is_cache_aware_method
+from psrl.workers.gen.lmcache_kv_events import LMCacheKvEventBridge
+from psrl.workers.gen.lmcache_servicer import PSRLVllmEngineServicer
+from psrl.workers.gen.smg_adapter import (
+    build_worker_registration_payload,
+    is_cache_aware_method,
+    resolve_lmcache_event_flags,
+)
 from psrl.workers.gen.stats_collector import DPLBStatCollector
 from psrl.workers.gen.utils import DEFAULT_MAX_CONNECTIONS, DEFAULT_TIMEOUT, TokenOutput
 from psrl.workers.gen.zmq_queue import ZMQPushQueue
@@ -276,8 +281,8 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
     def _get_worker_extension_cls(self) -> str:
         return "psrl.workers.gen.vllm_extension.vLLMWorkerExtension"
 
-    def _build_kv_cache_manager(self) -> KVCacheManager:
-        """Build and configure `KVCacheManager` before vLLM engine initialization."""
+    async def _build_kv_cache_manager(self) -> KVCacheManager:
+        """Build ``KVCacheManager`` and start this node's LMCache MP server."""
         lmcache_raw = (
             OmegaConf.to_container(
                 self.psrl_config.get("lmcache", OmegaConf.create()),
@@ -285,56 +290,92 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             )
             or {}
         )
-
-        lmcache_instance_id = f"psrl_instance_{self.get_replica_idx()}"
-        if lmcache_raw.get("enable_p2p", False):
-            lmcache_raw.setdefault(
-                "controller_host",
-                str(self.psrl_config.get("ps_manager_ip", "127.0.0.1")),
-            )
-            lmcache_raw["lmcache_instance_id"] = lmcache_instance_id
-
-        # Off-GPU cache scoring requires LMCache events in vLLM's KV event stream.
-        lmcache_raw["enable_kv_events"] = bool(
-            lmcache_raw.get("enable", False)
-            and is_cache_aware_method(self.psrl_config.rollout_coordination.routing_strategy.method)
-            and float(
-                cfg_get(
-                    self.psrl_config,
-                    "rollout_coordination.routing_strategy.cache_aware_policy.lmcache_overlap_weight",
-                    0.0,
+        agent_loop = str(getattr(self.config.agent, "default_agent_loop", ""))
+        pool_tag = self.gen_interface.role
+        if not enable_for_pool(
+            lmcache_raw,
+            pool_tag,
+            is_reward_model=self._is_reward_model(),
+            is_teacher_model=pool_tag == "teacher",
+            is_single_turn=agent_loop == "generate_only_agent",
+        ):
+            if lmcache_raw.get("enable", False):
+                psrl_logger.info(
+                    "[LMCache] Disabled for %s server %s: this pool cannot reuse KV.",
+                    pool_tag,
+                    self.get_replica_idx(),
                 )
+            lmcache_raw["enable"] = False
+
+        replica_id = f"psrl_instance_{self.get_replica_idx()}"
+        lmcache_instance_id = f"{replica_id}_n{self.node_rank}" if self.nnodes > 1 else replica_id
+        lmcache_raw["lmcache_instance_id"] = lmcache_instance_id
+        lmcache_raw["replica_id"] = replica_id
+
+        flags = resolve_lmcache_event_flags(self.psrl_config)
+        lmcache_raw["enable_kv_events"] = flags.kv_events
+        lmcache_raw["coordinator_event_reporting"] = flags.coordinator_reporting
+        if lmcache_raw.get("enable_p2p", False) or flags.coordinator_reporting:
+            lmcache_raw["coordinator_host"] = lmcache_raw.get("coordinator_host") or str(
+                self.psrl_config.get("ps_manager_ip", "127.0.0.1")
             )
-            > 0.0
-        )
 
         lmcache_cfg = LMCacheConfig(**lmcache_raw)
-        if lmcache_cfg.enable_p2p:
-            self._configure_lmcache_p2p_runtime(lmcache_cfg)
-
+        if lmcache_cfg.n_servers > 1:
+            assert self.config.data_parallel_size == 1, (
+                f"lmcache.mp_server_urls splits the replica across {lmcache_cfg.n_servers} servers, which "
+                f"LMCacheMPConnector does not support with data_parallel_size="
+                f"{self.config.data_parallel_size}."
+            )
+            assert lmcache_cfg.n_servers == max(1, self.nnodes), (
+                f"lmcache.mp_server_urls lists {lmcache_cfg.n_servers} servers but this replica spans "
+                f"{self.nnodes} node(s)."
+            )
         kv_cache_manager = KVCacheManager(lmcache_cfg)
-        kv_cache_manager.set_instance_id(self.get_replica_idx())
-        kv_cache_manager.apply_env_vars()
+        if lmcache_cfg.enable:
+            await self._start_lmcache_mp_runtime(lmcache_cfg, kv_cache_manager)
         return kv_cache_manager
 
-    def _configure_lmcache_p2p_runtime(self, lmcache_cfg: LMCacheConfig) -> None:
-        """Fill runtime-only LMCache P2P fields for this server actor."""
+    def _set_lmcache_geometry(self, vllm_config) -> None:
+        """Derive the KV rank fan-out from the vLLM engine config."""
+        if self.kv_cache_manager is None or not self.kv_cache_manager.enabled:
+            return
+        from lmcache.integration.vllm.lmcache_mp_connector import build_parallel_strategy_from_vllm_config
+
+        n_servers = max(1, self.kv_cache_manager.config.n_servers)
+        strategy = build_parallel_strategy_from_vllm_config(vllm_config, n_servers)
+        self.kv_cache_manager.set_parallel_geometry(self.model_config.path, strategy.kv_world_size)
+
+    async def _start_lmcache_mp_runtime(self, lmcache_cfg: LMCacheConfig, kv_cache_manager: KVCacheManager) -> None:
+        """Allocate runtime ports, start the node-local MP server, and attach it."""
         from psrl.utils.common.http_utils import get_host_info
+        from psrl.utils.kv_cache.runtime import LMCacheMPRuntime
         from psrl.utils.nixl.port_scanner import get_port_scanner
 
-        # A server actor owns all local vLLM workers for this replica node. In
-        # DP mode, each local DP x TP worker may create an LMCache worker.
-        lmcache_cfg.num_kv_workers = max(1, len(self.workers))
-        _, worker_ip = get_host_info()
-        lmcache_cfg.worker_host = worker_ip
+        _, node_ip = get_host_info()
+        port_scanner = get_port_scanner(node_ip)
+        wants_events = lmcache_cfg.coordinator_event_reporting
+        routable_http = lmcache_cfg.enable_p2p or wants_events
+        num_ports = 2 + (1 if lmcache_cfg.enable_p2p else 0)
+        ports = ray.get([port_scanner.find_free_port.remote() for _ in range(num_ports)])
 
-        port_scanner = get_port_scanner(worker_ip)
-        num_ports_needed = lmcache_cfg.num_kv_workers * 3
-        ports = ray.get([port_scanner.find_free_port.remote() for _ in range(num_ports_needed)])
-        n = lmcache_cfg.num_kv_workers
-        lmcache_cfg.allocated_worker_ports = ports[0:n]
-        lmcache_cfg.allocated_p2p_init_ports = ports[n : 2 * n]
-        lmcache_cfg.allocated_p2p_lookup_ports = ports[2 * n : 3 * n]
+        lmcache_cfg.server_host = "127.0.0.1"
+        lmcache_cfg.server_port = ports[0]
+        lmcache_cfg.http_port = ports[1]
+        if routable_http:
+            lmcache_cfg.http_host = "0.0.0.0"
+            lmcache_cfg.http_advertise_host = node_ip
+        if lmcache_cfg.enable_p2p:
+            lmcache_cfg.p2p_advertise_host = node_ip
+            lmcache_cfg.p2p_transfer_port = ports[2]
+
+        log_path = os.path.join(
+            str(self.psrl_config.logging_path),
+            f"lmcache_server_{self.get_replica_idx()}_n{self.node_rank}.log",
+        )
+        runtime = LMCacheMPRuntime(lmcache_cfg)
+        await runtime.start(log_path)
+        kv_cache_manager.attach_runtime(runtime)
 
     def _build_kv_events_args(self) -> dict:
         """
@@ -460,7 +501,7 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             **engine_kwargs,
         }
 
-        self.kv_cache_manager = self._build_kv_cache_manager()
+        self.kv_cache_manager = await self._build_kv_cache_manager()
         args.update(self.kv_cache_manager.get_engine_kwargs())
 
         # SMG consumes the merged GPU and LMCache event stream through localhost.
@@ -596,6 +637,7 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        self._set_lmcache_geometry(vllm_config)
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         # AGENT(VERL): wire preemption_notification_threshold into vLLM for the PSRL gateway loopback.
         vllm_config.scheduler_config.preemption_notification_threshold = (
@@ -709,13 +751,26 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         kv_transfer_cfg = self.psrl_config.rollout_coordination.routing_strategy.get("kv_transfer", {})
         kv_transfer_enabled = bool(kv_transfer_cfg.get("enable", False))
         stats_log_interval_s = float(kv_transfer_cfg.get("stats_log_interval_s", 30)) if kv_transfer_enabled else 0.0
-        servicer = VllmEngineServicer(
+        lmcache_bridge = None
+        if (
+            self.kv_cache_manager is not None
+            and self.kv_cache_manager.enabled
+            and self.kv_cache_manager.config.enable_kv_events
+            and is_cache_aware_method(self.psrl_config.rollout_coordination.routing_strategy.method)
+        ):
+            lmcache_bridge = LMCacheKvEventBridge(
+                f"http://127.0.0.1:{self.kv_cache_manager.config.http_port}",
+                current_version=lambda: self.kv_cache_manager.current_version,
+            )
+
+        servicer = PSRLVllmEngineServicer(
             engine_client,
             start_time,
             preemption_queue=self.preemption_queue,
             kv_cache_manager=self.kv_cache_manager,
             kv_transfer_stats_log_interval_s=stats_log_interval_s,
             enable_kv_event_replay=self.psrl_config.rollout_gateway.enable_kv_event_replay,
+            lmcache_bridge=lmcache_bridge,
         )
         self.grpc_servicer = servicer
 
@@ -868,7 +923,10 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         await self.engine.wake_up(tags=["weights", "kv_cache"])
 
     async def clear_kv_cache(self):
-        await self.engine.engine_core.call_utility_async("psrl_unpin_all_gpu")
+        if self.kv_cache_manager is not None and self.kv_cache_manager.is_attached:
+            await self.kv_cache_manager.unpin_all_gpu()
+        else:
+            await self.engine.engine_core.call_utility_async("psrl_unpin_all_gpu")
         await self.engine.reset_prefix_cache(reset_connector=True)
         await self.engine.reset_mm_cache()
         await self.engine.reset_encoder_cache()
@@ -1008,12 +1066,6 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             timeout = aiohttp.ClientTimeout(total=self._timeout)
             self._gateway_client = aiohttp.ClientSession(connector=connector, timeout=timeout)
 
-        # SMG identifies transfer destinations by LMCache instance ID. Source
-        # servicers resolve per-rank peer URLs from their registries.
-        lmcache_instance_id = None
-        if self.kv_cache_manager is not None and self.kv_cache_manager.config.enable_p2p:
-            lmcache_instance_id = self.kv_cache_manager.config.lmcache_instance_id
-
         payload = build_worker_registration_payload(
             url=f"grpc://{self._server_address}:{self._server_port}",
             model_id=model_id,
@@ -1023,7 +1075,6 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             dp_size=self.config.data_parallel_size,
             tp_size=self.config.tensor_model_parallel_size,
             pp_size=self.config.pipeline_model_parallel_size,
-            lmcache_instance_id=lmcache_instance_id,
             worker_id=str(self.get_replica_idx()),
         )
 
@@ -1479,28 +1530,6 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         )
         return await kv_cache_manager.unpin(tokens, targets)
 
-    def kv_set_peer_registry(
-        self,
-        registry: dict[str, list[str]],
-        worker_zmq_urls: list[str] | None = None,
-    ) -> None:
-        """Set peer registry for direct LMCache transfer bypass.
-
-        Args:
-            registry: Maps lmcache_instance_id → rank-sorted list of peer_init_url.
-            worker_zmq_urls: This replica's rank-sorted local LMCacheWorker ZMQ URLs.
-        """
-        assert self.kv_cache_manager is not None, "KVCacheManager is not initialized. Call launch_server() first."
-        self.kv_cache_manager.set_peer_registry(registry, worker_zmq_urls)
-
-    def set_lmcache_controller_url(self, controller_url: str) -> None:
-        """Receive the shared LMCache Controller URL from `GlobalCoordinator`."""
-        assert self.kv_cache_manager is not None, "KVCacheManager is not initialized. Call launch_server() first."
-        from psrl.utils.common.http_utils import init_http_client
-
-        init_http_client(server_concurrency=4, rollout_engine_num=1)
-        self.kv_cache_manager.set_controller_url(controller_url)
-
     def kv_set_current_version(self, version: int) -> None:
         """
         Commit this replica's actual model version for KV cache tagging.
@@ -1579,8 +1608,10 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         # Important: the prefix cache needs to be cleared after pulling the model
         await self.clear_kv_cache()
         if self.kv_cache_manager is not None and self.kv_cache_manager.should_clear_on_weight_update:
-            await self.collective_rpc(method="lmcache_clear_all_from_backend")
+            await self.kv_cache_manager.clear()
             psrl_logger.debug("Cleared LMCache backend after model weight update.")
+        if self.kv_cache_manager is not None and self.kv_cache_manager.enabled:
+            await self.kv_cache_manager.release_pin_groups()
 
     async def nixl_pull_model(self) -> None:
         assert self.gen_interface.ps_manager_handle is not None, "nixl_pull_model requires a PS manager handle"
