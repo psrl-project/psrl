@@ -6,8 +6,10 @@ from dataclasses import dataclass, field
 
 from psrl.utils.common.http_utils import SESSION_TURN_BUDGET_HEADER, delete, get, post
 from psrl.utils.rollout.vision_utils import normalize_messages
+from psrl.utils.subagent_training import SubagentTrainingPolicy
 from psrl.utils.tito.snapshot import SUPPORTED_FORMATS, normalize_session_snapshot
 from psrl.utils.tito.training_data import build_training_data
+from psrl.utils.tito.trajectory_selection import select_trainable_trajectories
 from psrl.workers.agent_loop.agent_data import AgentData
 from psrl.workers.agent_loop.context import AgentLoopContext
 from psrl.workers.agent_loop.loops.base_agent_loop import AgentLoopBase
@@ -46,7 +48,14 @@ class SessionAgentLoop(AgentLoopBase):
                 f"psrl.rollout_gateway.tito_snapshot_format must be one of {SUPPORTED_FORMATS}, "
                 f"got {self.tito_snapshot_format!r}."
             )
+        self.subagent_training = SubagentTrainingPolicy.from_mapping(
+            self.config.psrl.agentic_rl.get("subagent_training", {})
+        )
         self.session_snapshot: dict | None = None
+        self._validation_sessions: set[str] = set()
+        self._created_sessions: set[str] = set()
+        self._main_closed_sessions: set[str] = set()
+        self._background_subagent_counts: dict[str, int] = {}
 
     def get_generate_fields(self) -> list[str]:
         fields = super().get_generate_fields()
@@ -86,15 +95,22 @@ class SessionAgentLoop(AgentLoopBase):
             headers[SESSION_TURN_BUDGET_HEADER] = str(budget)
         response = await post(
             f"{self.session_router_url}/sessions",
-            payload={},
+            payload={"subagent_training": self.session_policy_for_request(request).to_dict()},
             headers=headers,
         )
         session_id = response["session_id"]
+        self._created_sessions.add(session_id)
+        if request.get("validate", False):
+            self._validation_sessions.add(session_id)
         psrl_logger.debug("Created TITO session %r.", session_id)
         return session_id
 
     async def delete_session(self, session_id: str) -> None:
         """Delete one TITO session after its requests have drained."""
+        self._validation_sessions.discard(session_id)
+        self._created_sessions.discard(session_id)
+        self._main_closed_sessions.discard(session_id)
+        self._background_subagent_counts.pop(session_id, None)
         response = await delete(f"{self.session_router_url}/sessions/{session_id}")
         psrl_logger.debug("Deleted TITO session %r with status %r.", session_id, response.status)
 
@@ -225,8 +241,30 @@ class SessionAgentLoop(AgentLoopBase):
                 headers=headers,
             )
 
-    async def get_training_data(self, session_id: str) -> list[dict]:
-        """Fetch, normalize, and convert every trajectory in a TITO session snapshot."""
+    def session_policy_for_request(self, request: dict) -> SubagentTrainingPolicy:
+        """Resolve the subagent training policy for one request, applying any row override."""
+        extra_info = request.get("extra_info") or {}
+        override = extra_info.get("subagent_training") if isinstance(extra_info, dict) else None
+        return self.subagent_training.overrides(override)
+
+    async def mark_main_close(self, session_id: str) -> int:
+        """Notify SessionRouter of main close and return the live background subagent count."""
+        if session_id not in self._created_sessions:
+            return 0
+        if session_id in self._main_closed_sessions:
+            return self._background_subagent_counts.get(session_id, 0)
+        summary = getattr(self, "_episode_summary", None)
+        reported = getattr(summary, "background_subagents", None)
+        payload = {} if reported is None else {"background_subagents": int(reported)}
+        response = await post(f"{self.session_router_url}/sessions/{session_id}/main-close", payload=payload)
+        count = int((response or {}).get("background_live_count", 0))
+        self._background_subagent_counts[session_id] = count
+        self._main_closed_sessions.add(session_id)
+        return count
+
+    async def get_training_data(self, session_id: str, *, validate: bool | None = None) -> list[dict]:
+        """Fetch, normalize, select, and convert trainable trajectories from a TITO snapshot."""
+        background_count = await self.mark_main_close(session_id)
         session_data = normalize_session_snapshot(await self.get_session_data(session_id))
         self.session_snapshot = session_data
         trajectories = session_data.get("trajectories")
@@ -234,31 +272,84 @@ class SessionAgentLoop(AgentLoopBase):
             raise RuntimeError(
                 f"TITO session {session_id!r} returned an invalid snapshot: expected a trajectories list."
             )
-        return [self.build_training_data_from_trajectory(trajectory, session_data) for trajectory in trajectories]
+        raw_policy = session_data.get("subagent_training")
+        policy = SubagentTrainingPolicy.from_mapping(raw_policy) if raw_policy else self.subagent_training
+        is_validate = (session_id in self._validation_sessions) if validate is None else validate
+        selections = select_trainable_trajectories(session_data, policy, validate=is_validate)
+        training_data: list[dict] = []
+        for selection in selections:
+            item = self.build_training_data_from_trajectory(
+                selection.trajectory,
+                session_data,
+                trainable_trajectory_id=selection.trainable_trajectory_id,
+                shared_prefix=policy.shared_prefix,
+            )
+            item.update(
+                {
+                    "thread_source": selection.thread_source,
+                    "agent_id": selection.agent_id,
+                    "parent_trajectory_id": selection.parent_trajectory_id,
+                    "trainable": True,
+                    "capture": selection.capture,
+                    "session_primary": selection.is_primary,
+                    "loss_weight": selection.loss_weight,
+                    "trainable_turns": item.get("trainable_turns", item["num_turns"]),
+                    "background_subagent_count": background_count,
+                }
+            )
+            training_data.append(item)
+        return training_data
 
     async def get_primary_training_data(self, session_id: str) -> dict:
-        """Collect the single linear trajectory expected by native session loops."""
+        """Collect the session primary trajectory."""
         training_data = await self.get_training_data(session_id)
-        if len(training_data) != 1:
-            raise RuntimeError(
-                f"TITO session {session_id!r} produced {len(training_data)} trajectories; "
-                "expected one linear trajectory."
-            )
-        return training_data[0]
+        primary = next((item for item in training_data if item.get("session_primary")), None)
+        if primary is not None:
+            return primary
+        if len(training_data) == 1:
+            return training_data[0]
+        raise RuntimeError(f"TITO session {session_id!r} did not mark a primary trajectory.")
+
+    @staticmethod
+    def _annotate_shared_records(trajectory: dict, session_data: dict) -> None:
+        tree = session_data.get("tree")
+        if not isinstance(tree, dict):
+            return
+        nodes = {node.get("id"): node for node in tree.get("nodes") or []}
+        leaf = next(
+            (lf for lf in (tree.get("leaves") or []) if lf.get("trajectory_id") == trajectory.get("trajectory_id")),
+            None,
+        )
+        if leaf is None:
+            return
+        stored_nodes = [
+            nodes[nid] for nid in (leaf.get("path_node_ids") or []) if nid in nodes and nodes[nid].get("stored")
+        ]
+        records = trajectory.get("records") or []
+        if len(stored_nodes) == len(records):
+            for record, node in zip(records, stored_nodes):
+                record["shared"] = len(node.get("trajectory_ids") or []) > 1
 
     def build_training_data_from_trajectory(
         self,
         trajectory: dict,
         session_data: dict,
+        *,
+        trainable_trajectory_id: int | None = None,
+        shared_prefix: str = "owner",
     ) -> dict:
         """Convert one trajectory from an already-fetched session snapshot."""
         records = trajectory.get("records", [])
+        if shared_prefix == "context":
+            self._annotate_shared_records(trajectory, session_data)
         if self.config.psrl.rollout_gateway.get("tito_debug", False):
             self._validate_records(records)
         training_data = build_training_data(
             trajectory.get("accumulated_token_ids", []),
             records,
             max_trim_tokens=session_data.get("max_trim_tokens", 0),
+            trainable_trajectory_id=trainable_trajectory_id,
+            shared_prefix=shared_prefix,
         )
         training_data["trajectory_id"] = trajectory["trajectory_id"]
         header_info = session_data.get("header_info", {})
@@ -288,6 +379,19 @@ class SessionAgentLoop(AgentLoopBase):
 
         trajectory_fields = dict(extra_fields or {})
         trajectory_fields["trajectory_id"] = training_data["trajectory_id"]
+        for key in (
+            "thread_source",
+            "agent_id",
+            "parent_trajectory_id",
+            "trainable",
+            "capture",
+            "session_primary",
+            "loss_weight",
+            "trainable_turns",
+            "background_subagent_count",
+        ):
+            if key in training_data:
+                trajectory_fields[key] = training_data[key]
         return TokenOutput(
             prompt_ids=prompt_ids,
             response_ids=response_ids,

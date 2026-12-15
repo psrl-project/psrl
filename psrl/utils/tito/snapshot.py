@@ -68,6 +68,11 @@ def _expand_compact(session_data: dict) -> dict:
                 "trajectory_id": int(leaf["trajectory_id"]),
                 "accumulated_token_ids": accumulated,
                 "records": records,
+                "thread_source": leaf.get("thread_source", "main"),
+                "agent_id": leaf.get("agent_id"),
+                "parent_trajectory_id": leaf.get("parent_trajectory_id"),
+                "parent_agent_id": leaf.get("parent_agent_id"),
+                "capture": leaf.get("capture", "full"),
             }
         )
 
@@ -83,12 +88,29 @@ def _expand_compact(session_data: dict) -> dict:
                 "truncated",
                 "num_tokens",
                 "trajectory_ids",
+                "owner_trajectory_id",
+                "capture",
+                "sequence",
             )
         }
         for node_id in sorted(nodes)
     ]
     tree_leaves = [
-        {key: leaf.get(key) for key in ("trajectory_id", "node_id", "parent", "path_node_ids")} for leaf in raw_leaves
+        {
+            key: leaf.get(key)
+            for key in (
+                "trajectory_id",
+                "node_id",
+                "parent",
+                "path_node_ids",
+                "thread_source",
+                "agent_id",
+                "parent_trajectory_id",
+                "parent_agent_id",
+                "capture",
+            )
+        }
+        for leaf in raw_leaves
     ]
 
     expanded = dict(session_data)

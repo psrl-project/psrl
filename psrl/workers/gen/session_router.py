@@ -20,6 +20,7 @@ from psrl.utils.common.http_utils import (
     request_raw,
 )
 from psrl.utils.rollout.turn_output_writer import TurnOutputWriter
+from psrl.utils.subagent_training import SubagentTrainingPolicy
 from psrl.workers.gen.harness.protocol import (
     anthropic_error_body,
     anthropic_error_response,
@@ -45,6 +46,22 @@ SESSION_ID_HEADER = "x-smg-tito-session-id"
 TRAJECTORY_ID_HEADER = "x-smg-tito-trajectory-id"
 RESPONSES_LOGPROBS_INCLUDE = "message.output_text.logprobs"
 
+CODEX_TURN_METADATA_HEADER = "x-codex-turn-metadata"
+CLAUDE_REQUEST_CLASS_HEADER = "x-claude-code-request-class"
+CLAUDE_AGENT_ID_HEADER = "x-claude-code-agent-id"
+CLAUDE_PARENT_AGENT_ID_HEADER = "x-claude-code-parent-agent-id"
+PSRL_AGENT_ROLE_HEADER = "x-psrl-agent-role"
+PSRL_AGENT_ID_HEADER = "x-psrl-agent-id"
+PSRL_PARENT_AGENT_ID_HEADER = "x-psrl-parent-agent-id"
+PSRL_TITO_CAPTURE_HEADER = "x-psrl-tito-capture"
+PSRL_AGENT_HEADERS = (
+    PSRL_AGENT_ROLE_HEADER,
+    PSRL_AGENT_ID_HEADER,
+    PSRL_PARENT_AGENT_ID_HEADER,
+    PSRL_TITO_CAPTURE_HEADER,
+)
+AGENT_ROLES = frozenset({"main", "subagent", "auxiliary", "compaction"})
+
 
 @dataclass(slots=True)
 class SessionState:
@@ -66,6 +83,15 @@ class SessionState:
     pin_once_instance: tuple[str, str] | None = None
     max_turns: int | None = None
     main_turns: int = 0
+    subagent_turns: int = 0
+    subagent_training: SubagentTrainingPolicy = field(default_factory=SubagentTrainingPolicy)
+    main_agent_id: str = "main"
+    main_agent_seen: bool = False
+    synthetic_agent_index: int = 0
+    main_closed: bool = False
+    agent_inflight: dict[tuple[str, str], int] = field(default_factory=dict)
+    background_live_count: int = 0
+    main_drained: asyncio.Event = field(default_factory=asyncio.Event)
 
     def __post_init__(self) -> None:
         if self.inflight == 0:
@@ -73,6 +99,7 @@ class SessionState:
         else:
             self.drained.clear()
         self.continue_event.set()
+        self.main_drained.set()
 
     @property
     def status(self) -> str:
@@ -88,6 +115,24 @@ class SessionState:
     @property
     def turn_budget_exhausted(self) -> bool:
         return self.max_turns is not None and self.main_turns >= self.max_turns
+
+    def is_background(self, role: str, agent_id: str | None) -> bool:
+        if not self.main_closed:
+            return False
+        if role == "subagent":
+            return True
+        return role == "compaction" and agent_id not in (None, "", "main", self.main_agent_id)
+
+    @property
+    def main_inflight(self) -> int:
+        bg = sum(c for (r, aid), c in self.agent_inflight.items() if c > 0 and self.is_background(r, aid))
+        return max(0, self.inflight - bg)
+
+    def refresh_main_drained(self) -> None:
+        if self.main_inflight == 0:
+            self.main_drained.set()
+        else:
+            self.main_drained.clear()
 
 
 class SessionRouter:
@@ -116,6 +161,7 @@ class SessionRouter:
     def setup_routes(self):
         self.app.post("/sessions")(self.create_session)
         self.app.get("/sessions/{sid}")(self.get_session)
+        self.app.post("/sessions/{sid}/main-close")(self.main_close)
         self.app.delete("/sessions/{sid}")(self.delete_session)
         self.app.post("/sessions/{sid}/v1/chat/completions")(self.session_chat_completions)
         self.app.post("/sessions/{sid}/v1/responses")(self.session_responses)
@@ -135,12 +181,25 @@ class SessionRouter:
             await self.client.close()
 
     async def create_session(self, request: Request) -> Response:
+        raw_body = await request.body()
+        try:
+            body = json.loads(raw_body) if raw_body else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JSONResponse(status_code=400, content={"error": {"message": "request body must be valid JSON"}})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": {"message": "request body must be an object"}})
+        try:
+            policy = SubagentTrainingPolicy.from_mapping(body.get("subagent_training"))
+        except (TypeError, ValueError) as error:
+            return JSONResponse(status_code=400, content={"error": {"message": str(error)}})
+
         result = await self._request_upstream("POST", TITO_SESSIONS_PATH)
         if result.status < 400:
             session_id = self.extract_session_id(result)
             state = await self._ensure_state(session_id)
             async with state.lock:
                 state.headers = self.session_headers(request.headers, session_id)
+                state.subagent_training = policy
                 raw_budget = request.headers.get(SESSION_TURN_BUDGET_HEADER)
                 if raw_budget is not None:
                     try:
@@ -149,6 +208,124 @@ class SessionRouter:
                     except ValueError:
                         psrl_logger.warning(f"Ignoring unreadable {SESSION_TURN_BUDGET_HEADER}: {raw_budget!r}.")
         return self.build_response(result)
+
+    @staticmethod
+    def classify_request(headers: Mapping[str, str]) -> tuple[str, str | None, str | None]:
+        """Normalize native Codex or Claude Code request headers into (role, agent_id, parent_id)."""
+        raw_metadata = headers.get(CODEX_TURN_METADATA_HEADER)
+        if raw_metadata:
+            try:
+                metadata = json.loads(raw_metadata)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                metadata = None
+            if isinstance(metadata, dict):
+                source = str(metadata.get("thread_source") or "").strip().lower()
+                if source == "subagent":
+                    role = "subagent"
+                elif source == "compaction":
+                    role = "compaction"
+                elif source in ("auxiliary", "side_reply"):
+                    role = "auxiliary"
+                else:
+                    role = "main"
+                agent_id = next(
+                    (
+                        str(metadata[k])
+                        for k in ("agent_id", "agentId", "thread_id", "threadId")
+                        if metadata.get(k) is not None and str(metadata[k]).strip()
+                    ),
+                    None,
+                )
+                parent_id = next(
+                    (
+                        str(metadata[k])
+                        for k in ("parent_agent_id", "parentAgentId", "parent_thread_id", "parentThreadId")
+                        if metadata.get(k) is not None and str(metadata[k]).strip()
+                    ),
+                    None,
+                )
+                return role, agent_id, parent_id
+
+        request_class = headers.get(CLAUDE_REQUEST_CLASS_HEADER)
+        if request_class:
+            val = request_class.strip().lower()
+            if val in ("subagent", "workflow"):
+                role = "subagent"
+            elif val == "compaction":
+                role = "compaction"
+            elif val in ("auxiliary", "side_reply"):
+                role = "auxiliary"
+            else:
+                role = "main"
+            return role, headers.get(CLAUDE_AGENT_ID_HEADER), headers.get(CLAUDE_PARENT_AGENT_ID_HEADER)
+
+        claude_agent_id = headers.get(CLAUDE_AGENT_ID_HEADER)
+        if claude_agent_id:
+            claude_parent_id = headers.get(CLAUDE_PARENT_AGENT_ID_HEADER)
+            return ("subagent" if claude_parent_id else "auxiliary"), claude_agent_id, claude_parent_id
+
+        role = str(headers.get(PSRL_AGENT_ROLE_HEADER) or "main").strip().lower()
+        return (
+            role if role in AGENT_ROLES else "main",
+            headers.get(PSRL_AGENT_ID_HEADER),
+            headers.get(PSRL_PARENT_AGENT_ID_HEADER),
+        )
+
+    def resolve_agent_identity(
+        self, state: SessionState, headers: Mapping[str, str]
+    ) -> tuple[str, str | None, str | None, str]:
+        """Resolve (role, agent_id, parent_agent_id, capture) under `state.lock`."""
+        role, agent_id, parent_agent_id = self.classify_request(headers)
+        if role == "main":
+            if state.main_agent_seen and agent_id is not None and agent_id != state.main_agent_id:
+                role = "subagent" if parent_agent_id else "auxiliary"
+            else:
+                if agent_id:
+                    state.main_agent_id = agent_id
+                state.main_agent_seen = True
+                state.main_closed = False
+                agent_id = state.main_agent_id
+                parent_agent_id = None
+        if role == "compaction" and agent_id in (None, "", state.main_agent_id):
+            agent_id = state.main_agent_id
+            parent_agent_id = None
+        elif role != "main":
+            if role == "subagent" and not agent_id:
+                state.synthetic_agent_index += 1
+                agent_id = f"subagent:{state.synthetic_agent_index}"
+            if parent_agent_id is None:
+                parent_agent_id = state.main_agent_id
+
+        is_validate = state.headers.get("x-is-validate") == "true"
+        capture = (
+            "tokens"
+            if is_validate
+            else state.subagent_training.capture_for(role, agent_id, validate=False, main_agent_id=state.main_agent_id)
+        )
+        return role, agent_id, parent_agent_id, capture
+
+    async def main_close(self, sid: str, request: Request) -> Response:
+        """Mark the main episode closed and observe live background subagents without waiting."""
+        state = await self._ensure_state(sid)
+        reported: int | None = None
+        raw_body = await request.body()
+        if raw_body:
+            try:
+                body = json.loads(raw_body)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                body = None
+            if isinstance(body, dict) and body.get("background_subagents") is not None:
+                try:
+                    reported = max(0, int(body["background_subagents"]))
+                except (TypeError, ValueError):
+                    reported = None
+        async with state.lock:
+            state.main_closed = True
+            observed = sum(1 for (r, aid), c in state.agent_inflight.items() if c > 0 and state.is_background(r, aid))
+            state.background_live_count = max(observed, reported or 0)
+            state.refresh_main_drained()
+            count = state.background_live_count
+        return JSONResponse(content={"background_live_count": count})
 
     async def get_session(self, sid: str, request: Request) -> Response:
         snapshot_format = request.query_params.get("format")
@@ -172,8 +349,11 @@ class SessionRouter:
                         body[SESSION_TURN_ACCOUNTING_KEY] = {
                             "max_turns": state.max_turns,
                             "main_turns": state.main_turns,
+                            "subagent_turns": state.subagent_turns,
                             "exhausted": state.turn_budget_exhausted,
                         }
+                        body["subagent_training"] = state.subagent_training.to_dict()
+                        body["main_agent_id"] = state.main_agent_id
                         result = HttpResponse(
                             status=result.status,
                             body=json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode(),
@@ -189,7 +369,13 @@ class SessionRouter:
             state.marked_for_hang = False
             state.continue_event.set()
 
-        await state.drained.wait()
+        # Drain only the main path so background subagents cannot hold session teardown open.
+        while True:
+            async with state.lock:
+                if state.main_inflight == 0:
+                    break
+                main_drained = state.main_drained
+            await main_drained.wait()
         result = await self._request_upstream("DELETE", f"{TITO_SESSIONS_PATH}/{sid}")
 
         async with self.states_lock:
@@ -308,7 +494,11 @@ class SessionRouter:
                     body=refusal_body,
                     headers={"content-type": "application/json", "x-psrl-error-code": SESSION_TURN_BUDGET_ERROR_CODE},
                 ), None
-            state.main_turns += 1
+            role, _, _ = self.classify_request(request.headers)
+            if role == "subagent":
+                state.subagent_turns += 1
+            else:
+                state.main_turns += 1
         trajectory_id = (
             int(request.headers.get(TRAJECTORY_ID_HEADER, "0")) if self.trajectory_id_strategy == "manual" else None
         )
@@ -341,12 +531,24 @@ class SessionRouter:
             version_tag = state.version_tag
             pin_once_instance = state.pin_once_instance
             state.pin_once_instance = None
+            role, agent_id, parent_agent_id, capture = self.resolve_agent_identity(state, request.headers)
+            agent_key = (role, agent_id or "")
+            state.agent_inflight[agent_key] = state.agent_inflight.get(agent_key, 0) + 1
             state.inflight += 1
             state.drained.clear()
+            state.refresh_main_drained()
 
         headers = self.add_session_headers(request, session_headers)
         headers["accept"] = "application/json"
         headers["content-type"] = "application/json"
+        for header_name in PSRL_AGENT_HEADERS:
+            headers.pop(header_name, None)
+        headers[PSRL_AGENT_ROLE_HEADER] = role
+        if agent_id:
+            headers[PSRL_AGENT_ID_HEADER] = agent_id
+        if parent_agent_id:
+            headers[PSRL_PARENT_AGENT_ID_HEADER] = parent_agent_id
+        headers[PSRL_TITO_CAPTURE_HEADER] = capture
         if base_worker_id is not None:
             headers["x-base-worker-id"] = base_worker_id
         if target_dp_rank is not None:
@@ -383,8 +585,14 @@ class SessionRouter:
                 )
             async with state.lock:
                 state.inflight = max(0, state.inflight - 1)
+                remaining = state.agent_inflight.get(agent_key, 0) - 1
+                if remaining > 0:
+                    state.agent_inflight[agent_key] = remaining
+                else:
+                    state.agent_inflight.pop(agent_key, None)
                 if state.inflight == 0:
                     state.drained.set()
+                state.refresh_main_drained()
                 if result is not None and result.status < 400:
                     base_worker_id = result.headers.get("x-base-worker-id")
                     target_dp_rank = result.headers.get("x-target-dp-rank")
@@ -440,6 +648,8 @@ class SessionRouter:
                         "total_tokens": state.total_tokens,
                         "marked_for_hang": state.marked_for_hang,
                         "closing": state.closing,
+                        "main_closed": state.main_closed,
+                        "background_live_count": state.background_live_count,
                     }
                 )
         return JSONResponse(content={"sessions": sessions})

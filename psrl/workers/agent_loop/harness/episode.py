@@ -24,6 +24,7 @@ class HarnessEpisodeSummary:
 
     stop_reason: str | None = None
     num_turns: int | None = None
+    background_subagents: int | None = None
 
 
 def episode_summary(trajectory_format: str, log_bytes: bytes) -> HarnessEpisodeSummary | None:
@@ -53,6 +54,7 @@ def _parse_claude_code_episode(log_bytes: bytes) -> HarnessEpisodeSummary | None
     turns = 0
     last_reason: str | None = None
     found = False
+    background_subagents: int | None = None
 
     for event in _iter_json_events(log_bytes):
         if event.get("type") != "result":
@@ -60,6 +62,15 @@ def _parse_claude_code_episode(log_bytes: bytes) -> HarnessEpisodeSummary | None
         found = True
         reported = event.get("num_turns")
         run_turns = reported if isinstance(reported, int) and reported >= 0 else None
+        stats = event.get("subagent_stats")
+        if isinstance(stats, dict) and isinstance(stats.get("started_in_background"), int):
+            killed = stats.get("killed")
+            killed_total = (
+                sum(int(v) for v in killed.values() if isinstance(v, int)) if isinstance(killed, dict) else 0
+            )
+            completed = int(stats["completed"]) if isinstance(stats.get("completed"), int) else 0
+            failed = int(stats["failed"]) if isinstance(stats.get("failed"), int) else 0
+            background_subagents = max(0, int(stats["started_in_background"]) - completed - failed - killed_total)
         hit_cap = event.get("terminal_reason") == STOP_REASON_MAX_TURNS or event.get("subtype") == "error_max_turns"
         if hit_cap:
             capped = True
@@ -77,11 +88,14 @@ def _parse_claude_code_episode(log_bytes: bytes) -> HarnessEpisodeSummary | None
     return HarnessEpisodeSummary(
         stop_reason=STOP_REASON_MAX_TURNS if capped else last_reason,
         num_turns=turns if saw_turns else None,
+        background_subagents=background_subagents,
     )
 
 
 def _parse_codex_episode(log_bytes: bytes) -> HarnessEpisodeSummary | None:
-    """Detect router-enforced turn budget exhaustion echoed in Codex JSONL events."""
+    """Detect router-enforced turn budget exhaustion and live subagent counts in Codex JSONL."""
+    stop_reason = None
+    agents: dict[str, str] = {}
     for event in _iter_json_events(log_bytes):
         msg = None
         if event.get("type") == "error" and isinstance(event.get("message"), str):
@@ -91,8 +105,19 @@ def _parse_codex_episode(log_bytes: bytes) -> HarnessEpisodeSummary | None:
             if isinstance(raw, str):
                 msg = raw
         if msg and SESSION_TURN_BUDGET_ERROR_CODE in msg:
-            return HarnessEpisodeSummary(stop_reason=STOP_REASON_MAX_TURNS)
-    return None
+            stop_reason = STOP_REASON_MAX_TURNS
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "collab_tool_call":
+            states = item.get("agents_states")
+            if isinstance(states, dict):
+                for agent_id, st in states.items():
+                    if isinstance(st, dict) and isinstance(st.get("status"), str):
+                        agents[str(agent_id)] = st["status"]
+    if stop_reason is None and not agents:
+        return None
+    terminal = {"completed", "failed", "killed", "cancelled", "error", "aborted"}
+    bg = sum(1 for status in agents.values() if status not in terminal) if agents else None
+    return HarnessEpisodeSummary(stop_reason=stop_reason, background_subagents=bg)
 
 
 _EPISODE_PARSERS: dict[str, Callable[[bytes], HarnessEpisodeSummary | None]] = {

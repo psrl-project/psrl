@@ -120,6 +120,10 @@ class TokenOutput:
             "agent_reward_info": self.agent_reward_info,
             **self.extra_fields,  # Include any extra fields in the dictionary
         }
+        if output.get("session_primary") is None:
+            output["session_primary"] = True
+        if output.get("loss_weight") is None:
+            output["loss_weight"] = 1.0
 
         output["prompts"] = torch.tensor(output.pop("prompt_ids"), dtype=torch.int64)
         output["responses"] = torch.tensor(output.pop("response_ids"), dtype=torch.int64)
