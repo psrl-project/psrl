@@ -3,6 +3,8 @@ from importlib import import_module
 
 from omegaconf import DictConfig
 
+from psrl.sandbox.types import SandboxCapacityError, SandboxCommandTimeout, SandboxSessionLost
+
 AGENT_LOOP_REGISTRY: dict[str, dict] = {}
 
 # Lookup imports the module so `@register` runs without pulling optional loops at worker start.
@@ -83,65 +85,43 @@ class TerminateReason(Enum):
     # trajectory from the turns completed before the timeout, so this keeps its data.
     ENV_TIMEOUT = "env_timeout"
     TRAJECTORY_TIMEOUT = "trajectory_timeout"
+    # A call inside the episode timed out (infrastructure fault rather than episode budget).
+    DOWNSTREAM_TIMEOUT = "downstream_timeout"
+    # Node capacity admission never granted the episode's sandbox.
+    SANDBOX_CAPACITY_TIMEOUT = "sandbox_capacity_timeout"
+    # The episode ran and produced data, but the grader sandbox was never admitted.
+    GRADER_CAPACITY_TIMEOUT = "grader_capacity_timeout"
+    # The sandbox stopped mid-episode (host/container lifecycle fault).
+    CONTAINER_LOST = "container_lost"
+    # Artifact collection failed inside the sandbox execution environment.
+    SANDBOX_COLLECT_FAILED = "sandbox_collect_failed"
+    # Cancelled from outside (typically shutdown).
+    ROLLOUT_CANCELLED = "rollout_cancelled"
     ABORTED = "aborted"
     UNKNOWN = "unknown"
     ROLLOUT_ERROR = "rollout_error"
 
     @property
     def is_successful(self) -> bool:
-        """Return whether the trajectory has usable training content.
-
-        Every member here is a *budget* that ran out (context window, turn cap, wall
-        clock, env step) or a post-run grading failure. In each case the turns produced
-        before the limit are valid on-policy data, so the trajectory is truncated and
-        trained rather than discarded.
-        """
+        """Return whether the trajectory has usable training content."""
         return self in (
             TerminateReason.FINISHED,
             TerminateReason.MAX_TURNS_EXCEEDED,
             TerminateReason.MAX_RESPONSE_LENGTH_EXCEEDED,
             TerminateReason.AGENT_TIMEOUT,
             TerminateReason.VERIFIER_ERROR,
+            TerminateReason.GRADER_CAPACITY_TIMEOUT,
             TerminateReason.ENV_TIMEOUT,
         )
 
     @property
     def is_ungraded(self) -> bool:
-        """Return whether the episode ran but never received a verifier score.
-
-        The trajectory is real on-policy data, so `is_successful` keeps it, but no
-        grader ever looked at it. A reward of 0 here is the absence of a measurement,
-        not a measured failure, and nothing downstream can tell the two apart once the
-        empty reward dict has defaulted to 0.0.
-
-        Training it as a zero is worse than dropping it: siblings of the same task in
-        the same GRPO group split 0.0 against 1.0 purely on whether a container timed
-        out, which is a gradient of pure infrastructure noise pointing in a direction
-        the policy cannot influence.
-        """
-        return self is TerminateReason.VERIFIER_ERROR
+        """Return whether the episode ran but never received a verifier score."""
+        return self in (TerminateReason.VERIFIER_ERROR, TerminateReason.GRADER_CAPACITY_TIMEOUT)
 
     @property
     def is_budget_truncated(self) -> bool:
-        """Return whether a harness budget cut the episode off mid-work.
-
-        These trajectories are still valid on-policy data, so `is_successful` keeps
-        them, but their reward reports the cutoff rather than the quality of the
-        model's choices. Grading a run that was never allowed to finish as a failure
-        makes the group-relative advantage penalise every token in it, and under
-        `token-mean` a long truncated trajectory outweighs many short ones. The
-        cheapest way for the policy to shed that penalty is to emit fewer tokens per
-        turn, which spends the turn cap faster and truncates more often.
-
-        Measured over 1983 episodes of GRPO-sciaccel-Qwen35-4B-v2_repair-L1: tokens
-        per turn fell 1125 to 327, `max_turns_exceeded` rose from 29% to 39%, and the
-        score collapsed from 0.573 at step 11 to 0.078 at step 16.
-
-        `AGENT_TIMEOUT` and `ENV_TIMEOUT` are excluded deliberately, because they are
-        infrastructure faults rather than budget exhaustion. `VERIFIER_ERROR` is
-        excluded too and handled by `is_ungraded`, which masks it for a different
-        reason: its tokens are honest, but its reward was never measured.
-        """
+        """Return whether a harness budget cut the episode off mid-work."""
         return self in (
             TerminateReason.MAX_TURNS_EXCEEDED,
             TerminateReason.MAX_RESPONSE_LENGTH_EXCEEDED,
@@ -149,20 +129,32 @@ class TerminateReason(Enum):
 
     @property
     def is_timeout(self) -> bool:
-        """Return whether a timeout stopped the trajectory before it produced data.
-
-        Only `TRAJECTORY_TIMEOUT` qualifies: it fires from
-        `run_with_termination_handling`, which owns no partial output. `AGENT_TIMEOUT`
-        and `ENV_TIMEOUT` are timeouts too, but their loops return a finalized
-        trajectory, and this property feeds `needs_worker_retry` -- re-running an
-        episode whose turns were already accepted would duplicate them.
-        """
+        """Return whether the configured episode budget stopped the trajectory."""
         return self is TerminateReason.TRAJECTORY_TIMEOUT
 
     @property
     def is_error(self) -> bool:
         """Return whether the slot was wasted by a transient error."""
-        return self in (TerminateReason.ROLLOUT_ERROR, TerminateReason.UNKNOWN)
+        return self in (
+            TerminateReason.ROLLOUT_ERROR,
+            TerminateReason.DOWNSTREAM_TIMEOUT,
+            TerminateReason.SANDBOX_CAPACITY_TIMEOUT,
+            TerminateReason.CONTAINER_LOST,
+            TerminateReason.SANDBOX_COLLECT_FAILED,
+            TerminateReason.ROLLOUT_CANCELLED,
+            TerminateReason.UNKNOWN,
+        )
+
+    @property
+    def is_coordination_fault(self) -> bool:
+        """Return whether scheduling or teardown ended the episode rather than the rollout."""
+        return self in (
+            TerminateReason.SANDBOX_CAPACITY_TIMEOUT,
+            TerminateReason.GRADER_CAPACITY_TIMEOUT,
+            TerminateReason.CONTAINER_LOST,
+            TerminateReason.SANDBOX_COLLECT_FAILED,
+            TerminateReason.ROLLOUT_CANCELLED,
+        )
 
     @property
     def is_aborted(self) -> bool:
@@ -170,26 +162,41 @@ class TerminateReason(Enum):
         return self is TerminateReason.ABORTED
 
     def needs_worker_retry(self) -> bool:
-        """Return whether the worker should re-run the episode in place.
-
-        Only reasons that produced no usable data qualify, since `worker.py` nulls the
-        output for anything this returns True for. Retrying a data-bearing reason would
-        both discard the trajectory and duplicate the work.
-
-        Note this is inert at the default `rollout.agent.retry_limit=1`, which yields a
-        single attempt.
-        """
+        """Return whether the worker should re-run the episode in place."""
+        if self.is_coordination_fault:
+            return False
         return self.is_timeout or self.is_error
 
     def needs_manager_retry(self) -> bool:
-        """Return whether manager must refill a wasted buffer slot.
-
-        A train buffer entry is all-or-nothing: `AgentLoopManager` occupies it only once
-        all `alg_rollout_n` trajectories arrive, and `PSManager.abort_requests` clears the
-        whole entry when fewer remain. So every reason that reaches the worker without
-        usable data must refill the group, or the surviving siblings wait forever.
-
-        `ABORTED` is the sole exception: PSManager raised it after already clearing the
-        entry, so requesting another refill would double-count the failure.
-        """
+        """Return whether manager must refill a wasted buffer slot."""
         return not self.is_successful and not self.is_aborted
+
+    def counts_toward_refill_breaker(self) -> bool:
+        """Return whether this failure is evidence that the run cannot make progress."""
+        return self.needs_manager_retry() and not self.is_coordination_fault
+
+
+_CANCELLATION_ERROR_NAMES = frozenset({"CancelledError", "TaskCancelledError"})
+
+
+def classify_rollout_exception(exc: BaseException) -> TerminateReason | None:
+    """Walk an exception chain (including RayTaskError.cause) and map known sandbox/cancel faults."""
+    pending = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, SandboxCapacityError):
+            return TerminateReason.SANDBOX_CAPACITY_TIMEOUT
+        if isinstance(current, SandboxSessionLost):
+            return TerminateReason.CONTAINER_LOST
+        if isinstance(current, SandboxCommandTimeout):
+            return TerminateReason.DOWNSTREAM_TIMEOUT
+        if type(current).__name__ in _CANCELLATION_ERROR_NAMES:
+            return TerminateReason.ROLLOUT_CANCELLED
+        for link in (current.__cause__, current.__context__, getattr(current, "cause", None)):
+            if isinstance(link, BaseException):
+                pending.append(link)
+    return None

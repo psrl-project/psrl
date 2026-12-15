@@ -60,6 +60,13 @@ class StepStrategy(ABC):
             KVBatchMeta: The final full batch (used for metrics and cleanup).
         """
 
+    def maybe_collect_pmr(self, batch, metrics: dict, timing_raw: dict) -> None:
+        """Collect global-batch Prefix Match Rate metrics when enabled."""
+        if not self.trainer.config.trainer.get("enable_pmr_analysis", False):
+            return
+        with marked_timer("pmr", timing_raw, color="magenta"):
+            self.trainer.collect_prefix_match_rate(batch, metrics)
+
     def _run_ckpt_and_validate(
         self,
         batch,

@@ -26,7 +26,7 @@ from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
 from verl.single_controller.ray.base import create_colocated_worker_cls_fused
 from verl.trainer.distillation.losses import is_distillation_enabled
 from verl.trainer.ppo import core_algos
-from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
+from verl.trainer.ppo.core_algos import AdvantageEstimator
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
     compute_throughout_metrics,
@@ -73,9 +73,11 @@ from psrl.trainer.ppo.node_placement import (
     get_node_ids_from_resource_pool,
     get_resource_pool_for_wg_name,
 )
+from psrl.trainer.ppo.session_loss import agg_session_loss, compute_session_loss_weights
 from psrl.trainer.ppo.utils import (
     PSRL_Role,
     ResourcePoolManager,
+    _compute_staleness_metrics,
     _compute_termination_metrics,
     compute_advantage_for_multi_trajectories,
     compute_rm_token_metrics,
@@ -94,9 +96,15 @@ from psrl.utils.post_processor import (
     load_buffer_post_processor,
     load_group_post_processor,
 )
-from psrl.utils.transfer_queue.payload import PayloadState, clear_payload
+from psrl.utils.transfer_queue.payload import (
+    RESPONSE_ALIGNED_FIELDS,
+    PayloadState,
+    assert_response_aligned_lengths,
+    clear_payload,
+)
 from psrl.workers.agent_loop.manager import PSRL_AgentLoopManager
 from psrl.workers.agent_loop.prometheus_utils import update_prometheus_config
+from psrl.workers.agent_loop.timeouts import resolve_from_config
 from psrl.workers.agent_loop.worker import PSRL_AgentLoopWorker
 from psrl.workers.config.reward_model import resolve_active_loops
 from psrl.workers.elastic.executor import ElasticExecutor, ReplicaRegistration
@@ -2806,6 +2814,11 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             "values",
         ]
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
+        assert_response_aligned_lengths(
+            {n: data[n] for n in RESPONSE_ALIGNED_FIELDS if n in data.keys()},
+            reference="response_mask",
+            stage="advantage",
+        )
         response_mask = data["response_mask"]
 
         # Extract non-tensor uid/parent_id BEFORE calling to_padded_tensor() to avoid
@@ -2864,8 +2877,15 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
                 fields.append("rollout_is_weights")
 
         output = {}
+        for field in ("advantages", "returns"):
+            assert data.batch[field].shape[1] == data.batch["response_mask"].shape[1], (
+                f"{field} has {data.batch[field].shape[1]} response positions but response_mask has "
+                f"{data.batch['response_mask'].shape[1]}."
+            )
         for field in fields:
             output[field] = response_to_nested(data.batch[field], response_mask)
+        if self.config.train_actor_rollout_ref.actor.loss_agg_mode == "session-mean-token-mean":
+            output["session_loss_weights"] = compute_session_loss_weights(data.batch["response_mask"], uids)
         output = TensorDict(output, batch_size=len(batch))
         tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
 
@@ -2898,6 +2918,19 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=data.select("ref_log_prob"))
 
         return batch
+
+    def collect_prefix_match_rate(self, batch: KVBatchMeta, metrics: dict) -> None:
+        """Compute and log prefix-tree compression metrics of the current global batch under `pmr/*`."""
+        from psrl.utils.metrics.prefix_match_rate import compute_pmr_metrics, sequences_from_batch
+
+        data = tq.kv_batch_get(
+            keys=batch.keys,
+            partition_id=batch.partition_id,
+            select_fields=["input_ids", "parent_id"],
+        )
+        seqs, group_ids = sequences_from_batch(data)
+        pmr = compute_pmr_metrics(seqs, group_ids=group_ids)
+        metrics.update({key: value for key, value in pmr.items() if value is not None})
 
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the old log prob of the batch."""
@@ -2935,6 +2968,8 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             f"Actor log-probability output size {len(output)} does not match batch size {len(batch)}."
         )
 
+        actor_config = self.config.train_actor_rollout_ref.actor
+        use_session_mean = actor_config.loss_agg_mode == "session-mean-token-mean"
         fields = [
             "entropy",
             "log_probs",
@@ -2944,39 +2979,21 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             "rollout_log_probs",
             "metrics",
         ]
+        if use_session_mean:
+            fields.append("uid")
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
+        uids = tu.pop(data, "uid") if use_session_mean else None
 
-        # Training pads log probabilities to `responses` but slices them by `response_mask`.
-        # Enforce equal row lengths here so drift fails near its source.
-        response_lens = data["responses"].offsets().diff()
-        mask_lens = data["response_mask"].offsets().diff()
-        psrl_logger.info(
-            "[length-contract] old_log_prob stage: rows=%d responses[min=%d max=%d] "
-            "response_mask[min=%d max=%d] equal=%s",
-            len(response_lens),
-            int(response_lens.min()),
-            int(response_lens.max()),
-            int(mask_lens.min()),
-            int(mask_lens.max()),
-            bool(torch.equal(response_lens, mask_lens)),
+        assert_response_aligned_lengths(
+            {"responses": data["responses"], "response_mask": data["response_mask"]},
+            stage="old_log_prob",
         )
-        if not torch.equal(response_lens, mask_lens):
-            bad = (response_lens != mask_lens).nonzero().flatten().tolist()
-            raise AssertionError(
-                f"responses and response_mask disagree on length for {len(bad)} of "
-                f"{len(response_lens)} rows. First offenders (row, responses, mask): "
-                f"{[(int(i), int(response_lens[i]), int(mask_lens[i])) for i in bad[:5]]}. "
-                "Both are written per trajectory by the agent loop and must stay in lockstep, "
-                "because old_log_probs is cut to the mask length while the training forward is "
-                "padded to the responses length."
-            )
 
         # 2. write old_log_probs and entropy back to TransferQueue
         data["old_log_probs"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
         data["entropy"] = response_from_nested(data.pop("entropy"), data["response_mask"])
         if calculate_sum_pi_squared:
             data["sum_pi_squared"] = response_from_nested(data.pop("sum_pi_squared"), data["response_mask"])
-        # old_log_prob_mfu = tu.get(data, "metrics")["mfu"]
         fields = ["old_log_probs", "entropy"]
         if calculate_sum_pi_squared:
             fields.append("sum_pi_squared")
@@ -2984,13 +3001,16 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
 
         data = DataProto(batch=data.to_padded_tensor())
 
-        # 3. calculate actor entroy metrics
-        actor_config = self.config.train_actor_rollout_ref.actor
-        entropy_agg = agg_loss(
+        # 3. calculate actor entropy metrics
+        session_loss_weights = (
+            compute_session_loss_weights(data.batch["response_mask"], uids) if use_session_mean else None
+        )
+        entropy_agg = agg_session_loss(
             loss_mat=data.batch["entropy"],
             loss_mask=data.batch["response_mask"],
             loss_agg_mode=actor_config.loss_agg_mode,
             loss_scale_factor=actor_config.loss_scale_factor,
+            session_loss_weights=session_loss_weights,
         )
         old_log_prob_metrics = {
             "actor/entropy": entropy_agg.detach().item(),
@@ -3066,7 +3086,9 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
 
     def _compute_metrics(self, batch: KVBatchMeta, metrics, timing_raw, global_steps):
         # Fetch only real samples because schedule-local padding keys can collide after cleanup.
-        real_keys = [key for key, tag in zip(batch.keys, batch.tags) if not tag.get("is_padding", False)]
+        real_pairs = [(key, tag) for key, tag in zip(batch.keys, batch.tags) if not tag.get("is_padding", False)]
+        real_keys = [key for key, _ in real_pairs]
+        real_version_tags = [tag.get("version_tag") for _, tag in real_pairs]
         fields = [
             "prompts",
             "responses",
@@ -3143,6 +3165,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
                 trained_tokens=data["response_mask"].sum(dim=-1).tolist(),
             )
         )
+        metrics.update(_compute_staleness_metrics(real_version_tags, train_version=max(0, global_steps - 1)))
 
         # 4. GDPO per-component reward metrics
         if gdpo_reward_keys and self.config.algorithm.adv_estimator in ("gdpo", AdvantageEstimator.GDPO):
@@ -3155,6 +3178,8 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
 
     def fit(self):
         """Run PPO and flush the last training step before the Ray task exits."""
+        timeouts = resolve_from_config(self.config)
+        psrl_logger.info(f"Rollout timeouts: {timeouts.describe()}.")
         if self._dump_executor._shutdown:
             self._init_dump_executor()
 

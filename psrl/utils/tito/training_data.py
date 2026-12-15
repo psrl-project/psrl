@@ -1,7 +1,7 @@
 """Build RL training data from a TITO trajectory.
 
 Converts accumulated_token_ids + per-turn records (from SMG GET /tito/sessions)
-into the canonical prompt, response, mask, and log-probability fields.
+into the canonical prompt, response, mask, routed-experts, and log-probability fields.
 """
 
 from __future__ import annotations
@@ -12,31 +12,70 @@ import logging
 import os
 
 import numpy as np
+import torch
+
+from psrl.utils.routed_experts import validate_routed_experts_array
 
 psrl_logger = logging.getLogger(__name__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 
 
-def _assemble_routed_experts(records: list[dict], total_len: int) -> np.ndarray | None:
-    """Assemble per-turn routed-experts blobs into one position-indexed tensor."""
-    blobs = []
-    for record in records:
-        re = record.get("routed_experts")
-        if not re:
+def _assemble_routed_experts(
+    records: list[dict],
+    prompt_length: int,
+    response_length: int,
+) -> torch.Tensor | None:
+    """Place per-turn routed-expert segments at their absolute prompt offsets."""
+    sequence_length = prompt_length + response_length
+    expected_shape: tuple[int, ...] | None = None
+    expected_dtype: np.dtype | None = None
+    segments: list[tuple[int, np.ndarray]] = []
+    for turn_index, record in enumerate(records):
+        routed_experts = record.get("routed_experts")
+        if routed_experts is None:
             continue
-        arr = np.load(io.BytesIO(base64.b64decode(re["data"])))
-        blobs.append((int(re["prompt_start"]), arr))
+        array = np.load(io.BytesIO(base64.b64decode(routed_experts["data"])))
+        array = validate_routed_experts_array(array)
 
-    if not blobs:
+        metadata_shape = (int(routed_experts["num_layers"]), int(routed_experts["top_k"]))
+        metadata_dtype = np.dtype(routed_experts["dtype"])
+        if metadata_shape != array.shape[1:] or metadata_dtype != array.dtype:
+            raise ValueError(
+                f"routed_experts metadata mismatch at TITO turn {turn_index}, "
+                f"metadata shape/dtype={metadata_shape!r}/{metadata_dtype!r}, "
+                f"array shape/dtype={array.shape[1:]!r}/{array.dtype!r}."
+            )
+        if expected_shape is None:
+            expected_shape = array.shape[1:]
+            expected_dtype = array.dtype
+        elif array.shape[1:] != expected_shape or array.dtype != expected_dtype:
+            raise ValueError(
+                f"routed_experts shape or dtype changed at TITO turn {turn_index}, "
+                f"expected {expected_shape!r}/{expected_dtype!r}, "
+                f"got {array.shape[1:]!r}/{array.dtype!r}."
+            )
+        start = int(routed_experts.get("prompt_start", 0))
+        segments.append((start, array))
+
+    if not segments or expected_shape is None:
         return None
 
-    _, sample = blobs[0]
-    routed_experts = np.zeros((max(total_len, 0), *sample.shape[1:]), dtype=sample.dtype)
-    for prompt_start, arr in blobs:
-        end = min(prompt_start + arr.shape[0], total_len)
-        if end > prompt_start:
-            routed_experts[prompt_start:end] = arr[: end - prompt_start]
-    return routed_experts
+    canonical = np.zeros((sequence_length, *expected_shape), dtype=np.int16)
+    covered = np.zeros(sequence_length, dtype=bool)
+    for start, array in segments:
+        end = start + array.shape[0]
+        if start < 0 or end > sequence_length:
+            raise ValueError(
+                "routed_experts segment is outside the canonical sequence: "
+                f"start={start}, rows={array.shape[0]}, sequence_length={sequence_length}."
+            )
+        if covered[start:end].any():
+            raise ValueError(
+                f"routed_experts segments overlap in the canonical sequence: start={start}, rows={array.shape[0]}."
+            )
+        canonical[start:end] = array.astype(np.int16, copy=False)
+        covered[start:end] = True
+    return torch.from_numpy(canonical)
 
 
 def build_training_data(
@@ -49,21 +88,19 @@ def build_training_data(
 
     Args:
         accumulated_token_ids: Full token sequence from TITO store (prompt + all turns).
-        records: Per-turn records, each with:
-            - prompt_token_count: int
-            - output_logprobs: list of [logprob, token_id] pairs (or None)
-            - finish_reason: str
-        max_trim_tokens: Maximum number of trailing boundary tokens allowed to be trimmed
-            on non-last turns. Final-turn boundary tokens are retained. Sourced from
-            the SMG GET endpoint ``max_trim_tokens`` field. A ``ValueError`` is raised
-            if the actual trim count exceeds this limit, which indicates a TITO merge
-            bug rather than a normal boundary-token situation.
-        prompt_ids_override: Optional initial prompt token ids rendered by the Python/verl
-            path. When provided, these ids are used as ``prompt_ids`` instead of slicing
-            TITO ``accumulated_token_ids`` by the first record's ``prompt_token_count``.
+        records: Per-turn records, each with ``prompt_token_count``, ``output_token_ids``
+            (or ``output_logprobs`` pairs), and optional ``finish_reason``.
+        max_trim_tokens: Maximum number of trailing boundary tokens tolerated on non-last turns.
+        prompt_ids_override: Optional initial prompt token ids rendered by the Python/verl path.
 
     Returns:
-        Dict with keys: prompt_ids, response_ids, response_mask, logprobs, num_turns.
+        Dict with keys: prompt_ids, response_ids, response_mask, logprobs,
+        routed_experts, num_turns.
+
+    Raises:
+        ValueError: If a turn contributed tokens to ``accumulated_token_ids`` but its
+            record cannot describe them, if trailing boundary trim exceeds allowance,
+            or if the reconstructed stream does not match ``accumulated_token_ids``.
     """
     if not records:
         return {
@@ -75,114 +112,88 @@ def build_training_data(
             "num_turns": 0,
         }
 
+    first_prompt_len = records[0]["prompt_token_count"]
+    prompt_ids = (
+        list(prompt_ids_override) if prompt_ids_override is not None else accumulated_token_ids[:first_prompt_len]
+    )
+
     all_response_ids: list[int] = []
     all_response_mask: list[int] = []
     all_logprobs: list[float] = []
 
-    cursor = 0
+    cursor = first_prompt_len
     total_acc_len = len(accumulated_token_ids)
-    for i, record in enumerate(records):
+    accumulated_arr = np.asarray(accumulated_token_ids)
+    for turn_index, record in enumerate(records):
         prompt_len = record["prompt_token_count"]
-        raw_lps = record.get("output_logprobs") or []
-
-        # Environment/user tokens between previous cursor and this turn's prompt end
-        if cursor > 0 and prompt_len > cursor:
+        if cursor > prompt_len:
+            raise ValueError(f"TITO turn {turn_index} prompt length {prompt_len} is behind cursor {cursor}.")
+        if prompt_len > cursor:
             env_ids = accumulated_token_ids[cursor:prompt_len]
             all_response_ids.extend(env_ids)
             all_response_mask.extend([0] * len(env_ids))
             all_logprobs.extend([0.0] * len(env_ids))
 
-            psrl_logger.debug(
-                "[TITO turn %d] env_ids: cursor=%d, prompt_len=%d, env_count=%d, env_ids[:5]=%s",
-                i,
-                cursor,
-                prompt_len,
-                len(env_ids),
-                str(env_ids[:5]),
-            )
-
-        # Assistant output tokens
-        output_ids = [int(pair[1]) for pair in raw_lps]
+        raw_lps = record.get("output_logprobs") or []
+        raw_ids = record.get("output_token_ids")
+        if raw_ids is not None:
+            output_ids = raw_ids if not raw_ids or isinstance(raw_ids[0], int) else [int(t) for t in raw_ids]
+        else:
+            output_ids = [int(pair[1]) for pair in raw_lps]
         output_logprobs = [float(pair[0]) for pair in raw_lps]
-
-        # Recover token IDs from TITO when log probabilities are unavailable.
-        # Zero log probabilities preserve positional alignment.
+        if output_ids and output_logprobs and len(output_ids) != len(output_logprobs):
+            raise ValueError(
+                f"TITO turn {turn_index} token and logprob counts differ: "
+                f"{len(output_ids)} tokens, {len(output_logprobs)} logprobs."
+            )
+        is_last = turn_index == len(records) - 1
         if not output_ids and prompt_len < total_acc_len:
-            is_last = i == len(records) - 1
-            if is_last:
-                end = total_acc_len
-            else:
-                end = records[i + 1]["prompt_token_count"]
-            if end > prompt_len:
-                output_ids = list(accumulated_token_ids[prompt_len:end])
-                output_logprobs = [0.0] * len(output_ids)
-                psrl_logger.warning(
-                    "[TITO turn %d] output_logprobs missing, recovered %d tokens from accumulated_token_ids",
-                    i,
-                    len(output_ids),
-                )
+            raise ValueError(f"Missing output tokens at TITO turn {turn_index}.")
 
-        # Trailing trim for non-last turns: greedy match against accumulated.
-        # The last turn never trims -- boundary tokens are part of the final output.
-        is_last = i == len(records) - 1
-        if not is_last and output_ids:
-            matched = 0
-            for j, tid in enumerate(output_ids):
-                pos = prompt_len + j
-                if pos < len(accumulated_token_ids) and tid == accumulated_token_ids[pos]:
-                    matched += 1
-                else:
-                    break
-            trim_count = len(output_ids) - matched
-
+        matched = 0
+        compare = min(len(output_ids), total_acc_len - prompt_len)
+        if compare > 0:
+            equal = np.asarray(output_ids[:compare]) == accumulated_arr[prompt_len : prompt_len + compare]
+            matched = compare if bool(equal.all()) else int(np.argmin(equal))
+        trim_count = len(output_ids) - matched
+        allowed = 0 if is_last else max_trim_tokens
+        if trim_count > allowed:
+            raise ValueError(
+                f"TITO output tokens diverge at turn {turn_index}: trim_count={trim_count} exceeds "
+                f"allowed={allowed} (is_last={is_last}, max_trim_tokens={max_trim_tokens}). "
+                f"output_ids[-3:]={output_ids[-3:]}, "
+                f"accumulated[{prompt_len + matched}:{prompt_len + matched + 3}]="
+                f"{accumulated_token_ids[prompt_len + matched : prompt_len + matched + 3]}"
+            )
+        if trim_count > 0:
+            output_ids = output_ids[:matched]
+            output_logprobs = output_logprobs[:matched]
             psrl_logger.debug(
-                "[TITO turn %d] trim analysis: is_last=%s, matched=%d, "
-                "trim_count=%d, allowed=%d, prompt_len=%d, "
-                "output_len=%d, total_acc_len=%d",
-                i,
-                is_last,
-                matched,
+                "[TITO turn %d] trimmed %d trailing boundary tokens, remaining output_len=%d",
+                turn_index,
                 trim_count,
-                max_trim_tokens,
-                prompt_len,
                 len(output_ids),
-                total_acc_len,
             )
 
-            # Non-final turns may trim only the model-specific boundary-token allowance.
-            allowed = max_trim_tokens  # is_last already guarded above
-            if trim_count > allowed:
-                raise ValueError(
-                    f"TITO trailing trim overflow at turn {i}: "
-                    f"trim_count={trim_count} exceeds allowed={allowed} "
-                    f"(max_trim_tokens={max_trim_tokens}). "
-                    f"output_ids[-3:]={output_ids[-3:]}, "
-                    f"accumulated[{prompt_len + matched}:{prompt_len + matched + 3}]="
-                    f"{accumulated_token_ids[prompt_len + matched : prompt_len + matched + 3]}"
-                )
-
-            if trim_count > 0:
-                output_ids = output_ids[:matched]
-                output_logprobs = output_logprobs[:matched]
-                psrl_logger.debug(
-                    "[TITO turn %d] trimmed %d tokens, remaining output_len=%d",
-                    i,
-                    trim_count,
-                    len(output_ids),
-                )
         all_response_ids.extend(output_ids)
         all_response_mask.extend([1] * len(output_ids))
+        if output_ids and len(output_logprobs) != len(output_ids):
+            raise ValueError(
+                f"Missing output_logprobs at TITO turn {turn_index}: "
+                f"{len(output_logprobs)} logprobs for {len(output_ids)} trainable tokens."
+            )
         all_logprobs.extend(output_logprobs)
 
         cursor = prompt_len + len(output_ids)
 
-    first_prompt_len = records[0]["prompt_token_count"]
-    prompt_ids = (
-        list(prompt_ids_override) if prompt_ids_override is not None else accumulated_token_ids[:first_prompt_len]
-    )
-    routed_experts = _assemble_routed_experts(records, len(prompt_ids) + len(all_response_ids) - 1)
+    if cursor != total_acc_len:
+        raise ValueError(
+            "TITO reconstruction did not consume the accumulated token stream: "
+            f"cursor={cursor}, accumulated_length={total_acc_len}."
+        )
 
-    # These fields are extended together and indexed interchangeably downstream.
+    routed_experts = _assemble_routed_experts(records, len(prompt_ids), len(all_response_ids))
+
     if not (len(all_response_ids) == len(all_response_mask) == len(all_logprobs)):
         raise AssertionError(
             f"[TITO build_training_data] length drift over {len(records)} turns: "
@@ -203,24 +214,6 @@ def build_training_data(
         total_acc_len,
         None if routed_experts is None else routed_experts.shape[0],
     )
-
-    if not all_response_ids and records:
-        psrl_logger.error(
-            "[TITO] build_training_data: response_ids empty but num_turns=%d! "
-            "records=%s, accumulated_len=%d, prompt_len=%d",
-            len(records),
-            [
-                {
-                    "prompt_token_count": r.get("prompt_token_count"),
-                    "output_logprobs_len": len(r.get("output_logprobs") or []),
-                    "output_logprobs_type": type(r.get("output_logprobs")).__name__,
-                    "finish_reason": r.get("finish_reason"),
-                }
-                for r in records
-            ],
-            total_acc_len,
-            len(prompt_ids),
-        )
 
     return {
         "prompt_ids": prompt_ids,

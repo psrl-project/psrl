@@ -515,6 +515,15 @@ def validate_config(
                 "Set ppo_epochs=1 or use overlap_scope=recompute."
             )
 
+        loss_agg_mode = config.train_actor_rollout_ref.actor.get("loss_agg_mode", "token-mean")
+        if overlap_scope == "pre_step" and loss_agg_mode == "session-mean-token-mean":
+            raise ValueError(
+                "psrl.fine_grain_overlap.overlap_scope=pre_step is not compatible with "
+                "train_actor_rollout_ref.actor.loss_agg_mode=session-mean-token-mean: pre_step "
+                "computes session weights per chunk instead of over the full training window. "
+                "Set overlap_scope=recompute or granularity=none."
+            )
+
         if granularity == "micro_batch" and overlap_scope == "pre_step":
             if actor_strategy == "megatron":
                 raise ValueError(

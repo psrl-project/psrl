@@ -139,9 +139,12 @@ agent:
     # Class name of the custom async server class (e.g. AsyncvLLMServer).
     name: null
 
-  # Max time (in seconds) allowed for each agent trajectory before timing out.
-  # If set to null, there is no timeout enforced.
+  # Episode wall-clock budget in seconds (starts after provisioning for sandbox loops).
+  # Null selects DEFAULT_TRAJECTORY_TIMEOUT_S.
   trajectory_timeout: null
+
+  # Separate wall-clock budget in seconds for post-episode grading (null means unbounded).
+  grading_timeout: null
 
   # Environment configuration for the agent loop.
   env:

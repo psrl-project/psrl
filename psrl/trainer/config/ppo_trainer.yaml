@@ -93,6 +93,12 @@ algorithm:
   # Whether to normalize advantages by std (specific to GRPO)
   norm_adv_by_std_in_grpo: True
 
+  # Restrict group baselines (e.g. GRPO) to valid/unmasked samples only.
+  group_baseline_valid_only: False
+
+  # Skip actor updates when the fraction of graded rows in a batch falls below this threshold (0 disables).
+  min_graded_ratio: 0.0
+
   # Whether to enable in-reward KL penalty
   use_kl_in_reward: False
 
@@ -219,6 +225,9 @@ trainer:
   # whether to use legacy worker implementation
   #  mode: "auto", "enable", or "disable"
   use_legacy_worker_impl: auto
+
+  # Log global-batch prefix match rate metrics under pmr/* when True.
+  enable_pmr_analysis: False
 
 # profiler configs
 global_profiler:

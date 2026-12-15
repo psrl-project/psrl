@@ -22,6 +22,7 @@ from psrl.utils.logger import (
     log_dual_events,
 )
 from psrl.utils.server.command import Command, CommandExtension, CommandType
+from psrl.utils.transfer_queue.payload import response_lengths
 from psrl.workers.ps.request_status_tracker import PSRL_RequestStatus
 
 psrl_logger = logging.getLogger(__name__)
@@ -331,12 +332,22 @@ class RewardLoopManager(CommandExtension):
         response_data = await tq.async_kv_batch_get(
             keys=real_keys,
             partition_id=reward_batch.partition_id,
-            select_fields=["response_mask"],
+            select_fields=["responses"],
         )
-        response_mask = response_data["response_mask"]
-        rm_scores = torch.zeros_like(response_mask, dtype=torch.float32)
-        rm_scores[:, -1] = torch.as_tensor(reward_scores, dtype=rm_scores.dtype, device=rm_scores.device)
-        data["rm_scores"] = rm_scores
+        responses = response_data["responses"]
+        per_row = response_lengths(responses)
+        lengths = (
+            [int(length) for length in per_row.tolist()]
+            if per_row is not None and per_row.numel() == len(real_keys)
+            else [int(responses.shape[-1])] * len(real_keys)
+        )
+        rm_rows = []
+        for length, score in zip(lengths, reward_scores.tolist(), strict=True):
+            row = torch.zeros(int(length), dtype=torch.float32)
+            if row.numel():
+                row[-1] = float(score)
+            rm_rows.append(row)
+        data["rm_scores"] = list_of_dict_to_tensordict([{"rm_scores": row} for row in rm_rows])["rm_scores"]
 
         await tq.async_kv_batch_put(
             keys=real_keys,

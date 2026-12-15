@@ -1,8 +1,10 @@
 import asyncio
 import base64
 import io
+import json
 import logging
 import os
+import traceback
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -30,9 +32,11 @@ from psrl.utils.rollout.vision_utils import (
     resolve_message_image_refs,
 )
 from psrl.workers.agent_loop.context import AgentLoopContext
-from psrl.workers.agent_loop.loops.utils import TerminateReason
+from psrl.workers.agent_loop.loops.budget import EpisodeBudget, EpisodeBudgetExpired
+from psrl.workers.agent_loop.loops.utils import TerminateReason, classify_rollout_exception
+from psrl.workers.agent_loop.timeouts import resolve_from_config
 from psrl.workers.elastic.sleep_wake_orchestrator import inference_lease
-from psrl.workers.gen.utils import TokenInput, TokenOutput
+from psrl.workers.gen.utils import TokenInput, TokenOutput, rollout_token_budget
 from psrl.workers.ps.request_status_tracker import PSRL_RequestStatus
 from psrl.workers.reward.utils import attach_reward_trajectories
 
@@ -41,6 +45,10 @@ psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 
 
 class AgentLoopBase(ABC):
+    """Base class for one rollout episode."""
+
+    episode_starts_after_provisioning = False
+
     def __init__(
         self,
         context: AgentLoopContext,
@@ -54,6 +62,7 @@ class AgentLoopBase(ABC):
         self.model_config = self.config.gen_actor_rollout_ref.model
         self.rollout_config = self.config.gen_actor_rollout_ref.rollout
         self.rollout_gateway_url = context.rollout_gateway_url.rstrip("/")
+        self.timeouts = resolve_from_config(self.config)
 
         self.reward_manager = context.reward_manager
         self.inference_orchestrator = context.inference_orchestrator
@@ -70,7 +79,11 @@ class AgentLoopBase(ABC):
         self.loop = asyncio.get_running_loop()
         self.response_length = self.rollout_config.response_length
         self.prompt_length = self.rollout_config.prompt_length
+        self.rollout_budget = rollout_token_budget(self.rollout_config)
         self.output_in_tq = False
+        self.episode_budget = EpisodeBudget(None, starts_after_provisioning=self.episode_starts_after_provisioning)
+        self.last_error: BaseException | None = None
+        self.last_error_traceback = ""
         gateway_config = self.config.psrl.rollout_gateway
         self.gateway_multimodal = GatewayMultimodalPayloadBuilder(
             gateway_config.get("multimodal_preprocessing", "rust"),
@@ -523,15 +536,15 @@ class AgentLoopBase(ABC):
         if has_images and self.gateway_multimodal.uses_rust_preprocessing:
             input_length = self.rollout_config.prompt_length
 
-        # When max_model_len is not configured (None), fall back to prompt_length + response_length
+        # When max_model_len is not configured (None), fall back to the shared rollout budget.
         max_model_len = self.rollout_config.max_model_len
         if max_model_len is None:
-            max_model_len = self.rollout_config.prompt_length + self.rollout_config.response_length
+            max_model_len = rollout_token_budget(self.rollout_config)
         max_possible_tokens = max_model_len - input_length
         if max_possible_tokens < 0:
             raise ValueError(f"Input length {input_length} exceeds the maximum model length {max_model_len}")
 
-        max_tokens = self.rollout_config.response_length + self.rollout_config.prompt_length - input_length
+        max_tokens = rollout_token_budget(self.rollout_config) - input_length
         max_tokens = max(0, min(max_tokens, max_possible_tokens))
         assert max_tokens <= max_possible_tokens, (
             f"max_tokens={max_tokens} exceeds available context space={max_possible_tokens}."
@@ -697,6 +710,8 @@ class AgentLoopBase(ABC):
                 A tuple containing the output data (if any) and the termination reason.
         """
         request_ids = tu.get(request, "uid", "N/A")
+        self.last_error = None
+        self.last_error_traceback = ""
         try:
             prompt = {}
             for k, v in request.items():
@@ -709,11 +724,25 @@ class AgentLoopBase(ABC):
                 else:
                     psrl_logger.exception(f"Unsupported value: type={type(v)!r}, key={k!r}.")
 
-            timeout = self.config.gen_actor_rollout_ref.rollout.agent.trajectory_timeout
-            output, terminate_reason = await asyncio.wait_for(
-                self.run(prompt),
-                timeout=timeout,
+            self.episode_budget = EpisodeBudget(
+                self.timeouts.trajectory_timeout_s,
+                starts_after_provisioning=self.episode_starts_after_provisioning,
             )
+            run_task = asyncio.create_task(self.run(prompt))
+            try:
+                output, terminate_reason = await self.episode_budget.wait_for(run_task)
+            except EpisodeBudgetExpired as expired:
+                run_task.cancel()
+                await asyncio.gather(run_task, return_exceptions=True)
+                self._record_error(expired)
+                psrl_logger.error(
+                    "Episode budget expired in agent_loop.run for request %s after %ss of episode time "
+                    "(%.0fs spent before start).",
+                    request_ids,
+                    self.episode_budget.total_s,
+                    self.episode_budget.wait_s(),
+                )
+                return None, TerminateReason.TRAJECTORY_TIMEOUT
             if output is not None:
                 await self._resolve_version_for_dump(output, prompt)
                 self._attach_loop_timing(output)
@@ -722,19 +751,19 @@ class AgentLoopBase(ABC):
             elif output is None and terminate_reason.is_aborted:
                 return None, terminate_reason
             elif output is None and terminate_reason.needs_worker_retry():
-                # Error-class terminate reasons: respect raise_on_error so that
-                # errors are surfaced instead of being silently swallowed.
                 if terminate_reason.is_error:
                     if raise_on_error:
                         raise RuntimeError(
                             f"Agent loop run for request {request_ids} "
                             f"terminated with error: {terminate_reason.value}."
-                        )
+                        ) from self.last_error
                     psrl_logger.error(
                         "Agent loop run for request %s terminated with "
-                        "error: %s (raise_on_error=False, returning for retry/abort).",
+                        "error: %s (raise_on_error=False, returning for retry/abort).\n"
+                        "Underlying failure:\n%s",
                         request_ids,
                         terminate_reason.value,
+                        self.last_error_traceback or "<no underlying exception was captured>",
                     )
                 return None, terminate_reason
             elif not raise_on_error:
@@ -742,29 +771,49 @@ class AgentLoopBase(ABC):
             else:
                 raise RuntimeError("Agent loop run did not return a valid TokenOutput output.")
         except RequestAbortedByGatewayError as e:
-            # PS Manager has already taken ownership of cleaning the request's data
-            # flow (TQ entry cleared, staleness inventory updated).
             psrl_logger.info(
                 "Request %s aborted by PS Manager because the gateway returned request_aborted. "
                 "Ending data flow without retry.",
                 e.request_id or "N/A",
             )
             return None, TerminateReason.ABORTED
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
+            self._record_error(exc)
             psrl_logger.error(
-                "Timeout in agent_loop.run for request %s (this can come from downstream calls, not only trajectory_timeout)",  # noqa: E501
+                "Downstream timeout in agent_loop.run for request %s.\nUnderlying failure:\n%s",
                 request_ids,
-                exc_info=True,
+                self.last_error_traceback,
             )
-            return None, TerminateReason.TRAJECTORY_TIMEOUT
-        except Exception:
+            return None, TerminateReason.DOWNSTREAM_TIMEOUT
+        except Exception as exc:
+            self._record_error(exc)
+            classified = classify_rollout_exception(exc)
+            if classified is not None:
+                psrl_logger.error(
+                    "Coordination fault (%s) in agent_loop.run for request %s.\nUnderlying failure:\n%s",
+                    classified.value,
+                    request_ids,
+                    self.last_error_traceback,
+                )
+                return None, classified
             if not raise_on_error:
                 psrl_logger.error(
-                    f"Exception in agent_loop.run for request {request_ids}",
+                    "Exception in agent_loop.run for request %s.\nUnderlying failure:\n%s",
+                    request_ids,
+                    self.last_error_traceback,
                     exc_info=True,
                 )
                 return None, TerminateReason.ROLLOUT_ERROR
             raise
+
+    def _record_error(self, exc: BaseException) -> None:
+        """Keep the original failure for worker and manager diagnostics."""
+        self.last_error = exc
+        self.last_error_traceback = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+    def arm_episode_budget(self) -> None:
+        """Start the episode clock once resource provisioning has completed."""
+        self.episode_budget.arm()
 
     def _attach_loop_timing(self, output: "TokenOutput | list[TokenOutput]") -> None:
         """Stamp the per-trajectory wall-clock timing onto each output.
@@ -829,8 +878,6 @@ class AgentLoopBase(ABC):
         if turns is None:
             turns = out.num_turns if out.num_turns is not None else 0
 
-        # Prefer the loop's wall-clock timing. Mini-SWE carries finer timing under
-        # agent_reward_info['timing'] (assistant/env/prep/grading) measured in the runner.
         loop_timing = (out.extra_fields or {}).get("loop_timing", {})
         runner_timing = info.get("timing", {}) or {}
         generation_s = runner_timing.get("assistant_s", loop_timing.get("generation_s", 0.0))
@@ -854,6 +901,14 @@ class AgentLoopBase(ABC):
             f"env: {n_env} | total: {total_tokens}\n"
             f"[Time Breakdown] {' | '.join(breakdown)}\n"
         )
+        leaf = (out.extra_fields or {}).get("tito_leaf")
+        if isinstance(leaf, dict):
+            text += (
+                f"[TITO Leaf] trajectory_id={leaf.get('trajectory_id')} | "
+                f"node_id={leaf.get('node_id')} | parent={leaf.get('parent')} | "
+                f"finish_reason={leaf.get('finish_reason')} | truncated={leaf.get('truncated')} | "
+                f"num_tokens={leaf.get('num_tokens')} | path={leaf.get('path_node_ids')}\n"
+            )
         return text
 
     def _dump_trajectory_text(
@@ -899,6 +954,16 @@ class AgentLoopBase(ABC):
                 parts.append(self._build_summary_text(out, terminate_reason))
                 traj_id = str(uid) if len(outs) == 1 else f"{uid}_{idx}"
                 self.traj_writer.write(version, traj_id, "".join(parts))
+                # Persist the SMG TITO prefix-tree snapshot once per request for offline analysis.
+                if idx == 0:
+                    tree = (out.extra_fields or {}).get("tito_tree")
+                    if isinstance(tree, dict):
+                        self.traj_writer.write(
+                            version,
+                            f"{uid}.tree",
+                            json.dumps(tree, ensure_ascii=False, sort_keys=True, indent=1),
+                            suffix=".json",
+                        )
         except Exception:
             psrl_logger.warning(
                 "Failed to dump trajectory text for uid=%s.",

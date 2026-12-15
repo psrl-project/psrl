@@ -32,10 +32,12 @@ from psrl.utils.common.http_io_thread import init_http_io_thread
 from psrl.utils.common.http_utils import configure_distributed_post, init_http_client
 from psrl.utils.logger import DualOutputHandler, EventType, log_dual_events
 from psrl.utils.rollout.rollout_trace import RolloutTraceConfig, rollout_trace_attr
+from psrl.utils.transfer_queue.payload import RESPONSE_ALIGNED_FIELDS, assert_response_aligned_lengths
 from psrl.workers.agent_loop.context import AgentLoopContext
 from psrl.workers.agent_loop.loops.utils import (
     DictConfigWrap,
     TerminateReason,
+    classify_rollout_exception,
     get_agent_loop_config,
 )
 from psrl.workers.gen.utils import TokenOutput
@@ -440,13 +442,14 @@ class PSRL_AgentLoopWorker:
                             batch, raise_on_error=raise_on_error
                         )
                     except Exception as e:
-                        # Log the traceback before cleanup and propagation.
                         tb_str = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+                        agent_loop.last_error = e
+                        agent_loop.last_error_traceback = tb_str
                         psrl_logger.error(
                             f"Agent loop failed before cleanup: request_ids={request_ids!r}.\nTraceback:\n{tb_str}"
                         )
                         raised_error = e
-                        terminate_reason = TerminateReason.ROLLOUT_ERROR
+                        terminate_reason = classify_rollout_exception(e) or TerminateReason.ROLLOUT_ERROR
                         output = None
 
                     if not terminate_reason.needs_worker_retry():
@@ -468,30 +471,46 @@ class PSRL_AgentLoopWorker:
                     )
                     output = None
 
-                # Only the manager can purge the partial group and dispatch a replacement
-                # prompt, and it owns the breaker that ends a deterministically failing run.
+                # Abort only this failed child before notifying the manager so an in-place
+                # member refill keeps both the child id and the group's buffer reservation.
+                if output is None and terminate_reason != TerminateReason.ABORTED:
+                    psrl_logger.warning(
+                        f"Aborting failed generation: request_ids={request_ids!r}, reason={terminate_reason.value!r}."
+                    )
+                    await self.ps_manager_handle.abort_requests.remote(request_ids, abort_group=False)
+
+                # Only the manager can refill the failed member or purge the partial group.
                 if terminate_reason.needs_manager_retry():
-                    # `validate` must remain scalar or training failures enter the
-                    # validation recovery branch.
                     failed_uid = tu.get(batch, "uid")[0]
                     parent_id = tu.get(batch, "parent_id")[0] if "parent_id" in batch else failed_uid
-                    psrl_logger.warning(
-                        f"Group slot lost for uid={failed_uid} parent_id={parent_id} "
-                        f"(terminate_reason={terminate_reason.value}, validate={validate}), notifying manager."
-                    )
-                    await self.agent_loop_manager.notify_group_failed.remote(
-                        parent_id=parent_id,
-                        failed_uid=failed_uid,
-                        is_validate=validate,
-                        terminate_reason=terminate_reason,
-                    )
+                    if self.config.psrl.agentic_rl.get("manager_retry_on_error", True):
+                        psrl_logger.warning(
+                            "Group slot lost for uid=%s parent_id=%s "
+                            "(terminate_reason=%s, validate=%s), notifying manager.",
+                            failed_uid,
+                            parent_id,
+                            terminate_reason.value,
+                            validate,
+                        )
+                        await self.agent_loop_manager.notify_group_failed.remote(
+                            parent_id=parent_id,
+                            failed_uid=failed_uid,
+                            is_validate=validate,
+                            terminate_reason=terminate_reason,
+                            failure_summary=(getattr(agent_loop, "last_error_traceback", "") or "").strip() or None,
+                        )
+                    else:
+                        raise RuntimeError(
+                            f"Agent loop for uid={request_ids} failed with terminate_reason={terminate_reason.value} "
+                            f"after {retry_limit} attempt(s). "
+                            "Set psrl.agentic_rl.manager_retry_on_error=True to recover."
+                        )
                 else:
                     psrl_logger.debug(
                         f"Agent loop terminated: request_ids={request_ids!r}, reason={terminate_reason.value!r}."
                     )
 
-            # Put the output into the TransferQueue and notify PSManager
-            # + AgentLoopManager via metadata-only RPCs.
+            # Put the output into the TransferQueue and notify PSManager + AgentLoopManager.
             if output is not None:
                 with log_dual_events(
                     "Update request status",
@@ -513,15 +532,16 @@ class PSRL_AgentLoopWorker:
                         event_type=EventType.OTHER,
                     ):
                         await self.postprocess_output(output, batch, terminate_reason)
-            elif terminate_reason != TerminateReason.ABORTED:
-                # Abort the reserved inventory entry after an unreported generation
-                # failure so the buffer can progress.
-                psrl_logger.warning(
-                    f"Aborting failed generation: request_ids={request_ids!r}, reason={terminate_reason.value!r}."
-                )
-                await self.ps_manager_handle.abort_requests.remote(request_ids)
+                else:
+                    psrl_logger.warning(
+                        "Discarding completed trajectory: request_ids=%s, reason=%s, prompt_index=%s. "
+                        "PSManager already aborted this request.",
+                        request_ids,
+                        terminate_reason.value,
+                        prompt_index,
+                    )
 
-            # After ALL cleanup is complete (notify_group_failed + abort_requests),
+            # After ALL cleanup is complete (abort_requests + notify_group_failed),
             # re-raise the original error so it propagates to the task callback.
             if raised_error is not None:
                 raise raised_error
@@ -570,6 +590,7 @@ class PSRL_AgentLoopWorker:
                 "version_tag": version_tag,
                 "n_trajectory": len(outputs),
                 "is_validate": is_validate,
+                "terminate_reason": terminate_reason,
             }
         )
 
@@ -614,10 +635,8 @@ class PSRL_AgentLoopWorker:
             # do not store raw image/video
             field.pop("multi_modal_data", None)
             field = {k: v for k, v in field.items() if v is not None}
-            # NOTE(lhy): DAPO overlong filtering. A truncated reward reports the cutoff
-            # and an ungraded one was never measured, so neither may steer the policy.
-            # Zero only the VALUES: the mask carries the nested per-row length contract.
-            if self.overlong_filtering and (terminate_reason.is_budget_truncated or terminate_reason.is_ungraded):
+            # Zero only the VALUES so the nested per-row length contract stays intact.
+            if terminate_reason.is_ungraded or (self.overlong_filtering and terminate_reason.is_budget_truncated):
                 field["response_mask"] = torch.zeros_like(field["response_mask"])
             field["loss_mask"] = field["response_mask"]
             field["input_ids"] = input_ids
@@ -625,16 +644,10 @@ class PSRL_AgentLoopWorker:
             field["multi_modal_inputs"] = multi_modal_inputs
             field["images_seqlens"] = images_seqlens
             prompt_len, response_len = field["prompts"].size(0), field["responses"].size(0)
-            # Merged batch fields can carry a stale `response_mask`, so recheck the
-            # response-length invariant after assembly.
-            mask_len = field["response_mask"].size(0)
-            if mask_len != response_len:
-                raise AssertionError(
-                    f"[uid={uid} trajectory={i}/{len(outputs)}] responses has {response_len} "
-                    f"tokens but response_mask has {mask_len} after merging the batch fields "
-                    f"with this trajectory's output (prompt_len={prompt_len}). The merge picked "
-                    "up a mask that does not belong to this trajectory."
-                )
+            assert_response_aligned_lengths(
+                {"responses": field["responses"], **{n: field[n] for n in RESPONSE_ALIGNED_FIELDS if n in field}},
+                stage=f"assemble uid={uid} trajectory={i}/{len(outputs)} prompt_len={prompt_len}",
+            )
             field["seq_len"] = prompt_len + response_len
             field["prompt_len"] = prompt_len
             field["response_len"] = response_len
@@ -659,7 +672,22 @@ class PSRL_AgentLoopWorker:
         images = multi_modal_data.get("images")
         videos = multi_modal_data.get("videos")
         audios = multi_modal_data.get("audios")
-        current_text = self.tokenizer.decode(input_ids.squeeze(0), skip_special_tokens=True)
+        # Collapse consecutive vision placeholder tokens before decode so decoded text
+        # matches the chat template that produced this sequence.
+        image_token_id = get_processor_token_id(self.processor, "image")
+        video_token_id = get_processor_token_id(self.processor, "video")
+        collapse_ids = {token_id for token_id in (image_token_id, video_token_id) if token_id is not None}
+        if collapse_ids:
+            collapsed_ids: list[int] = []
+            previous_id = None
+            for token_id in input_ids.reshape(-1).tolist():
+                if token_id in collapse_ids and token_id == previous_id:
+                    continue
+                collapsed_ids.append(token_id)
+                previous_id = token_id
+            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
+        else:
+            current_text = self.tokenizer.decode(input_ids.squeeze(0), skip_special_tokens=True)
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,
