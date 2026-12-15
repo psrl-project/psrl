@@ -396,11 +396,31 @@ async def test_control_continue_without_instance_does_not_pin(client, router):
 
 @pytest.mark.asyncio
 async def test_session_turn_budget_enforced(client):
-    await client.post("/sessions", headers={"x-psrl-max-turns": "1"})
+    await client.post(
+        "/sessions",
+        json={"subagent_training": {"mode": "main_only"}},
+        headers={"x-psrl-max-turns": "1"},
+    )
+    # Subagent turns do not spend the parent max_turns budget and use token-only capture under main_only.
+    sub_ok = await client.post(
+        "/sessions/test-sid-123/v1/responses",
+        json={"model": "m", "input": "sub"},
+        headers={"x-codex-turn-metadata": json.dumps({"thread_source": "subagent", "agent_id": "sub-1"})},
+    )
+    assert sub_ok.status_code == 200
+    assert captured["responses_headers"]["x-psrl-agent-role"] == "subagent"
+    assert captured["responses_headers"]["x-psrl-tito-capture"] == "tokens"
+
     ok = await client.post("/sessions/test-sid-123/v1/responses", json={"model": "m", "input": "hi"})
     assert ok.status_code == 200
+    assert captured["responses_headers"]["x-psrl-tito-capture"] == "full"
+
     refused = await client.post("/sessions/test-sid-123/v1/responses", json={"model": "m", "input": "hi"})
     assert refused.status_code == 400
     assert refused.json()["error"]["code"] == "session_turn_budget_exhausted"
+
+    closed = await client.post("/sessions/test-sid-123/main-close", json={"background_subagents": 2})
+    assert closed.status_code == 200 and closed.json()["background_live_count"] == 2
     view = (await client.get("/sessions/test-sid-123")).json()
-    assert view["psrl_turn_accounting"] == {"max_turns": 1, "main_turns": 1, "exhausted": True}
+    assert view["psrl_turn_accounting"] == {"max_turns": 1, "main_turns": 1, "subagent_turns": 1, "exhausted": True}
+    assert view["subagent_training"]["mode"] == "main_only"

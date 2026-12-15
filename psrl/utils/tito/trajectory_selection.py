@@ -1,0 +1,214 @@
+"""Select TITO trajectories that produce training rows and mark per-turn contribution."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from psrl.utils.subagent_training import SubagentTrainingPolicy, effective_agent_role
+
+CAPTURE_FULL = "full"
+CAPTURE_TOKENS = "tokens"
+_ROLE_FIELDS = ("thread_source", "capture", "parent_trajectory_id")
+
+
+@dataclass(frozen=True)
+class TrajectorySelection:
+    """One trajectory selected to become a rollout training row."""
+
+    trajectory: dict
+    trainable_trajectory_id: int | None
+    is_primary: bool
+    thread_source: str
+    agent_id: str | None
+    parent_trajectory_id: int | None
+    capture: str
+    loss_weight: float
+
+
+def _has_role_metadata(trajectory: dict) -> bool:
+    return any(field in trajectory for field in _ROLE_FIELDS)
+
+
+def _owned_records(trajectory: dict) -> list[dict]:
+    trajectory_id = trajectory["trajectory_id"]
+    return [
+        record
+        for record in (trajectory.get("records") or [])
+        if record.get("owner_trajectory_id") is None or int(record["owner_trajectory_id"]) == trajectory_id
+    ]
+
+
+def _live_trajectories(trajectories: list[dict], main_agent_id: str) -> list[dict]:
+    """Keep the latest leaf for each identified main or subagent."""
+    latest: dict[tuple[str, str], dict] = {}
+    for trajectory in trajectories:
+        agent_id = trajectory.get("agent_id")
+        eff_role = effective_agent_role(trajectory.get("thread_source"), agent_id, main_agent_id)
+        if eff_role == "main":
+            key = ("main", main_agent_id if agent_id in (None, "", "main", main_agent_id) else str(agent_id))
+        elif eff_role == "subagent" and agent_id:
+            key = ("subagent", str(agent_id))
+        else:
+            continue
+        current = latest.get(key)
+        if current is None or trajectory["trajectory_id"] > current["trajectory_id"]:
+            latest[key] = trajectory
+    live_ids = {trajectory["trajectory_id"] for trajectory in latest.values()}
+    return [
+        trajectory
+        for trajectory in trajectories
+        if trajectory["trajectory_id"] in live_ids
+        or effective_agent_role(trajectory.get("thread_source"), trajectory.get("agent_id"), main_agent_id)
+        == "auxiliary"
+        or (
+            effective_agent_role(trajectory.get("thread_source"), trajectory.get("agent_id"), main_agent_id)
+            == "subagent"
+            and not trajectory.get("agent_id")
+        )
+    ]
+
+
+def annotate_session_contribution(
+    session_data: dict,
+    main_agent_id: str | None = None,
+    primary: dict | None = None,
+) -> int | None:
+    """Mark each turn with whether it occurred at or before main close and can contribute."""
+    trajectories = session_data.get("trajectories")
+    if not isinstance(trajectories, list):
+        return None
+    main_agent_id = str(main_agent_id or session_data.get("main_agent_id") or "main")
+    if not any(_has_role_metadata(trajectory) for trajectory in trajectories):
+        for trajectory in trajectories:
+            for record in trajectory.get("records") or []:
+                record.setdefault("contributes_to_session", True)
+        session_data["main_close_sequence"] = None
+        return None
+
+    if primary is None:
+        primary = max(
+            (
+                t
+                for t in _live_trajectories(trajectories, main_agent_id)
+                if effective_agent_role(t.get("thread_source"), t.get("agent_id"), main_agent_id) == "main"
+            ),
+            key=lambda t: t["trajectory_id"],
+            default=None,
+        )
+    sequences = (
+        [int(record["sequence"]) for record in _owned_records(primary) if record.get("sequence") is not None]
+        if primary is not None
+        else []
+    )
+    boundary = max(sequences) if sequences else None
+    session_data["main_close_sequence"] = boundary
+
+    for trajectory in trajectories:
+        eff_role = effective_agent_role(trajectory.get("thread_source"), trajectory.get("agent_id"), main_agent_id)
+        for record in trajectory.get("records") or []:
+            if boundary is None or eff_role == "main":
+                contributes = True
+            elif eff_role == "auxiliary":
+                contributes = False
+            else:
+                sequence = record.get("sequence")
+                contributes = True if sequence is None else int(sequence) <= boundary
+            record["contributes_to_session"] = contributes
+    return boundary
+
+
+def select_trainable_trajectories(
+    session_data: dict,
+    policy: SubagentTrainingPolicy,
+    *,
+    validate: bool = False,
+) -> list[TrajectorySelection]:
+    """Return trainable trajectories ordered by trajectory id, marking one session primary."""
+    trajectories = session_data.get("trajectories")
+    if not isinstance(trajectories, list):
+        raise ValueError("TITO session snapshot has no trajectories list.")
+    if not trajectories:
+        return []
+
+    if not any(_has_role_metadata(trajectory) for trajectory in trajectories):
+        last = len(trajectories) - 1
+        return [
+            TrajectorySelection(
+                trajectory=trajectory,
+                trainable_trajectory_id=None,
+                is_primary=index == last,
+                thread_source="main",
+                agent_id=None,
+                parent_trajectory_id=None,
+                capture=CAPTURE_FULL,
+                loss_weight=1.0,
+            )
+            for index, trajectory in enumerate(trajectories)
+        ]
+
+    main_agent_id = str(session_data.get("main_agent_id") or "main")
+    live_trajectories = _live_trajectories(trajectories, main_agent_id)
+    primary = max(
+        (
+            t
+            for t in live_trajectories
+            if effective_agent_role(t.get("thread_source"), t.get("agent_id"), main_agent_id) == "main"
+        ),
+        key=lambda t: t["trajectory_id"],
+        default=None,
+    )
+    if primary is None:
+        raise ValueError(f"TITO session {session_data.get('session_id')!r} has no main trajectory.")
+    annotate_session_contribution(session_data, main_agent_id, primary)
+
+    selections: list[TrajectorySelection] = []
+    for trajectory in live_trajectories:
+        role = str(trajectory.get("thread_source") or "main").strip().lower()
+        agent_id = trajectory.get("agent_id")
+        capture = str(trajectory.get("capture") or CAPTURE_FULL).strip().lower()
+        is_primary = trajectory["trajectory_id"] == primary["trajectory_id"]
+        if not policy.is_trainable(role, agent_id, validate=validate, main_agent_id=main_agent_id):
+            continue
+        contributing = [r for r in _owned_records(trajectory) if r.get("contributes_to_session", True)]
+        if not contributing:
+            if is_primary:
+                raise ValueError(
+                    f"TITO session {session_data.get('session_id')!r} has no contributing turn owned by "
+                    f"its main trajectory {trajectory['trajectory_id']}."
+                )
+            continue
+        if not validate and policy.require_primary_capture:
+            if capture != CAPTURE_FULL:
+                raise ValueError(
+                    f"TITO trajectory {trajectory['trajectory_id']} is trainable but captured as {capture!r}, "
+                    "expected 'full'."
+                )
+            token_only = [
+                r for r in contributing if str(r.get("capture") or CAPTURE_FULL).strip().lower() != CAPTURE_FULL
+            ]
+            if token_only:
+                raise ValueError(
+                    f"TITO trajectory {trajectory['trajectory_id']} is trainable but has "
+                    f"{len(token_only)} token-only contributing turn(s)."
+                )
+        selections.append(
+            TrajectorySelection(
+                trajectory=trajectory,
+                trainable_trajectory_id=trajectory["trajectory_id"],
+                is_primary=is_primary,
+                thread_source=role,
+                agent_id=agent_id,
+                parent_trajectory_id=trajectory.get("parent_trajectory_id"),
+                capture=capture,
+                loss_weight=policy.loss_weight(role, agent_id, main_agent_id=main_agent_id),
+            )
+        )
+
+    if not selections:
+        raise ValueError(
+            f"TITO session {session_data.get('session_id')!r} produced no trainable trajectory "
+            f"under subagent_training mode {(policy.val_mode if validate else policy.mode)!r}."
+        )
+    if primary["trajectory_id"] not in {s.trajectory["trajectory_id"] for s in selections}:
+        raise ValueError(f"TITO session {session_data.get('session_id')!r} has a main trajectory excluded by policy.")
+    return selections

@@ -221,6 +221,7 @@ class AgentLoopBase(ABC):
         outputs: TokenOutput | list[TokenOutput],
         *,
         reward_sandbox: SandboxHandle | None = None,
+        primary_index: int | None = None,
         **kwargs,
     ) -> TokenOutput | list[TokenOutput] | None:
         """Compute reward score for the generated response and merge it into the output.
@@ -237,8 +238,12 @@ class AgentLoopBase(ABC):
         """
         if not isinstance(outputs, list):
             outputs = [outputs]
-        # NOTE(linsh): Only compute reward for the last trajectory.
-        final_output = outputs[-1]
+        if primary_index is None:
+            final_output = outputs[-1]
+        elif 0 <= primary_index < len(outputs):
+            final_output = outputs[primary_index]
+        else:
+            raise ValueError(f"primary_index {primary_index} is out of range for {len(outputs)} trajectories.")
 
         # Build TensorDict: tensors in batch, metadata in non_tensor_batch/meta_info
         tensor_dict = {

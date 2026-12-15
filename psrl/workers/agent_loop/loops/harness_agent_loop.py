@@ -136,6 +136,10 @@ class HarnessAgentLoop(SessionAgentLoop):
         """Release task-specific state after generic harness resources are cleaned up."""
         return None
 
+    def reported_background_subagents(self) -> int | None:
+        """Report live background subagents parsed from the harness CLI log, if any."""
+        return self._episode_summary.background_subagents if self._episode_summary is not None else None
+
     def build_session_headers(self, request: dict) -> dict[str, str]:
         """Extend session creation headers with compaction and router-enforced turn budgets."""
         headers = super().build_session_headers(request)
@@ -225,7 +229,7 @@ class HarnessAgentLoop(SessionAgentLoop):
             timing["prep_s"] = time.perf_counter() - run_start
 
             # Episode clock starts only after sandbox and harness preparation succeed.
-            prompt = self.harness_config.task_prompt(task.prompt)
+            prompt = self.harness_config.task_prompt(task.prompt, harness_runtime.workdir)
             harness_started = time.perf_counter()
             async with self.generation_lease(bool(request.get("validate", False))):
                 if self.keeps_partial_on_timeout:
@@ -335,7 +339,8 @@ class HarnessAgentLoop(SessionAgentLoop):
             self._stamp_reward_info(outputs, training_data, reward_info)
             self.attach_tito_tree_metadata(training_data, outputs)
             output_value: TokenOutput | list[TokenOutput] = outputs[0] if len(outputs) == 1 else outputs
-            scored_output = await self.compute_reward_score(output_value, **request)
+            primary_index = self.primary_trajectory_index(training_data)
+            scored_output = await self.compute_reward_score(output_value, primary_index=primary_index, **request)
             if scored_output is None:
                 return None, TerminateReason.ABORTED
             return scored_output, self.get_harness_terminate_reason(training_data, grade.terminate_reason)

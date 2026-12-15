@@ -14,6 +14,8 @@ def test_compute_session_loss_weights():
     weights = compute_session_loss_weights(response_mask, ["a", "a", "b", "c"])
     assert torch.allclose(weights, torch.tensor([1 / 12, 1 / 12, 1 / 6, 0.0], dtype=torch.float32))
     assert torch.isclose((response_mask * weights.unsqueeze(-1)).sum(), torch.tensor(1.0))
+    scaled = compute_session_loss_weights(response_mask, ["a", "a", "b", "c"], row_weights=[2.0, 0.5, 1.0, 3.0])
+    assert torch.allclose(scaled, torch.tensor([2 / 12, 0.5 / 12, 1 / 6, 0.0], dtype=torch.float32))
 
 
 def test_compute_pmr_metrics():
