@@ -17,10 +17,12 @@ from .ray_logger import (
     log_end_event,
     log_single_event,
 )
+from .verl_logging import configure_verl_logging
 
 __all__ = [
     "DualOutputHandler",
     "FileOnlyHandler",
+    "configure_verl_logging",
     "get_worker_info",
     "log_dual_events",
     "log_single_event",

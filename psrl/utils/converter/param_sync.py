@@ -122,7 +122,13 @@ class ConcatenatedQKVSync:
             attn_output_gate=False,
             tp_size=self.tp_size,
         )
-        qkv = torch.cat((q, k, v), dim=0)
+        # Flatten each component before concatenating on dim 0 so both MHA/visual and GQA
+        # produce canonical component-major [Q, K, V] order.
+        if self.source_param.dim() == 1:
+            qkv = torch.cat((q.reshape(-1), k.reshape(-1), v.reshape(-1)), dim=0)
+        else:
+            hidden = self.source_param.size(1)
+            qkv = torch.cat((q.reshape(-1, hidden), k.reshape(-1, hidden), v.reshape(-1, hidden)), dim=0)
         if self.is_visual_qkv:
             qkv = reshape_visual_block_qkv(qkv, vision_head_size=self.vision_head_size)
         state_dict[self.key].copy_(qkv.to(dtype=state_dict[self.key].dtype))
@@ -133,27 +139,33 @@ class ConcatenatedQKVSync:
     def after_pull(self, state_dict: dict[str, torch.Tensor]) -> None:
         if self.key not in state_dict:
             return
+        import math
+
         hf_qkv = state_dict[self.key]
-        if hf_qkv.dim() == 4:
+        is_1d = self.source_param.dim() == 1
+        if is_1d:
+            hf_qkv = hf_qkv.reshape(-1)
+        elif hf_qkv.dim() > 2:
             hf_qkv = hf_qkv.reshape(-1, hf_qkv.shape[-1])
-        elif hf_qkv.dim() == 3:
-            hf_qkv = hf_qkv.reshape(-1, hf_qkv.shape[-1])
 
-        total_rows = hf_qkv.shape[0]
-        denom = self.num_heads + 2 * self.num_kv_heads
-        if denom == 0 or total_rows % denom != 0:
-            return
+        num_groups_local = math.gcd(self.num_heads, self.num_kv_heads) // self.tp_size
+        q_size = (self.num_heads // self.tp_size) * self.head_size
+        kv_size = (self.num_kv_heads // self.tp_size) * self.head_size
+        expected_rows = q_size + 2 * kv_size
+        if hf_qkv.shape[0] != expected_rows:
+            raise ValueError(
+                f"Unexpected row count for {self.key!r} on tp_size={self.tp_size}: "
+                f"got {hf_qkv.shape[0]}, expected {expected_rows}."
+            )
 
-        unit = total_rows // denom
-        q_size = unit * self.num_heads
-        k_size = unit * self.num_kv_heads
-        v_size = unit * self.num_kv_heads
-        q_flat, k_flat, v_flat = hf_qkv.split([q_size, k_size, v_size], dim=0)
-
-        heads_per_group = self.num_heads // self.num_kv_heads
-        num_kv_groups = k_size // self.head_size
-        q_grouped = q_flat.reshape(num_kv_groups, heads_per_group * self.head_size, -1)
-        k_grouped = k_flat.reshape(num_kv_groups, self.head_size, -1)
-        v_grouped = v_flat.reshape(num_kv_groups, self.head_size, -1)
-        megatron_qkv = torch.cat([q_grouped, k_grouped, v_grouped], dim=1)
+        q_flat, k_flat, v_flat = hf_qkv.split([q_size, kv_size, kv_size], dim=0)
+        tail = () if is_1d else (hf_qkv.shape[1],)
+        megatron_qkv = torch.cat(
+            (
+                q_flat.reshape(num_groups_local, q_size // num_groups_local, *tail),
+                k_flat.reshape(num_groups_local, kv_size // num_groups_local, *tail),
+                v_flat.reshape(num_groups_local, kv_size // num_groups_local, *tail),
+            ),
+            dim=1,
+        )
         self.source_param.copy_(megatron_qkv.reshape(self.source_param.shape).to(dtype=self.source_param.dtype))
