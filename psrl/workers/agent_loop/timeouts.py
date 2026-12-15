@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 DEFAULT_TRAJECTORY_TIMEOUT_S = 7200.0
+LIFETIME_SLACK_S = 3600.0
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,11 @@ class RolloutTimeouts:
         """Return a one-line summary of the two budgets for startup logging."""
         grading = "unbounded" if self.grading_timeout_s is None else f"{self.grading_timeout_s:.0f}s"
         return f"trajectory={self.trajectory_timeout_s:.0f}s, grading={grading}"
+
+    @property
+    def sandbox_lifetime_s(self) -> float:
+        """Return total sandbox lifetime covering episode, grading, and provisioning slack."""
+        return self.trajectory_timeout_s + (self.grading_timeout_s or 0.0) + LIFETIME_SLACK_S
 
 
 def resolve_from_config(config) -> RolloutTimeouts:

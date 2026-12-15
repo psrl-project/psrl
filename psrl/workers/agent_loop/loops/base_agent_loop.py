@@ -47,6 +47,7 @@ class AgentLoopBase(ABC):
     """Base class for one rollout episode."""
 
     episode_starts_after_provisioning = False
+    episode_budget_enforced_by_loop = False
 
     def __init__(
         self,
@@ -72,6 +73,7 @@ class AgentLoopBase(ABC):
         self.timer = LoopTimer()
         self.dataset_cls = context.dataset_cls
         self.data_config = context.data_config.config
+        self.sandbox_manager = context.sandbox_manager
         self.apply_chat_template_kwargs = self.data_config.get("apply_chat_template_kwargs", {})
         self.mm_processor_kwargs = dict(self.data_config.get("mm_processor_kwargs", {}))
         self.system_prompt = initialize_system_prompt(self.tokenizer, **self.apply_chat_template_kwargs)
@@ -719,20 +721,23 @@ class AgentLoopBase(ABC):
                 starts_after_provisioning=self.episode_starts_after_provisioning,
             )
             run_task = asyncio.create_task(self.run(prompt))
-            try:
-                output, terminate_reason = await self.episode_budget.wait_for(run_task)
-            except EpisodeBudgetExpired as expired:
-                run_task.cancel()
-                await asyncio.gather(run_task, return_exceptions=True)
-                self._record_error(expired)
-                psrl_logger.error(
-                    "Episode budget expired in agent_loop.run for request %s after %ss of episode time "
-                    "(%.0fs spent before start).",
-                    request_ids,
-                    self.episode_budget.total_s,
-                    self.episode_budget.wait_s(),
-                )
-                return None, TerminateReason.TRAJECTORY_TIMEOUT
+            if self.episode_budget_enforced_by_loop:
+                output, terminate_reason = await run_task
+            else:
+                try:
+                    output, terminate_reason = await self.episode_budget.wait_for(run_task)
+                except EpisodeBudgetExpired as expired:
+                    run_task.cancel()
+                    await asyncio.gather(run_task, return_exceptions=True)
+                    self._record_error(expired)
+                    psrl_logger.error(
+                        "Episode budget expired in agent_loop.run for request %s after %ss of episode time "
+                        "(%.0fs spent before start).",
+                        request_ids,
+                        self.episode_budget.total_s,
+                        self.episode_budget.wait_s(),
+                    )
+                    return None, TerminateReason.TRAJECTORY_TIMEOUT
             if output is not None:
                 await self._resolve_version_for_dump(output, prompt)
                 self._attach_loop_timing(output)
@@ -864,9 +869,13 @@ class AgentLoopBase(ABC):
         n_env = out.response_mask.count(0) if out.response_mask else 0
         total_tokens = n_prompt + n_assistant + n_env
 
-        turns = info.get("num_turns")
+        turns = info.get("trajectory_num_turns", info.get("num_turns"))
         if turns is None:
             turns = out.num_turns if out.num_turns is not None else 0
+        episode_turns = info.get("num_turns")
+        turn_fields = f"turns: {turns}" + (
+            f", episode_turns: {episode_turns}" if episode_turns is not None and episode_turns != turns else ""
+        )
 
         loop_timing = (out.extra_fields or {}).get("loop_timing", {})
         runner_timing = info.get("timing", {}) or {}
@@ -885,12 +894,20 @@ class AgentLoopBase(ABC):
             text += f"=== Submission ===\n{patch}\n\n"
         text += (
             "=== Summary ===\n"
-            f"turns: {turns}, patch: {'yes' if patch else 'no'}, "
+            f"{turn_fields}, patch: {'yes' if patch else 'no'}, "
             f"stop: {terminate_reason.value}, elapsed: {elapsed_s:.1f}s\n"
             f"[Token Counts] prompt: {n_prompt} | assistant: {n_assistant} | "
             f"env: {n_env} | total: {total_tokens}\n"
             f"[Time Breakdown] {' | '.join(breakdown)}\n"
         )
+        compaction_window = info.get("compaction_context_window_tokens")
+        compaction_limit = info.get("compaction_token_limit")
+        if compaction_window is not None or compaction_limit is not None:
+            text += (
+                f"[Compaction] context_window_tokens: {compaction_window or 'disabled'} | "
+                f"trigger_tokens: {compaction_limit or 'disabled'} | "
+                f"trajectory_count: {info.get('trajectory_count', 1)}\n"
+            )
         leaf = (out.extra_fields or {}).get("tito_leaf")
         if isinstance(leaf, dict):
             text += (

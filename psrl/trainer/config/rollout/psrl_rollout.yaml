@@ -137,6 +137,9 @@ agent:
   # Null selects DEFAULT_TRAJECTORY_TIMEOUT_S.
   trajectory_timeout: null
 
+  # Action when the episode budget expires: `discard` cancels and retries, `keep` grades partial work.
+  trajectory_timeout_action: discard
+
   # Separate wall-clock budget in seconds for post-episode grading (null means unbounded).
   grading_timeout: null
 
