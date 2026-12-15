@@ -137,6 +137,9 @@ agent:
   # Null selects DEFAULT_TRAJECTORY_TIMEOUT_S.
   trajectory_timeout: null
 
+  # Action when the episode budget expires: `discard` cancels and retries, `keep` grades partial work.
+  trajectory_timeout_action: discard
+
   # Separate wall-clock budget in seconds for post-episode grading (null means unbounded).
   grading_timeout: null
 
@@ -156,6 +159,16 @@ agent:
     name: null
 
   # Maximum number of retries for each trajectory in case of failures.
+  sandbox:
+    _target_: psrl.sandbox.config.SandboxManagerConfig
+    _recursive_: false
+    default_backend: p3b
+    backends:
+      p3b:
+        _target_: psrl.sandbox.backends.P3bBackend
+        endpoint: ${oc.env:PSRL_P3B_ENDPOINT,p3b-control:9000}
+        resource_class: rollout
+
   retry_limit: 1
 
   # Whether to raise error in agent loop.

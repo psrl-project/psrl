@@ -329,6 +329,11 @@ _OVERLONG_MARKERS = (
 # Must match SMG `PROMPT_OVERFLOW_ERROR_CODE` / servicer trailing metadata.
 _PROMPT_OVERFLOW_ERROR_CODE = "prompt_overflow"
 
+# Session-scoped model-call budget declared by harnesses whose CLI takes no turn cap.
+SESSION_TURN_BUDGET_HEADER = "x-psrl-max-turns"
+SESSION_TURN_BUDGET_ERROR_CODE = "session_turn_budget_exhausted"
+SESSION_TURN_ACCOUNTING_KEY = "psrl_turn_accounting"
+
 
 class PromptOverflowError(Exception):
     """vLLM / SMG rejected a prompt that exceeds max_model_len.

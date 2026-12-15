@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-from psrl.utils.common.http_utils import delete, get, post
+from psrl.utils.common.http_utils import SESSION_TURN_BUDGET_HEADER, delete, get, post
 from psrl.utils.rollout.vision_utils import normalize_messages
 from psrl.utils.tito.snapshot import SUPPORTED_FORMATS, normalize_session_snapshot
 from psrl.utils.tito.training_data import build_training_data
@@ -71,12 +71,23 @@ class SessionAgentLoop(AgentLoopBase):
             headers["x-target-dp-rank"] = str(rollout_instance_id[1])
         return headers
 
+    def session_turn_budget(self) -> int | None:
+        """Return the model-call budget this session declares, or None when unset."""
+        return None
+
     async def create_session(self, request: dict) -> str:
         """Create one TITO session and bind its routing metadata."""
+        headers = self.build_session_headers(request)
+        limit = getattr(self, "prompt_too_long_limit", None)
+        if limit is not None:
+            headers["x-smg-prompt-too-long-limit"] = str(limit)
+        budget = self.session_turn_budget()
+        if budget is not None:
+            headers[SESSION_TURN_BUDGET_HEADER] = str(budget)
         response = await post(
             f"{self.session_router_url}/sessions",
             payload={},
-            headers=self.build_session_headers(request),
+            headers=headers,
         )
         session_id = response["session_id"]
         psrl_logger.debug("Created TITO session %r.", session_id)
