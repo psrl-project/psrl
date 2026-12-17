@@ -1,9 +1,9 @@
 """
-Agent loop that runs MLGym as a black box against AIRS-Bench tasks.
+Run MLGym against AIRS-Bench tasks with one sandbox and TITO session per attempt.
 
 MLGym's agent drives the episode over a session-scoped OpenAI-compatible URL, so
-TITO records every turn's tokens and logprobs server side. This loop only sets the
-episode up, waits for it, and turns the graded outcome into reward inputs.
+TITO records every turn's tokens and logprobs server side. The agent loop
+coordinates sandbox startup and turns the graded outcome into reward inputs.
 """
 
 from __future__ import annotations
@@ -12,15 +12,17 @@ import asyncio
 import concurrent.futures
 import logging
 import os
+import time
 from typing import Any
 
 from examples.airs_bench.config import AirsBenchRuntimeConfig, build_runtime_config
-from examples.airs_bench.runner import run_mlgym_agent
+from examples.airs_bench.runner import MLGymEpisode
 
 from psrl.environments import Environment
 from psrl.environments.mlgym_env import build_sandbox_spec
 from psrl.sandbox.config import build_sandbox_factory
 from psrl.sandbox.sync import SyncSandboxHandle
+from psrl.sandbox.types import SandboxError, SandboxSpec
 from psrl.workers.agent_loop.context import AgentLoopContext
 from psrl.workers.agent_loop.loops.session_agent_loop import SessionAgentLoop
 from psrl.workers.agent_loop.loops.utils import TerminateReason, register
@@ -80,10 +82,32 @@ class MLGymAgentLoop(SessionAgentLoop):
         if not getattr(rollout.multi_turn, "enable", False):
             raise ValueError("The MLGym agent loop requires rollout.multi_turn.enable=True.")
         self.open_sandbox = build_sandbox_factory(rollout.agent.sandbox)
+        self.overlap_sandbox_startup = rollout.agent.overlap_sandbox_startup
 
-    def get_generate_fields(self) -> list[str]:
-        """Include the AIRS-Bench task identity carried in the dataset row."""
-        return [*super().get_generate_fields(), "extra_info"]
+    async def _run_in_sandbox(self, episode: MLGymEpisode, spec: SandboxSpec) -> dict:
+        """Join the first action and shell initialization before MLGym can execute any action."""
+        loop = asyncio.get_running_loop()
+
+        async def execute(first_action: asyncio.Future[None] | None = None) -> dict:
+            async with self.open_sandbox(spec) as handle, SyncSandboxHandle(handle) as sandbox:
+                await loop.run_in_executor(_RUNNER_THREAD_POOL, episode.env.attach, sandbox)
+                if first_action is not None:
+                    await first_action
+                return await loop.run_in_executor(_RUNNER_THREAD_POOL, episode.run)
+
+        if not self.overlap_sandbox_startup:
+            return await execute()
+
+        # Observe inference failures even while the sandbox service is waiting for capacity.
+        query = loop.run_in_executor(_RUNNER_THREAD_POOL, episode.infer_first_action)
+        runner = asyncio.create_task(execute(query))
+        try:
+            _, result = await asyncio.gather(query, runner)
+            return result
+        finally:
+            query.cancel()
+            runner.cancel()
+            await asyncio.gather(query, runner, return_exceptions=True)
 
     async def _run_episode_logic(
         self,
@@ -103,7 +127,7 @@ class MLGymAgentLoop(SessionAgentLoop):
             session_id (str): Active TITO session id for the current episode.
 
         Returns:
-            dict: Raw result from `run_mlgym_agent`, containing keys such as
+            dict: Raw result from `MLGymEpisode.run`, containing keys such as
                 `exit_status`, `airs_scores`, `timing`, and `turns`.
         """
         spec = build_sandbox_spec(
@@ -112,18 +136,30 @@ class MLGymAgentLoop(SessionAgentLoop):
             task_id=observation["airs_task_id"],
             episode_id=session_id,
         )
-        async with self.open_sandbox(spec) as handle, SyncSandboxHandle(handle) as sandbox:
-            payload = {
-                "base_url": self.session_api_url(session_id),
-                "model": self.model_config.path,
-                "sampling_params": self.get_session_sampling_params(request),
-                "task_config_path": observation["task_config_path"],
-                "runtime_config": self.runtime_config,
-                "sandbox_session": sandbox,
-                "max_turns": self.max_turns,
-                "trajectory_id_strategy": self.trajectory_id_strategy,
+        payload = {
+            "base_url": self.session_api_url(session_id),
+            "model": self.model_config.path,
+            "sampling_params": self.get_session_sampling_params(request),
+            "task_config_path": observation["task_config_path"],
+            "runtime_config": self.runtime_config,
+            "max_turns": self.max_turns,
+            "trajectory_id_strategy": self.trajectory_id_strategy,
+        }
+        started_at = time.monotonic()
+        try:
+            episode = await asyncio.get_running_loop().run_in_executor(_RUNNER_THREAD_POOL, MLGymEpisode, payload)
+            result = await self._run_in_sandbox(episode, spec)
+        except (SandboxError, asyncio.TimeoutError):
+            raise
+        except Exception as error:  # noqa: BLE001
+            psrl_logger.exception("MLGym episode failed.")
+            result = {
+                "exit_status": "exit_error",
+                "airs_eval_error": f"runner_error: {type(error).__name__}",
+                "turns": 0,
             }
-            return await asyncio.get_running_loop().run_in_executor(_RUNNER_THREAD_POOL, run_mlgym_agent, payload)
+        result["timing"] = {"episode_s": time.monotonic() - started_at}
+        return result
 
     async def run(
         self,
@@ -179,6 +215,11 @@ class MLGymAgentLoop(SessionAgentLoop):
                     f"elapsed={result['timing'].get('episode_s', 0.0):.0f}s."
                 )
 
+                # Only the successful attempt may enqueue a reward for this request.
+                reason = classify_exit_status(result["exit_status"])
+                if reason.needs_worker_retry() or reason.is_aborted:
+                    return None, reason
+
                 training_data_list = await self.get_training_data(session_id)
                 if not training_data_list or any(
                     item["num_turns"] == 0 or not item["response_ids"] for item in training_data_list
@@ -199,6 +240,6 @@ class MLGymAgentLoop(SessionAgentLoop):
                 scored_output = await self.compute_reward_score(output, **request)
                 if scored_output is None:
                     return None, TerminateReason.ABORTED
-                return scored_output, classify_exit_status(result["exit_status"])
+                return scored_output, reason
         finally:
             await env.close()

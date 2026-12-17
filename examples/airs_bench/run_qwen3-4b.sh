@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# AIRS-Bench RL recipe, Qwen3-4B on two nodes.
-# The environment node uses CPUs while the compute node runs rollout and training.
+# Train Qwen3-4B with AIRS-Bench on one GPU node and a sandbox service.
 set -xeuo pipefail
 
 export CUDA_DEVICE_MAX_CONNECTIONS=1
@@ -10,15 +9,14 @@ export RAY_prestart_worker_first_driver=false
 export RAY_num_workers_soft_limit=0
 export RAY_memory_monitor_refresh_ms=0
 
-source ${PSRL_WORKSPACE}/env/psrl.sh
+source "${PSRL_WORKSPACE}/env/psrl.sh"
 
 PSRL_PATH="${PSRL_PATH:-$(python3 -c "import os, psrl; print(os.path.dirname(os.path.dirname(psrl.__file__)))")}"
 cd "${PSRL_PATH}"
 
-HF_MODEL_PATH="${HF_MODEL_PATH:-/jizhicfs/johnnyslin/models/Qwen3-4B}"
+HF_MODEL_PATH="${HF_MODEL_PATH:?Set HF_MODEL_PATH to the Qwen3-4B checkpoint.}"
 DATA_DIR="${DATA_DIR:-${PSRL_PATH}/examples/airs_bench/data}"
-export AIRS_DATA_ROOT="${AIRS_DATA_ROOT:-/apdcephfs_zwfy10/share_303541817/lhy/airs_bench_data}"
-ENV_NODE_IP="${ENV_NODE_IP:-28.49.16.220}"
+export AIRS_DATA_ROOT="${AIRS_DATA_ROOT:-${DATA_DIR}}"
 export SANDBOX_IMAGE="${SANDBOX_IMAGE:-psrl/airs-bench-agent:latest}"
 
 TRAIN_FILE="${DATA_DIR}/train.parquet"
@@ -40,7 +38,6 @@ PSRL_LOG_DIR="${OUTPUT_DIR}/psrl_logs/${experiment_name}"
 mkdir -p "${CKPTS_DIR}" "${PSRL_LOG_DIR}"
 
 # --- Cluster layout ---
-# `total_nnodes=1` keeps PSRL workers off the dedicated environment node.
 NNODES=1
 GEN_TP=2
 GEN_PP=1
@@ -83,7 +80,6 @@ echo "=== AIRS-Bench RL ==="
 echo "model:    ${HF_MODEL_PATH}"
 echo "train:    ${TRAIN_FILE}"
 echo "val:      ${TEST_FILE}"
-echo "env node: ${ENV_NODE_IP}"
 echo "image:    ${SANDBOX_IMAGE}"
 echo "rollouts: ${N_RESP_PER_PROMPT} per prompt, ${MAX_TURNS} max turns"
 
@@ -179,14 +175,6 @@ PYTHONUNBUFFERED=1 python3 -m psrl.trainer.main_ppo \
     psrl.deployment.n_validate_instances=${VAL_INSTANCES} \
     psrl.deployment.validate_nnodes_per_instance=1 \
     psrl.deployment.validate_ngpus_per_node_per_instance=${VAL_NGPUS_PER_NODE_PER_INSTANCE} \
-    psrl.env_worker.enable=True \
-    psrl.env_worker.placement=dedicated \
-    psrl.env_worker.dedicated_node_ips="['${ENV_NODE_IP}']" \
-    psrl.env_worker.cpu_slots_per_worker=8 \
-    psrl.env_worker.gpu_slots_per_worker=0 \
-    psrl.env_worker.sandbox_cpus=8.0 \
-    psrl.env_worker.sandbox_memory=32g \
-    psrl.env_worker.routing.method=least_loaded \
     psrl.rollout_gateway.trajectory_id_strategy=auto \
     psrl.rollout_coordination.routing_strategy.method=cache_aware \
     psrl.rollout_coordination.routing_strategy.enable_group_sticky=True \

@@ -16,6 +16,20 @@ python -m pip install -e "${P3B_REPO}/sdk"
 python -c "from p3b import open_sandbox"
 ```
 
+Use the same service configuration for a scripted check and training.
+After [preparing AIRS-Bench](../../examples/airs_bench/README.md), run these
+commands from the PSRL repository root. Set `service` to the selected YAML
+filename without its extension.
+
+```bash
+service=p3b
+python -m examples.airs_bench.scripted_episode \
+    --task-id TextualClassificationSickAccuracy \
+    --sandbox-config "psrl/trainer/config/rollout/sandbox/${service}.yaml"
+bash examples/airs_bench/run_qwen3-4b.sh \
+    "rollout/sandbox@gen_actor_rollout_ref.rollout.agent.sandbox=${service}"
+```
+
 Select the **whole configuration group** when changing services. Overriding
 only `adapter` leaves the previous service options in place. Keep the
 image, CPU and memory limits, mounts, timeouts and agent settings fixed when
@@ -25,7 +39,8 @@ comparing services.
 
 Bind the sandbox factory during agent initialization. Build a
 [`SandboxSpec`](types.py) from the task requirements inside each attempt.
-Use a unique `episode_id` for every attempt.
+Use a unique `episode_id` for every attempt. [MLGym](../workers/agent_loop/loops/mlgym_agent_loop.py)
+uses its TITO session ID, so trajectories within that session share the sandbox.
 
 ```python
 from psrl.sandbox.config import build_sandbox_factory
@@ -46,6 +61,11 @@ the same block. For a synchronous runner, nest `async with SyncSandboxHandle(han
 inside it on the worker event loop. Pass the [synchronous view](sync.py) to
 the runner thread. Exiting the inner block cancels pending I/O and rejects
 late commands. Exiting the outer block releases the sandbox even on cancellation.
+
+The agent loop decides when to start inference. [AIRS-Bench](../../examples/airs_bench/README.md#train)
+supports `gen_actor_rollout_ref.rollout.agent.overlap_sandbox_startup=true`
+when the initial state is known. Both handle types still require a live
+sandbox for commands and file access.
 
 P3B shares one client and heartbeat across overlapping contexts on the same
 event loop and endpoint. The SDK closes the connection after the last context

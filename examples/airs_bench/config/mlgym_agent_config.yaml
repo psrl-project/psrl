@@ -1,7 +1,9 @@
 - name: mlgym_agent
+  _target_: psrl.workers.agent_loop.loops.mlgym_agent_loop.MLGymAgentLoop
   runtime:
     image: ${oc.env:SANDBOX_IMAGE,psrl/airs-bench-agent:latest}
-    data_root: ${oc.env:AIRS_DATA_ROOT,/apdcephfs_zwfy10/share_303541817/lhy/airs_bench_data}
+    data_root: ${oc.env:AIRS_DATA_ROOT,examples/airs_bench/data}
+    mlgym_repo: ${oc.env:MLGYM_REPO,""}
     sandbox_memory_mb: 32768
     sandbox_cpus: 8.0
     episode_timeout_s: 10800.0

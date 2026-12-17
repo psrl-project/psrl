@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 import yaml
@@ -6,6 +7,7 @@ from examples.airs_bench.prepare.build_parquet import build_row, load_split
 from examples.airs_bench.prepare.prepare_airs_data import (
     load_task_metadata,
     rewrite_dataset_yaml,
+    run_stage_three,
 )
 
 METADATA_FIXTURE = {
@@ -73,9 +75,40 @@ def test_rewrite_dataset_yaml_replaces_only_the_data_path(tmp_path):
 
 
 @pytest.mark.cpu_test
-def test_load_split_returns_fourteen_train_and_six_val():
-    from pathlib import Path
+def test_stage_three_isolates_shared_dataset_names_and_stages_graders(tmp_path):
+    task_ids = ["AccuracyTask", "F1Task"]
+    for task_id in task_ids:
+        root = tmp_path / "airsbench" / "tasks" / "mlgym" / task_id
+        for folder in ("configs/tasks", "configs/datasets", "data"):
+            (root / folder).mkdir(parents=True)
+        task = {
+            "id": task_id,
+            "name": task_id,
+            "description": "Classify the input.",
+            "task_entrypoint": "CSVSubmissionTasks",
+            "training_timeout": 60,
+            "evaluation_paths": ["evaluate.py"],
+            "dataset_configs": ["datasets/shared.yaml"],
+        }
+        (root / "configs" / "tasks" / f"{task_id}.yaml").write_text(yaml.safe_dump(task))
+        (root / "configs/datasets/shared.yaml").write_text(yaml.safe_dump({"data_path": "shared", "name": task_id}))
+        (root / "data/evaluate.py").write_text(task_id)
 
+    prepared = tmp_path / "prepared"
+    out = tmp_path / "configs"
+    run_stage_three(tmp_path, prepared, out, task_ids)
+
+    for task_id in task_ids:
+        config = yaml.safe_load((out / "tasks" / f"{task_id}.yaml").read_text())
+        dataset = Path(config["dataset_configs"][0])
+        assert dataset.is_absolute(), "MLGym must resolve dataset configs from any working directory."
+        assert yaml.safe_load(dataset.read_text()) == {"data_path": str(prepared / task_id), "name": task_id}
+        assert config["evaluation_read_only"] and config["use_generic_conda"]
+        assert (out / "data" / task_id / "evaluate.py").read_text() == task_id
+
+
+@pytest.mark.cpu_test
+def test_load_split_returns_fourteen_train_and_six_val():
     repo_root = Path(__file__).resolve().parent.parent.parent.parent
     split_path = repo_root / "examples" / "airs_bench" / "prepare" / "split.json"
     train, val = load_split(split_path)
@@ -88,8 +121,6 @@ def test_load_split_returns_fourteen_train_and_six_val():
 
 @pytest.mark.cpu_test
 def test_split_is_stratified_across_categories():
-    from pathlib import Path
-
     repo_root = Path(__file__).resolve().parent.parent.parent.parent
     split_path = repo_root / "examples" / "airs_bench" / "prepare" / "split.json"
     payload = json.loads(split_path.read_text())

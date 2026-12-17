@@ -1,27 +1,22 @@
 """
 Synchronous MLGym agent invocation, called from the agent loop's thread pool.
 
-MLGym's `BaseAgent` is used exactly as published. Only two things are supplied from
-outside: its LLM `host_url`, which points at a PSRL session so TITO captures the
-token stream, and its environment, which is a `PSRLMLGymEnv` whose container lives
-in an env worker sandbox.
+MLGym sends model requests to a TITO session and environment commands to the
+episode's persistent sandbox.
 """
 
 from __future__ import annotations
 
-import logging
-import os
 import sys
-import time
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
-
-psrl_logger = logging.getLogger(__file__)
-psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 
 
 def _ensure_mlgym_importable(mlgym_repo: str) -> None:
     """Put the read-only MLGym checkout on `sys.path` exactly once."""
-    if mlgym_repo not in sys.path:
+    if mlgym_repo and mlgym_repo not in sys.path:
         sys.path.insert(0, mlgym_repo)
 
 
@@ -43,6 +38,11 @@ def build_mlgym_model_config(payload: dict[str, Any]) -> dict[str, Any]:
     top_k = sampling.pop("top_k", None)
 
     completion_kwargs: dict[str, Any] = {
+        # The local session router needs no credentials. Keep LiteLLM from reading a worker API key.
+        "api_key": "EMPTY",
+        # MLGym asks LiteLLM to price each reply, including locally served checkpoints.
+        "input_cost_per_token": 0.0,
+        "output_cost_per_token": 0.0,
         "max_tokens": int(sampling.get("max_tokens", 4096)),
         "logprobs": True,
         "top_logprobs": 1,
@@ -53,7 +53,7 @@ def build_mlgym_model_config(payload: dict[str, Any]) -> dict[str, Any]:
         completion_kwargs["extra_headers"] = {"x-smg-tito-trajectory-id": "0"}
 
     return {
-        "model_name": f"openai/{payload['model']}",
+        "model_name": f"litellm:openai/{payload['model']}",
         "host_url": payload["base_url"],
         "temperature": float(sampling.get("temperature", 1.0)),
         "top_p": float(sampling.get("top_p", 1.0)),
@@ -88,80 +88,54 @@ def collect_scores_from_info(
     }
 
 
-def run_mlgym_agent(payload: dict[str, Any]) -> dict[str, Any]:
-    """
-    Run one full MLGym episode synchronously.
+class MLGymEpisode:
+    """Keep the same MLGym agent, history and environment for one attempt."""
 
-    Args:
-        payload (dict[str, Any]): Everything the episode needs, including `base_url`,
-            `model`, `sampling_params`, `task_config_path`, `runtime_config`,
-            `sandbox_session`, and `max_turns`.
+    def __init__(self, payload: dict[str, Any]) -> None:
+        runtime_config = payload["runtime_config"]
+        _ensure_mlgym_importable(runtime_config.mlgym_repo)
 
-    Returns:
-        dict[str, Any]: Episode outcome with `exit_status`, graded scores, submit and
-            validate counts, any evaluation error, turn count, and timing.
-    """
-    runtime_config = payload["runtime_config"]
-    _ensure_mlgym_importable(runtime_config.mlgym_repo)
+        from mlgym.agent.base import AgentArguments
+        from mlgym.backend.base import ModelArguments
+        from mlgym.environment.env import EnvironmentArguments
 
-    from mlgym.agent.base import AgentArguments, BaseAgent
-    from mlgym.backend.base import ModelArguments
-    from mlgym.environment.env import EnvironmentArguments
-    from psrl.environments.mlgym_env import build_psrl_mlgym_env_class
+        from examples.airs_bench.mlgym_adapter import AirsBenchAgent, PSRLMLGymEnv
 
-    started_at = time.monotonic()
-    outcome: dict[str, Any] = {
-        "exit_status": "exit_error",
-        "airs_scores": [],
-        "airs_submit_count": 0,
-        "airs_validate_count": 0,
-        "airs_eval_error": "",
-        "turns": 0,
-        "timing": {},
-    }
-
-    env = None
-    try:
         env_args = EnvironmentArguments(
             image_name=runtime_config.image,
             max_steps=int(payload["max_turns"]),
-            task_config_path=payload["task_config_path"],
-            container_type="docker",
+            task_config_path=Path(runtime_config.data_root).resolve() / "airs_configs" / payload["task_config_path"],
             verbose=False,
             cache_baseline_scores=False,
         )
-        env_class = build_psrl_mlgym_env_class()
-        env = env_class(
-            env_args,
-            session=payload["sandbox_session"],
-            per_action_timeout_s=runtime_config.per_action_timeout_s,
-        )
-
-        model_args = ModelArguments(**build_mlgym_model_config(payload))
+        self.env = PSRLMLGymEnv(env_args, per_action_timeout_s=runtime_config.per_action_timeout_s)
         agent_args = AgentArguments(
-            model=model_args,
-            config_path=runtime_config.agent_config_path,
+            model=ModelArguments(**build_mlgym_model_config(payload)),
+            agent_config_path=runtime_config.agent_config_path,
         )
-        agent = BaseAgent("primary", agent_args)
+        self.agent = AirsBenchAgent("primary", agent_args)
+        self.observation, _ = self.env.reset()
 
-        observation, _ = env.reset()
-        info, trajectory = agent.run(env=env, observation=observation, return_type="info_trajectory")
+    def infer_first_action(self) -> None:
+        """Generate the first action without touching the remote shell."""
+        self.agent.infer_first_action(self.env, self.observation)
+
+    def run(self) -> dict[str, Any]:
+        """Execute the agent after the shell and any early action are ready."""
+        # MLGym writes files keyed by task name, which concurrent episodes may share.
+        with closing(self.env), TemporaryDirectory(prefix="mlgym-") as trajectory_dir:
+            info, trajectory = self.agent.run(
+                env=self.env,
+                observation=self.observation,
+                traj_dir=Path(trajectory_dir),
+                return_type="info_trajectory",
+            )
 
         submit_count = sum(1 for step in trajectory if "submit" in str(step.get("action", "")))
         validate_count = sum(1 for step in trajectory if "validate" in str(step.get("action", "")))
-        outcome.update(collect_scores_from_info(info, submit_count, validate_count))
-        outcome["exit_status"] = getattr(info, "exit_status", "") or "submitted"
-        outcome["turns"] = len(trajectory)
-    except Exception as error:  # noqa: BLE001
-        psrl_logger.exception("MLGym episode failed.")
-        outcome["exit_status"] = "exit_error"
-        outcome["airs_eval_error"] = f"runner_error: {type(error).__name__}"
-    finally:
-        if env is not None:
-            try:
-                env.close()
-            except Exception:  # noqa: BLE001
-                psrl_logger.warning("MLGym env close failed.", exc_info=True)
-        outcome["timing"] = {"episode_s": time.monotonic() - started_at}
-
-    return outcome
+        return {
+            **collect_scores_from_info(info, submit_count, validate_count),
+            "exit_status": info.exit_status or "exit_error",
+            "airs_eval_error": "",
+            "turns": len(trajectory),
+        }

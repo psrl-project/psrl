@@ -7,17 +7,17 @@ values can be supplied from the launch script and merged onto typed defaults.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
 
 DEFAULT_IMAGE = "psrl/airs-bench-agent:latest"
-DEFAULT_DATA_ROOT = "/apdcephfs_zwfy10/share_303541817/lhy/airs_bench_data"
-DEFAULT_MLGYM_REPO = "/apdcephfs_zwfy10/share_303541817/lhy/science_infra/MLGym"
 _THIS_DIR = Path(__file__).resolve().parent
 DEFAULT_AGENT_CONFIG = str(_THIS_DIR / "agent_config.yaml")
+DEFAULT_LOOP_CONFIG = _THIS_DIR / "config" / "mlgym_agent_config.yaml"
 
 
 @dataclass
@@ -38,11 +38,11 @@ class AirsBenchRuntimeConfig:
             3600 second training_timeout.
     """
 
-    image: str = DEFAULT_IMAGE
+    image: str = field(default_factory=lambda: os.getenv("SANDBOX_IMAGE", DEFAULT_IMAGE))
     sandbox_cpus: float = 8.0
     sandbox_memory_mb: int = 32768
-    data_root: str = DEFAULT_DATA_ROOT
-    mlgym_repo: str = DEFAULT_MLGYM_REPO
+    data_root: str = field(default_factory=lambda: os.getenv("AIRS_DATA_ROOT", "examples/airs_bench/data"))
+    mlgym_repo: str = field(default_factory=lambda: os.getenv("MLGYM_REPO", ""))
     agent_config_path: str = DEFAULT_AGENT_CONFIG
     max_observation_chars: int = 8000
     episode_timeout_s: float = 10800.0

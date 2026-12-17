@@ -8,8 +8,8 @@ are cached, so re-running only fills gaps.
 
 Usage:
     python -m examples.airs_bench.prepare.prepare_airs_data \\
-        --airs-repo /apdcephfs_zwfy10/share_303541817/lhy/science_infra/airs-bench \\
-        --data-root /apdcephfs_zwfy10/share_303541817/lhy/airs_bench_data
+        --airs-repo "${AIRS_REPO}" \\
+        --data-root "${AIRS_DATA_ROOT}"
 """
 
 from __future__ import annotations
@@ -275,21 +275,26 @@ def run_stage_three(
     config_out: Path,
     task_ids: list[str],
 ) -> None:
-    """Emit task and dataset yamls with data paths repointed at our prepared data."""
+    """Prepare MLGym tasks for the shared image and the episode's read-only mounts."""
     for task_id in task_ids:
         mlgym_dir = airs_repo / "airsbench" / "tasks" / "mlgym" / task_id / "configs"
 
         task_src = mlgym_dir / "tasks" / f"{task_id}.yaml"
         task_dst = config_out / "tasks" / f"{task_id}.yaml"
         task_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(task_src, task_dst)
+        task = yaml.safe_load(task_src.read_text())
+        # Different tasks can share a dataset name but require different labels.
+        datasets = []
+        for relative_path in task["dataset_configs"]:
+            dest = config_out / "datasets" / task_id / Path(relative_path).name
+            rewrite_dataset_yaml(mlgym_dir / relative_path, dest, str((prepared_dir / task_id).resolve()))
+            datasets.append(str(dest.resolve()))
 
-        for dataset_yaml in sorted((mlgym_dir / "datasets").glob("*.yaml")):
-            rewrite_dataset_yaml(
-                dataset_yaml,
-                config_out / "datasets" / dataset_yaml.name,
-                str(prepared_dir / task_id),
-            )
+        # The image contains all task dependencies and the grader runs in the same sandbox.
+        fields = ("id", "name", "description", "task_entrypoint", "training_timeout", "evaluation_paths")
+        config = {key: task[key] for key in fields}
+        config.update(dataset_configs=datasets, use_generic_conda=True, evaluation_read_only=True)
+        task_dst.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
 
         data_src = airs_repo / "airsbench" / "tasks" / "mlgym" / task_id / "data"
         data_dst = config_out / "data" / task_id
