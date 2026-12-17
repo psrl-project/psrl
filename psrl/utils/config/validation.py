@@ -539,6 +539,4 @@ def validate_config(
                 "Use reward_normalization='group' for exact equivalence with the full-batch path."
             )
 
-    # env worker checks
-
     print("[validate_config] All configuration checks passed successfully!")

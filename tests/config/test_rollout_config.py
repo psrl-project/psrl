@@ -2,12 +2,14 @@
 Validate PSRL rollout backends for policy, validation and reward inference.
 """
 
+import sys
 from pathlib import Path
 
 import pytest
 from hydra import compose, initialize_config_dir
 from hydra.errors import InstantiationException
 from omegaconf import OmegaConf
+from psrl.sandbox.config import DEFAULT_SANDBOX_CONFIG, SandboxConfig
 from psrl.workers.config import RolloutConfig
 from verl.utils.config import omega_conf_to_dataclass
 
@@ -51,3 +53,33 @@ def test_composed_rollout_backend_validation(config_path, backend):
 def test_vllm_retains_parallelism_validation():
     with pytest.raises(AssertionError, match="expert_parallel_size"):
         RolloutConfig(expert_parallel_size=2, tensor_model_parallel_size=1)
+
+
+def test_sandbox_group_replaces_all_service_options_without_importing_an_sdk(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "p3b", None)
+    monkeypatch.setitem(sys.modules, "psrl.sandbox.backends.p3b", None)
+    monkeypatch.setenv("PSRL_P3B_ENDPOINT", "control:9000")
+    group = tmp_path / "rollout" / "sandbox"
+    group.mkdir(parents=True)
+    config = {
+        "_target_": "psrl.sandbox.config.SandboxConfig",
+        "adapter": "external_service.Adapter",
+        "options": {"pool": "alternative"},
+    }
+    OmegaConf.save(OmegaConf.create(config), group / "alternative.yaml")
+    config_dir = str(Path(__file__).resolve().parents[2] / "psrl/trainer/config")
+    with initialize_config_dir(config_dir=config_dir, version_base=None):
+        cfg = compose(
+            config_name="ppo_trainer",
+            overrides=[
+                f"hydra.searchpath=[{tmp_path.as_uri()}]",
+                "rollout/sandbox@gen_actor_rollout_ref.rollout.agent.sandbox=alternative",
+            ],
+        )
+    selected = omega_conf_to_dataclass(cfg.gen_actor_rollout_ref.rollout).agent.sandbox
+    assert selected == SandboxConfig(adapter="external_service.Adapter", options={"pool": "alternative"}), (
+        "Changing the service must replace its full set of options."
+    )
+    default = cfg.train_actor_rollout_ref.rollout.agent.sandbox
+    assert default == OmegaConf.load(DEFAULT_SANDBOX_CONFIG), "Training and scripted checks must share defaults."
+    assert default.options.endpoint == "control:9000", "The default service must honor the configured endpoint."
