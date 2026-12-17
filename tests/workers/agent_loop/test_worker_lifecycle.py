@@ -2,6 +2,7 @@
 Test configured agent construction and fatal initialization failures.
 """
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -76,6 +77,8 @@ def worker(monkeypatch):
         }
     )
     worker.agent_loop_configs = {}
+    worker.agent_programs = set()
+    worker.busy_loop_task = None
     worker.rollout_gateway_url = "http://rollout"
     worker.session_router_url = "http://session"
     worker.reward_manager = None
@@ -103,6 +106,29 @@ def _mini_swe_config():
 
 def _batch(validate=False):
     return tu.get_tensordict({"uid": [7], "parent_id": [3], "validate": [validate]})
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_program_cleanup(worker):
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def episode():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            finished.set()
+
+    program = asyncio.create_task(episode())
+    program.add_done_callback(worker._create_task_done_callback(program))
+    worker.agent_programs.add(program)
+    await asyncio.wait_for(started.wait(), timeout=5)
+    await worker.stop_busy_loop()
+    assert finished.is_set(), "The worker must wait for program cleanup."
+    await worker.stop_busy_loop()
+    assert program.cancelled() and not worker.agent_programs, "Shutdown must drain active episodes."
 
 
 @pytest.mark.asyncio

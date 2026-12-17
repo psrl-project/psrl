@@ -5,6 +5,9 @@ defaults:
   # Load veRL's canonical rollout config first (via the sibling symlink verl's rollout.yaml).
   - rollout
 
+  # Select the service independently of the agent and its task requirements.
+  - sandbox@agent.sandbox: p3b
+
   # Apply PSRL overrides/extensions last.
   - _self_
 
@@ -152,17 +155,7 @@ agent:
     # Agent data class name.
     name: null
 
-  # Maximum number of retries for each trajectory in case of failures.
-  sandbox:
-    _target_: psrl.sandbox.config.SandboxManagerConfig
-    _recursive_: false
-    default_backend: p3b
-    backends:
-      p3b:
-        _target_: psrl.sandbox.backends.P3bBackend
-        endpoint: ${oc.env:PSRL_P3B_ENDPOINT,p3b-control:9000}
-        resource_class: rollout
-
+  # Maximum number of attempts for each request.
   retry_limit: 1
 
   # Whether to raise error in agent loop.

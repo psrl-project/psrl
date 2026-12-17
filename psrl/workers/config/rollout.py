@@ -35,7 +35,7 @@ from verl.workers.config.rollout import (
     RolloutConfig as _VeRLRolloutConfig,
 )
 
-from psrl.sandbox.config import SandboxManagerConfig
+from psrl.sandbox.config import SandboxConfig
 
 
 @dataclass
@@ -88,7 +88,7 @@ class AgentLoopConfig(_VeRLAgentLoopConfig):
     trajectory_timeout: float | None = None
     env: EnvironmentConfig = field(default_factory=EnvironmentConfig)
     data: AgentDataConfig = field(default_factory=AgentDataConfig)
-    sandbox: SandboxManagerConfig = field(default_factory=SandboxManagerConfig)
+    sandbox: SandboxConfig | None = None
     retry_limit: int = 1
     raise_on_error: bool = True
     gamma: float = 0.0
@@ -150,5 +150,5 @@ __all__ = [
     "PoolingConfig",
     "EnvironmentConfig",
     "AgentDataConfig",
-    "SandboxManagerConfig",
+    "SandboxConfig",
 ]

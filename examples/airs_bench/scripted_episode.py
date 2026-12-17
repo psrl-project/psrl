@@ -1,10 +1,5 @@
 """
-Run one AIRS-Bench episode with a fixed action sequence and no LLM.
-
-This is the integration checkpoint that proves MLGym's environment works over the
-env worker sandbox. Because the actions are fixed, any failure is infrastructure:
-the container, the shell protocol, the mounted data, or grading. Once this passes,
-a failing episode with a real policy is a policy problem, not a plumbing problem.
+Check a sandbox with fixed AIRS-Bench actions and no LLM.
 
 Usage:
     python -m examples.airs_bench.scripted_episode --task-id TextualClassificationSickAccuracy
@@ -17,10 +12,14 @@ import asyncio
 import json
 import logging
 import os
+import uuid
+from pathlib import Path
 from typing import Any
 
+from omegaconf import OmegaConf
 from psrl.environments.mlgym_env import AGENT_WORKSPACE, build_sandbox_spec
-from psrl.sandbox.config import build_sandbox_manager
+from psrl.sandbox.config import DEFAULT_SANDBOX_CONFIG, build_sandbox_factory
+from psrl.sandbox.handle import SandboxFactory
 
 from examples.airs_bench.config import AirsBenchRuntimeConfig, build_runtime_config
 
@@ -125,7 +124,7 @@ SCRIPTED_ACTIONS: list[str] = [
 async def run_scripted_episode(
     task_id: str,
     runtime_config: AirsBenchRuntimeConfig,
-    manager: Any,
+    open_sandbox: SandboxFactory,
 ) -> dict[str, Any]:
     """
     Drive one sandbox through the scripted action sequence.
@@ -133,7 +132,7 @@ async def run_scripted_episode(
     Args:
         task_id (str): AIRS-Bench task identifier.
         runtime_config (AirsBenchRuntimeConfig): Recipe runtime settings.
-        manager (SandboxManager): The sandbox manager this episode leases from.
+        open_sandbox (SandboxFactory): Open a session for the episode.
 
     Returns:
         dict[str, Any]: Result with `actions_run`, `submission_found`, `score`, and
@@ -144,31 +143,27 @@ async def run_scripted_episode(
     spec = build_sandbox_spec(
         runtime_config,
         dataset_data_path=dataset_data_path,
-        labels={"psrl.airs_task_id": task_id, "psrl.airs_scripted": "true"},
-        episode_id=f"scripted-{task_id}",
+        task_id=task_id,
+        episode_id=f"scripted-{uuid.uuid4().hex}",
     )
-    lease = await manager.acquire(spec)
-    session = lease.session
 
     observations: list[dict[str, Any]] = []
-    submission_found = False
-    score: dict[str, Any] | None = None
-    try:
+    async with open_sandbox(spec) as sandbox:
         # Upload all Python files from the task's config directory first so that
         # _make_submission.py can inspect evaluate.py to detect the submission format.
         for fname in os.listdir(task_config_dir):
             if fname.endswith(".py"):
                 fpath = os.path.join(task_config_dir, fname)
                 with open(fpath, "rb") as fh:
-                    await session.write_bytes(f"{AGENT_WORKSPACE}/{fname}", fh.read())
+                    await sandbox.write_bytes(f"{AGENT_WORKSPACE}/{fname}", fh.read())
                 psrl_logger.info(f"[{task_id}] Uploaded workspace file: {fname!r}.")
 
         # Write the submission generator script before running the action sequence.
-        await session.write_bytes(f"{AGENT_WORKSPACE}/_make_submission.py", _MAKE_SUBMISSION_SRC.encode())
+        await sandbox.write_bytes(f"{AGENT_WORKSPACE}/_make_submission.py", _MAKE_SUBMISSION_SRC.encode())
 
         for action in SCRIPTED_ACTIONS:
             try:
-                result = await session.exec(action, timeout_s=runtime_config.per_action_timeout_s)
+                result = await sandbox.exec(action, timeout_s=runtime_config.per_action_timeout_s)
             except TimeoutError as exc:
                 raise RuntimeError(f"Scripted action timed out: {action!r}.") from exc
             observations.append(
@@ -181,10 +176,10 @@ async def run_scripted_episode(
             )
             psrl_logger.info(f"[{task_id}] action exit={result.exit_code}: {action[:70]!r}")
 
-        check = await session.exec(f"test -f {AGENT_WORKSPACE}/submission.csv", timeout_s=60.0)
+        check = await sandbox.exec(f"test -f {AGENT_WORKSPACE}/submission.csv", timeout_s=60.0)
         submission_found = check.exit_code == 0
 
-        eval_result = await session.exec(
+        eval_result = await sandbox.exec(
             f"cd {AGENT_WORKSPACE} && {_PYTHON} evaluate.py --submission-file submission.csv",
             timeout_s=runtime_config.per_action_timeout_s,
         )
@@ -202,8 +197,6 @@ async def run_scripted_episode(
         except (json.JSONDecodeError, IndexError):
             psrl_logger.error(f"[{task_id}] evaluate.py did not emit JSON: {eval_result.stdout[-400:]!r}")
             score = None
-    finally:
-        await lease.release()
 
     return {
         "task_id": task_id,
@@ -214,47 +207,27 @@ async def run_scripted_episode(
     }
 
 
-async def _main_async(task_id: str) -> None:
-    import ray
-    from omegaconf import OmegaConf
-
-    ray.init(address="auto", ignore_reinit_error=True)
+async def _main_async(task_id: str, sandbox_config: Path) -> None:
     runtime_config = build_runtime_config(None)
-    config = OmegaConf.create(
-        {
-            "default_backend": "docker",
-            "backends": {
-                "docker": {
-                    "_target_": "psrl.sandbox.backends.DockerBackend",
-                    "policy_profiles": {
-                        "airs_bench": {
-                            "network_mode": "host",
-                            "host_gateway_alias": "host.docker.internal",
-                            "rewrite_loopback_proxies": True,
-                        }
-                    },
-                }
-            },
-        }
+    open_sandbox = build_sandbox_factory(OmegaConf.load(sandbox_config))
+    result = await asyncio.wait_for(
+        run_scripted_episode(task_id, runtime_config, open_sandbox),
+        timeout=runtime_config.episode_timeout_s,
     )
-    manager = build_sandbox_manager(config)
-    try:
-        result = await run_scripted_episode(task_id, runtime_config, manager)
-        print(json.dumps({k: v for k, v in result.items() if k != "observations"}, indent=2))
-        assert result["submission_found"], "The scripted episode produced no submission.csv."
-        assert result["score"] is not None, "The task's evaluate.py did not return a score."
-        print("SCRIPTED EPISODE OK")
-    finally:
-        await manager.shutdown()
+    psrl_logger.info(json.dumps({k: v for k, v in result.items() if k != "observations"}, indent=2))
+    assert result["submission_found"], "The scripted episode produced no submission.csv."
+    assert result["score"] is not None, "The task's evaluate.py did not return a score."
+    psrl_logger.info("Scripted episode passed.")
 
 
 def main() -> None:
-    """Run one scripted episode against a live Ray cluster."""
+    """Run one scripted episode against the configured sandbox service."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description="Run a scripted AIRS-Bench episode.")
     parser.add_argument("--task-id", required=True)
+    parser.add_argument("--sandbox-config", type=Path, default=DEFAULT_SANDBOX_CONFIG)
     args = parser.parse_args()
-    asyncio.run(_main_async(args.task_id))
+    asyncio.run(_main_async(args.task_id, args.sandbox_config))
 
 
 if __name__ == "__main__":
