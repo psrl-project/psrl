@@ -5,6 +5,7 @@ from psrl.environments.mlgym_env import (
     assert_default_history_processor,
     build_sandbox_spec,
 )
+from psrl.sandbox.types import SandboxSpec
 
 
 @pytest.mark.cpu_test
@@ -18,45 +19,44 @@ def test_runtime_config_defaults_are_sane():
 
 @pytest.mark.cpu_test
 def test_runtime_config_merges_overrides():
-    config = build_runtime_config({"sandbox_memory": "64g", "sandbox_cpus": 16.0})
+    config = build_runtime_config({"sandbox_memory_mb": 65536, "sandbox_cpus": 16.0})
 
-    assert config.sandbox_memory == "64g"
-    assert config.sandbox_cpus == 16.0
+    assert config.sandbox_memory_mb == 65536, "Memory must remain in MiB."
+    assert config.sandbox_cpus == 16.0, "The CPU request must survive the merge."
 
 
 @pytest.mark.cpu_test
 def test_build_sandbox_spec_mounts_prepared_task_data_read_only():
-    config = build_runtime_config({"sandbox_memory": "32g"})
-    spec = build_sandbox_spec(
-        config,
-        dataset_data_path="/shared/airs_prepared/GraphRegressionZincMae",
-        labels={"psrl.airs_task_id": "t1"},
-        episode_id="ep-1",
-    )
-
-    assert spec.resources.memory_mb == 32768
-    assert spec.resources.cpu_count == config.sandbox_cpus
-    assert spec.resources.gpu_count is None, "AIRS-Bench tasks are CPU graded."
-    assert spec.mounts[0].read_only, "Task data must be mounted read only so labels cannot be edited."
-    assert "airs_prepared" in spec.mounts[0].source
-    assert spec.metadata["psrl.airs_task_id"] == "t1"
-
-
-@pytest.mark.cpu_test
-def test_build_sandbox_spec_scopes_the_lease_to_one_episode():
-    """One sandbox per episode, so the episode is the phase the reservation protects."""
     config = build_runtime_config(None)
     spec = build_sandbox_spec(
         config,
-        dataset_data_path="/shared/airs_prepared/SomeTask",
-        labels={},
+        dataset_data_path="airs_prepared/GraphRegressionZincMae",
+        task_id="t1",
+        episode_id="ep-1",
+    )
+
+    assert isinstance(spec, SandboxSpec), "The environment must emit a service-independent request."
+    assert spec.image == config.image, "The request must select the task image."
+    assert spec.memory_mb == 32768, "The memory request must use MiB."
+    assert spec.cpu_count == config.sandbox_cpus, "The CPU request must match the recipe."
+    assert all(mount.read_only for mount in spec.mounts), "Task data must be read only."
+    assert "airs_prepared" in spec.mounts[0].source, "The sandbox must mount the prepared data."
+    assert spec.metadata["psrl.airs_task_id"] == "t1", "Metadata must identify the task."
+
+
+@pytest.mark.cpu_test
+def test_build_sandbox_spec_scopes_the_handle_to_one_episode():
+    config = build_runtime_config({"episode_timeout_s": 15.5})
+    spec = build_sandbox_spec(
+        config,
+        dataset_data_path="airs_prepared/SomeTask",
+        task_id="SomeTask",
         episode_id="ep-7",
     )
 
-    assert spec.workflow_id == "ep-7"
-    assert spec.idempotency_key == "ep-7:airs"
-    assert spec.policy_profile == "airs_bench"
-    assert spec.lifetime_timeout_s == config.episode_timeout_s
+    assert spec.episode_id == "ep-7", "One attempt must identify one sandbox."
+    assert spec.persistent_shell, "Shell state must carry across commands."
+    assert spec.lifetime_s == 16, "The sandbox lifetime must cover the entire episode."
 
 
 @pytest.mark.cpu_test

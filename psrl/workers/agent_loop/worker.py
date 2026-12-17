@@ -23,8 +23,6 @@ from verl.utils.tokenizer import (
 )
 from verl.workers.config.model import HFModelConfig
 
-from psrl.sandbox.config import build_sandbox_manager
-from psrl.sandbox.manager import SandboxManager
 from psrl.utils.common.chat_template import resolve_chat_template_value
 from psrl.utils.common.docker_utils import (
     force_remove_containers_by_label,
@@ -111,7 +109,6 @@ class PSRL_AgentLoopWorker:
         self.ps_manager_handle = ps_manager_handle
         self.agent_loop_manager = None
         self.reward_manager = None
-        self._sandbox_manager: SandboxManager | None = None
         self.inference_orchestrator = None
         self.reward_rpc_capacity = reward_producer_concurrency(
             config.reward.reward_loop_worker,
@@ -285,21 +282,8 @@ class PSRL_AgentLoopWorker:
         self.busy_loop_task = self.running_loop.create_task(self._launch_agent_loop())
         self.busy_loop_task.add_done_callback(lambda f: f.result())  # To avoid silent error in async tasks
 
-    def _uses_sandbox(self) -> bool:
-        """Return whether the configured default agent loop requires a sandbox manager."""
-        default_loop = str(getattr(self.config.gen_actor_rollout_ref.rollout.agent, "default_agent_loop", ""))
-        return default_loop not in ("", "generate_only_agent", "single_turn_agent", "tool_agent")
-
-    @property
-    def sandbox_manager(self) -> SandboxManager:
-        """Lazily build and cache this worker's `SandboxManager` on first use."""
-        if self._sandbox_manager is None:
-            sandbox_config = self.config.gen_actor_rollout_ref.rollout.agent.sandbox
-            self._sandbox_manager = build_sandbox_manager(sandbox_config, owner_id=self._actor_id)
-        return self._sandbox_manager
-
     async def stop_busy_loop(self):
-        """Stop the busy loop and wait for the current task to complete."""
+        """Stop dispatch and wait for active programs to finish cleanup."""
         if self.busy_loop_task and not self.busy_loop_task.done():
             self.stop_busy_loop_task = True
             try:
@@ -307,9 +291,10 @@ class PSRL_AgentLoopWorker:
             except asyncio.TimeoutError:
                 psrl_logger.warning("Timeout waiting for busy loop task to complete")
                 self.busy_loop_task.cancel()
-        if self._sandbox_manager is not None:
-            await self._sandbox_manager.shutdown()
-            self._sandbox_manager = None
+        programs = tuple(self.agent_programs)
+        for program in programs:
+            program.cancel()
+        await asyncio.gather(*programs, return_exceptions=True)
 
     async def _launch_agent_loop(self):
         """Main loop that processes agent programs from the pending queue."""
@@ -328,6 +313,8 @@ class PSRL_AgentLoopWorker:
         def task_done_callback(future):
             try:
                 future.result()  # This will raise an exception if the task failed
+            except asyncio.CancelledError:
+                return
             except Exception as e:
                 tb_str = "".join(traceback.format_exception(type(e), e, e.__traceback__))
                 psrl_logger.error(f"Task failed: task={task!r}, error={e!r}.\nTraceback:\n{tb_str}")
@@ -443,8 +430,8 @@ class PSRL_AgentLoopWorker:
                 event_type=EventType.GEN,
             ):
                 retry_limit = self.config.gen_actor_rollout_ref.rollout.agent.retry_limit
-                raised_error = None
                 for retry_attempt in range(1, retry_limit + 1):
+                    raised_error = None
                     raise_on_error = (
                         retry_attempt == retry_limit
                     ) and self.config.gen_actor_rollout_ref.rollout.agent.raise_on_error

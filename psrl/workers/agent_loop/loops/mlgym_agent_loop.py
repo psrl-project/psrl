@@ -19,6 +19,8 @@ from examples.airs_bench.runner import run_mlgym_agent
 
 from psrl.environments import Environment
 from psrl.environments.mlgym_env import build_sandbox_spec
+from psrl.sandbox.config import build_sandbox_factory
+from psrl.sandbox.sync import SyncSandboxHandle
 from psrl.workers.agent_loop.context import AgentLoopContext
 from psrl.workers.agent_loop.loops.session_agent_loop import SessionAgentLoop
 from psrl.workers.agent_loop.loops.utils import TerminateReason, register
@@ -74,9 +76,10 @@ class MLGymAgentLoop(SessionAgentLoop):
     ):
         super().__init__(context=context)
         self.runtime_config: AirsBenchRuntimeConfig = build_runtime_config(runtime)
-        multi_turn = context.config.gen_actor_rollout_ref.rollout.multi_turn
-        if not getattr(multi_turn, "enable", False):
+        rollout = context.config.gen_actor_rollout_ref.rollout
+        if not getattr(rollout.multi_turn, "enable", False):
             raise ValueError("The MLGym agent loop requires rollout.multi_turn.enable=True.")
+        self.open_sandbox = build_sandbox_factory(rollout.agent.sandbox)
 
     def get_generate_fields(self) -> list[str]:
         """Include the AIRS-Bench task identity carried in the dataset row."""
@@ -106,34 +109,21 @@ class MLGymAgentLoop(SessionAgentLoop):
         spec = build_sandbox_spec(
             self.runtime_config,
             dataset_data_path=observation["dataset_data_path"],
-            labels={
-                "psrl.airs_task_id": observation["airs_task_id"],
-                "psrl.airs_episode_id": observation["episode_id"],
-            },
-            episode_id=observation["episode_id"],
+            task_id=observation["airs_task_id"],
+            episode_id=session_id,
         )
-        # The lease is taken through the worker's own sandbox manager, so this episode's
-        # sandbox is admitted, owned, and reclaimed like every other sandbox in the run.
-        sync_sandbox = self.sandbox_manager.sync()
-        sandbox_session = sync_sandbox.create(spec)
-        try:
+        async with self.open_sandbox(spec) as handle, SyncSandboxHandle(handle) as sandbox:
             payload = {
                 "base_url": self.session_api_url(session_id),
                 "model": self.model_config.path,
                 "sampling_params": self.get_session_sampling_params(request),
                 "task_config_path": observation["task_config_path"],
                 "runtime_config": self.runtime_config,
-                "sandbox_session": sandbox_session,
+                "sandbox_session": sandbox,
                 "max_turns": self.max_turns,
                 "trajectory_id_strategy": self.trajectory_id_strategy,
             }
-            return await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(_RUNNER_THREAD_POOL, run_mlgym_agent, payload),
-                timeout=self.runtime_config.episode_timeout_s,
-            )
-        finally:
-            sandbox_session.close()
-            await sync_sandbox.aclose()
+            return await asyncio.get_running_loop().run_in_executor(_RUNNER_THREAD_POOL, run_mlgym_agent, payload)
 
     async def run(
         self,
@@ -144,7 +134,7 @@ class MLGymAgentLoop(SessionAgentLoop):
 
         Creates the environment, resets it to obtain the sandbox spec, creates a TITO
         session, drives the MLGym runner, fetches TITO training data, and scores the
-        trajectory. On timeout the method returns immediately with
+        trajectory. On timeout the method releases the sandbox and returns
         `TRAJECTORY_TIMEOUT` without fetching TITO data.
 
         Args:
@@ -168,12 +158,14 @@ class MLGymAgentLoop(SessionAgentLoop):
             dataset_cls=self.dataset_cls,
             runtime_config=self.runtime_config,
         )
-        observation, _ = await env.reset(task=request)
-
         try:
+            observation, _ = await env.reset(task=request)
             async with self.session_scope(request) as session_id:
                 try:
-                    result = await self._run_episode_logic(request, observation, session_id)
+                    result = await asyncio.wait_for(
+                        self._run_episode_logic(request, observation, session_id),
+                        timeout=self.runtime_config.episode_timeout_s,
+                    )
                 except asyncio.TimeoutError:
                     psrl_logger.warning(
                         f"AIRS-Bench timeout: task={observation['airs_task_id']!r}, "

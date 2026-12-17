@@ -1,0 +1,5 @@
+_target_: psrl.sandbox.config.SandboxConfig
+adapter: psrl.sandbox.backends.p3b.P3bAdapter
+options:
+  endpoint: ${oc.env:PSRL_P3B_ENDPOINT,p3b-control:9000}
+  resource_class: rollout
