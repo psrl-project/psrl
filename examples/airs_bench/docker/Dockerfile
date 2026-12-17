@@ -79,4 +79,9 @@ RUN /home/agent/miniconda3/bin/pip install --no-cache-dir flake8
 
 RUN mkdir -p /home/agent/workspace
 
+# P3B starts its persistent shell with /bin/sh. MLGym tools require Bash arrays and functions.
+USER root
+RUN ln -sf /bin/bash /bin/sh
+USER agent
+
 CMD ["/bin/bash", "-l"]

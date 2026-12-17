@@ -89,6 +89,7 @@ class AgentLoopConfig(_VeRLAgentLoopConfig):
     env: EnvironmentConfig = field(default_factory=EnvironmentConfig)
     data: AgentDataConfig = field(default_factory=AgentDataConfig)
     sandbox: SandboxConfig | None = None
+    overlap_sandbox_startup: bool = False
     retry_limit: int = 1
     raise_on_error: bool = True
     gamma: float = 0.0
