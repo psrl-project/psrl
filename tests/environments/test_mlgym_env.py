@@ -26,8 +26,11 @@ def test_runtime_config_merges_overrides():
 
 
 @pytest.mark.cpu_test
-def test_build_sandbox_spec_mounts_prepared_task_data_read_only():
-    config = build_runtime_config(None)
+def test_build_sandbox_spec_mounts_prepared_task_data_read_only(tmp_path):
+    task_dir = tmp_path / "airs_configs" / "data" / "t1"
+    task_dir.mkdir(parents=True)
+    (task_dir / "evaluate.py").touch()
+    config = build_runtime_config({"data_root": str(tmp_path)})
     spec = build_sandbox_spec(
         config,
         dataset_data_path="airs_prepared/GraphRegressionZincMae",
@@ -39,8 +42,9 @@ def test_build_sandbox_spec_mounts_prepared_task_data_read_only():
     assert spec.image == config.image, "The request must select the task image."
     assert spec.memory_mb == 32768, "The memory request must use MiB."
     assert spec.cpu_count == config.sandbox_cpus, "The CPU request must match the recipe."
-    assert all(mount.read_only for mount in spec.mounts), "Task data must be read only."
+    assert all(mount.read_only for mount in spec.mounts), "Task data and grading code must be read only."
     assert "airs_prepared" in spec.mounts[0].source, "The sandbox must mount the prepared data."
+    assert spec.mounts[1].source == str(task_dir / "evaluate.py"), "The grader must come from the task directory."
     assert spec.metadata["psrl.airs_task_id"] == "t1", "Metadata must identify the task."
 
 

@@ -17,18 +17,21 @@ from pathlib import Path
 from typing import Any
 
 from omegaconf import OmegaConf
-from psrl.environments.mlgym_env import AGENT_WORKSPACE, build_sandbox_spec
+from psrl.environments.mlgym_env import (
+    AGENT_PYTHON,
+    AGENT_WORKSPACE,
+    GRADE_SUBMISSION,
+    INITIALIZE_SHELL,
+    build_sandbox_spec,
+    parse_evaluation,
+)
 from psrl.sandbox.config import DEFAULT_SANDBOX_CONFIG, build_sandbox_factory
 from psrl.sandbox.handle import SandboxFactory
 
-from examples.airs_bench.config import AirsBenchRuntimeConfig, build_runtime_config
+from examples.airs_bench.config import DEFAULT_LOOP_CONFIG, AirsBenchRuntimeConfig, build_runtime_config
 
 psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "INFO"))
-
-# The container login shell does not activate Conda, so use the environment's
-# absolute Python path.
-_PYTHON = "/home/agent/miniconda3/envs/mlgym_generic/bin/python"
 
 # This sandbox script infers the required submission shape from the task data.
 _MAKE_SUBMISSION_SRC = """\
@@ -107,7 +110,7 @@ SCRIPTED_ACTIONS: list[str] = [
     "ls -la",
     "ls -la data",
     (
-        f'{_PYTHON} -c "'
+        f'{AGENT_PYTHON} -c "'
         "from datasets import load_from_disk; import os; "
         f"ws = '{AGENT_WORKSPACE}'; "
         "qp = os.path.join(ws, 'data', 'test', 'queries'); "
@@ -116,7 +119,7 @@ SCRIPTED_ACTIONS: list[str] = [
         "print('rows', len(ds)); "
         "print('cols', ds.column_names)\""
     ),
-    f"{_PYTHON} {AGENT_WORKSPACE}/_make_submission.py",
+    f"{AGENT_PYTHON} {AGENT_WORKSPACE}/_make_submission.py",
     "ls -la submission.csv",
 ]
 
@@ -139,7 +142,6 @@ async def run_scripted_episode(
             per-action observations.
     """
     dataset_data_path = os.path.join(runtime_config.data_root, "airs_prepared", task_id)
-    task_config_dir = os.path.join(runtime_config.data_root, "airs_configs", "data", task_id)
     spec = build_sandbox_spec(
         runtime_config,
         dataset_data_path=dataset_data_path,
@@ -149,16 +151,9 @@ async def run_scripted_episode(
 
     observations: list[dict[str, Any]] = []
     async with open_sandbox(spec) as sandbox:
-        # Upload all Python files from the task's config directory first so that
-        # _make_submission.py can inspect evaluate.py to detect the submission format.
-        for fname in os.listdir(task_config_dir):
-            if fname.endswith(".py"):
-                fpath = os.path.join(task_config_dir, fname)
-                with open(fpath, "rb") as fh:
-                    await sandbox.write_bytes(f"{AGENT_WORKSPACE}/{fname}", fh.read())
-                psrl_logger.info(f"[{task_id}] Uploaded workspace file: {fname!r}.")
-
-        # Write the submission generator script before running the action sequence.
+        init = await sandbox.exec(INITIALIZE_SHELL, timeout_s=runtime_config.per_action_timeout_s)
+        if init.exit_code != 0:
+            raise RuntimeError("The sandbox must provide Bash and the mlgym_generic environment.")
         await sandbox.write_bytes(f"{AGENT_WORKSPACE}/_make_submission.py", _MAKE_SUBMISSION_SRC.encode())
 
         for action in SCRIPTED_ACTIONS:
@@ -166,11 +161,14 @@ async def run_scripted_episode(
                 result = await sandbox.exec(action, timeout_s=runtime_config.per_action_timeout_s)
             except TimeoutError as exc:
                 raise RuntimeError(f"Scripted action timed out: {action!r}.") from exc
+            if result.exit_code != 0:
+                raise RuntimeError(
+                    f"Scripted action {action!r} failed with {(result.stdout + result.stderr)[-400:]!r}."
+                )
             observations.append(
                 {
                     "action": action,
                     "exit_code": result.exit_code,
-                    "timed_out": False,
                     "stdout_tail": result.stdout[-400:],
                 }
             )
@@ -179,24 +177,12 @@ async def run_scripted_episode(
         check = await sandbox.exec(f"test -f {AGENT_WORKSPACE}/submission.csv", timeout_s=60.0)
         submission_found = check.exit_code == 0
 
-        eval_result = await sandbox.exec(
-            f"cd {AGENT_WORKSPACE} && {_PYTHON} evaluate.py --submission-file submission.csv",
-            timeout_s=runtime_config.per_action_timeout_s,
-        )
-        psrl_logger.info(f"[{task_id}] evaluate.py exit={eval_result.exit_code}.")
-        try:
-            # The evaluate.py scripts emit multi-line JSON. Find the last JSON object
-            # in the output by scanning for a leading "{" and parsing from there.
-            output = eval_result.stdout.strip()
-            json_start = output.rfind("{")
-            json_end = output.rfind("}") + 1
-            if json_start != -1 and json_end > json_start:
-                score = json.loads(output[json_start:json_end])
-            else:
-                score = json.loads(output.splitlines()[-1])
-        except (json.JSONDecodeError, IndexError):
-            psrl_logger.error(f"[{task_id}] evaluate.py did not emit JSON: {eval_result.stdout[-400:]!r}")
-            score = None
+        eval_result = await sandbox.exec(GRADE_SUBMISSION, timeout_s=runtime_config.per_action_timeout_s)
+        if eval_result.exit_code != 0:
+            raise RuntimeError(
+                f"Grading {task_id!r} failed with {(eval_result.stdout + eval_result.stderr)[-400:]!r}."
+            )
+        score = parse_evaluation(eval_result.stdout)
 
     return {
         "task_id": task_id,
@@ -208,7 +194,8 @@ async def run_scripted_episode(
 
 
 async def _main_async(task_id: str, sandbox_config: Path) -> None:
-    runtime_config = build_runtime_config(None)
+    (loop_config,) = OmegaConf.load(DEFAULT_LOOP_CONFIG)
+    runtime_config = build_runtime_config(loop_config.runtime)
     open_sandbox = build_sandbox_factory(OmegaConf.load(sandbox_config))
     result = await asyncio.wait_for(
         run_scripted_episode(task_id, runtime_config, open_sandbox),

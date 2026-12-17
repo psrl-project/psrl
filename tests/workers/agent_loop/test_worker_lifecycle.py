@@ -3,6 +3,8 @@ Test configured agent construction and fatal initialization failures.
 """
 
 import asyncio
+import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -11,6 +13,8 @@ import psrl.workers.agent_loop.worker as worker_module
 import pytest
 from hydra.errors import InstantiationException
 from omegaconf import OmegaConf
+from psrl.sandbox.handle import SandboxHandle
+from psrl.sandbox.types import ExecResult
 from psrl.workers.agent_loop.loops import utils as loop_utils
 from psrl.workers.agent_loop.loops.base_agent_loop import AgentLoopBase
 from psrl.workers.agent_loop.loops.session_agent_loop import SessionAgentLoop
@@ -129,6 +133,135 @@ async def test_stop_waits_for_program_cleanup(worker):
     assert finished.is_set(), "The worker must wait for program cleanup."
     await worker.stop_busy_loop()
     assert program.cancelled() and not worker.agent_programs, "Shutdown must drain active episodes."
+
+
+class RecordingAdapter(SandboxHandle):
+    """Exercise the worker and agent loop with a service that needs no external SDK."""
+
+    released: list[SandboxHandle] = []
+
+    @classmethod
+    @asynccontextmanager
+    async def open(cls, spec, *, pool):
+        session = Mock(spec=SandboxHandle, sandbox_id=f"{pool}/{spec.episode_id}")
+        session.exec.return_value = ExecResult(exit_code=0, stdout=spec.episode_id)
+        try:
+            yield session
+        finally:
+            cls.released.append(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize(
+    "first_attempt",
+    [RuntimeError("Episode failed."), TimeoutError(), {"exit_status": "exit_error", "turns": 1, "timing": {}}],
+    ids=["exception", "timeout", "runner-error"],
+)
+async def test_mlgym_retries_use_fresh_handles_and_score_only_the_final_episode(
+    worker, monkeypatch, first_attempt, overlap
+):
+    monkeypatch.setitem(sys.modules, "p3b", None)
+    monkeypatch.setitem(sys.modules, "psrl.sandbox.backends.p3b", None)
+    from psrl.workers.agent_loop.loops import mlgym_agent_loop as mlgym
+
+    worker.config.gen_actor_rollout_ref.rollout.agent.overlap_sandbox_startup = overlap
+    worker.config.gen_actor_rollout_ref.rollout.agent.sandbox = {
+        "adapter": f"{__name__}.RecordingAdapter",
+        "options": {"pool": "test"},
+    }
+    sessions = []
+    monkeypatch.setattr(RecordingAdapter, "released", sessions)
+    outcomes = Mock(
+        side_effect=[
+            first_attempt,
+            dict(
+                exit_status="submitted",
+                airs_scores=[{"Accuracy": 1.0}],
+                airs_submit_count=1,
+                airs_validate_count=0,
+                airs_eval_error="",
+                timing={},
+                turns=2,
+            ),
+        ]
+    )
+
+    first_actions = Mock()
+
+    class Episode:
+        def __init__(self, payload):
+            self.payload = payload
+            self.env = self
+
+        def attach(self, sandbox):
+            self.sandbox = sandbox
+
+        def infer_first_action(self):
+            first_actions(self.payload["base_url"])
+
+        def run(self):
+            result = self.sandbox.exec("pwd", timeout_s=10, silence_timeout_s=5)
+            assert self.sandbox.sandbox_id == f"test/{result.stdout}", "Commands must reach the current attempt."
+            assert len(sessions) == outcomes.call_count, "Previous attempts must release their sessions before retry."
+            return outcomes(self.payload)
+
+    monkeypatch.setattr(mlgym, "MLGymEpisode", Episode)
+    create = AsyncMock(side_effect=["session-1", "session-2"])
+    delete = AsyncMock()
+    trajectories = [
+        dict(
+            prompt_ids=[1],
+            response_ids=[2],
+            response_mask=[1],
+            logprobs=None,
+            routed_experts=None,
+            num_turns=1,
+            trajectory_id=i,
+        )
+        for i in range(2)
+    ]
+    training_data = AsyncMock(return_value=trajectories)
+    score = AsyncMock(side_effect=lambda outputs, **kwargs: outputs)
+
+    async def run(loop, batch, raise_on_error):
+        loop.config = worker.config
+        loop.reward_manager = loop.tokenizer = loop.processor = loop.dataset_cls = None
+        loop.model_config = SimpleNamespace(path="model")
+        loop.session_router_url = worker.session_router_url
+        loop.max_turns = 4
+        loop.rollout_config = SimpleNamespace(response_length=32)
+        loop.trajectory_id_strategy = "auto"
+        loop.get_session_sampling_params = Mock(return_value={})
+        loop.create_session = create
+        loop.delete_session = delete
+        loop.get_training_data = training_data
+        loop.compute_reward_score = score
+        extra = dict(airs_task_id="t", task_config_path="tasks/t.yaml", dataset_data_path="data/t", metric="Accuracy")
+        return await loop.run({"env_class": "mlgym_env", "extra_info": extra})
+
+    monkeypatch.setattr(AgentLoopBase, "run_with_termination_handling", run)
+    try:
+        await worker._run_agent_loop("mlgym_agent", _batch())
+        assert [s.sandbox_id for s in sessions] == ["test/session-1", "test/session-2"], (
+            "Each attempt must release its own handle before worker shutdown."
+        )
+    finally:
+        await worker.stop_busy_loop()
+
+    assert [entry.args[0] for entry in delete.await_args_list] == ["session-1", "session-2"], (
+        "Both inference sessions must be closed."
+    )
+    for session in sessions:
+        session.exec.assert_awaited_once_with("pwd", cwd=None, env=None, timeout_s=10, silence_timeout_s=5)
+    expected = [f"{worker.session_router_url}/sessions/session-{i}/v1" for i in (1, 2)] if overlap else []
+    assert [call.args[0] for call in first_actions.call_args_list] == expected, "Each retry needs its own first turn."
+    training_data.assert_awaited_once_with("session-2")
+    score.assert_awaited_once()
+    worker.postprocess_output.assert_awaited_once()
+    outputs = worker.postprocess_output.await_args.args[0]
+    assert [output.extra_fields["trajectory_id"] for output in outputs] == [0, 1]
+    assert all(output.extra_fields["airs_scores"] == [{"Accuracy": 1.0}] for output in outputs)
 
 
 @pytest.mark.asyncio

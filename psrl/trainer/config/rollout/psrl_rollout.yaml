@@ -121,6 +121,9 @@ agent:
   # Custom agent loop config path (list of AgentLoop configs to instantiate).
   agent_loop_config_path: null
 
+  # Start the first model turn during sandbox creation when the agent knows its initial state.
+  overlap_sandbox_startup: false
+
   # Routing strategy for distributing requests across agent loop workers.
   route_strategy: round_robin
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import logging
+import json
 import math
 import os
 from pathlib import Path
@@ -13,14 +13,29 @@ from examples.airs_bench.config import AirsBenchRuntimeConfig, build_runtime_con
 from omegaconf import DictConfig
 
 from psrl.environments.base import Environment, EnvStepOutput
-from psrl.sandbox.sync import SyncSandboxHandle
 from psrl.sandbox.types import Mount, SandboxSpec
 
-psrl_logger = logging.getLogger(__file__)
-psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
-
 REQUIRED_HISTORY_PROCESSOR = "DefaultHistoryProcessor"
-AGENT_WORKSPACE = "/home/agent/workspace"
+AGENT_HOME = "/home/agent"
+AGENT_WORKSPACE = f"{AGENT_HOME}/workspace"
+AGENT_PYTHON = f"{AGENT_HOME}/miniconda3/envs/mlgym_generic/bin/python"
+INITIALIZE_SHELL = (
+    'test -n "$BASH_VERSION" && set +o posix'
+    f" && source {AGENT_HOME}/miniconda3/etc/profile.d/conda.sh"
+    f" && conda activate mlgym_generic && cd {AGENT_WORKSPACE}"
+)
+GRADE_SUBMISSION = f"cd {AGENT_WORKSPACE} && {AGENT_PYTHON} evaluate.py --submission-file submission.csv"
+
+
+def parse_evaluation(output: str) -> dict[str, float]:
+    """Read the metrics following the AIRS-Bench grader's progress output."""
+    _, marker, result = output.rpartition("--- EVALUATION RESULT ---")
+    if not marker:
+        raise ValueError("The AIRS-Bench grader did not emit its result marker.")
+    metrics = json.loads(result)
+    if not isinstance(metrics, dict) or not metrics:
+        raise ValueError("The AIRS-Bench grader must return a nonempty metrics object.")
+    return metrics
 
 
 def assert_default_history_processor(agent_config_path: str) -> None:
@@ -76,7 +91,13 @@ def build_sandbox_spec(
         for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY")
         if key in os.environ
     }
+    # The agent can write its submission but cannot modify the task data or grader.
+    task_dir = Path(runtime_config.data_root).resolve() / "airs_configs" / "data" / task_id
     mounts = [Mount(source=str(Path(dataset_data_path).resolve()), target=f"{AGENT_WORKSPACE}/data", read_only=True)]
+    mounts.extend(
+        Mount(source=str(path), target=f"{AGENT_WORKSPACE}/{path.name}", read_only=True)
+        for path in sorted(task_dir.glob("*.py"))
+    )
     return SandboxSpec(
         image=runtime_config.image,
         episode_id=episode_id,
@@ -89,85 +110,6 @@ def build_sandbox_spec(
         persistent_shell=True,
         lifetime_s=math.ceil(runtime_config.episode_timeout_s),
     )
-
-
-def build_psrl_mlgym_env_class() -> type:
-    """
-    Build the `PSRLMLGymEnv` class, importing MLGym lazily.
-
-    MLGym lives outside this repo and is imported by path, so the subclass is
-    created on demand rather than at module import time. This keeps `psrl` importable
-    on machines where MLGym is absent, which matters for CPU-only unit tests.
-
-    Returns:
-        type: A subclass of MLGym's `MLGymEnv`.
-    """
-    from mlgym.environment.env import MLGymEnv
-
-    class PSRLMLGymEnv(MLGymEnv):  # type: ignore[misc]
-        """MLGym environment using the sandbox handle for this episode."""
-
-        def __init__(
-            self,
-            args: Any,
-            session: SyncSandboxHandle,
-            per_action_timeout_s: float,
-            **kwargs: Any,
-        ):
-            self._session = session
-            self._per_action_timeout_s = per_action_timeout_s
-            super().__init__(args, devices=["cpu_0"], **kwargs)
-
-        def _init_container(self, cached_image: str | None = None) -> None:
-            """
-            Adopt the already-running sandbox instead of starting a local container.
-
-            The agent loop opens the sandbox before the agent starts, so there is
-            nothing to launch here. `container` and `container_obj` are set to None
-            because every consumer of them is routed through `_communicate` in this
-            subclass.
-            """
-            self.container = None
-            self.container_obj = None
-            self.container_name = self._session.sandbox_id
-            psrl_logger.info(f"Adopted sandbox {self._session.sandbox_id!r} for MLGym.")
-
-        def _communicate(
-            self,
-            input: str,
-            timeout_duration: float = 25,
-            no_output_timeout_duration: float = 25,
-        ) -> str:
-            """
-            Execute one command in the episode sandbox.
-
-            Overriding this single method reroutes every MLGym code path that talks to
-            the container, because `communicate`, `step`, workspace setup, and grading
-            all funnel through here. The sync facade schedules onto the loop that owns
-            the sandbox and blocks this thread, which is what makes a synchronous agent
-            usable against an asynchronous session.
-            """
-            timeout_s = min(float(timeout_duration), self._per_action_timeout_s)
-            try:
-                result = self._session.exec(
-                    input,
-                    timeout_s=timeout_s,
-                    silence_timeout_s=float(no_output_timeout_duration),
-                )
-            except TimeoutError as exc:
-                # MLGym's own contract: a training command that overruns raises here and
-                # the agent sees a timeout observation rather than losing the episode.
-                raise TimeoutError(f"Sandbox command exceeded {timeout_s}s: {input[:120]!r}.") from exc
-            self.returncode = result.exit_code
-            # MLGym reads one combined stream, so a provider that separates the two is
-            # joined here rather than losing the diagnostics.
-            return result.stdout + result.stderr
-
-        def close(self) -> None:
-            """Report closure. The agent loop releases the sandbox."""
-            psrl_logger.info(f"Closing MLGym env for sandbox {self._session.sandbox_id!r}.")
-
-    return PSRLMLGymEnv
 
 
 @Environment.register("mlgym_env")

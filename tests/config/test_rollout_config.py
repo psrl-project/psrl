@@ -27,6 +27,22 @@ def test_rollout_defaults_to_vllm():
     assert RolloutConfig().name == "vllm", "PSRL rollout must default to vLLM."
 
 
+def test_sandbox_overlap_is_opt_in_and_independent_of_the_service():
+    config_dir = str(Path(__file__).resolve().parents[2] / "psrl/trainer/config")
+    with initialize_config_dir(config_dir=config_dir, version_base=None):
+        config = compose(
+            config_name="ppo_trainer",
+            overrides=["gen_actor_rollout_ref.rollout.agent.overlap_sandbox_startup=true"],
+        )
+    assert not RolloutConfig().agent.overlap_sandbox_startup, "The default must wait for the real shell."
+    generation = omega_conf_to_dataclass(config.gen_actor_rollout_ref.rollout).agent
+    assert generation.overlap_sandbox_startup is True, "The generation agent must honor the override."
+    assert config.train_actor_rollout_ref.rollout.agent.overlap_sandbox_startup is False, (
+        "The switch must only affect the selected rollout."
+    )
+    assert "overlap_sandbox_startup" not in generation.sandbox.options, "Service options must remain unchanged."
+
+
 @pytest.mark.parametrize("name", ["transformers", "transformer", "hf", "sglang", "trtllm"])
 def test_unsupported_backend_fails_explicitly(name):
     with pytest.raises(ValueError, match="only the vLLM rollout backend"):
