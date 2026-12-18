@@ -204,7 +204,11 @@ def test_reward_managers_reserve_separate_request_and_callback_capacity(monkeypa
     )
 
 
-def test_reward_worker_pools_use_separate_roles_and_configuration(monkeypatch):
+@pytest.mark.parametrize(
+    ("train_python", "val_python"),
+    [(None, None), ("train/bin/python", None), (None, "val/bin/python"), ("train/bin/python", "val/bin/python")],
+)
+def test_reward_worker_pools_use_separate_roles_and_configuration(monkeypatch, train_python, val_python):
     actor = Mock()
     actor.options.return_value = actor
     actor.remote.side_effect = [object() for _ in range(5)]
@@ -217,10 +221,10 @@ def test_reward_worker_pools_use_separate_roles_and_configuration(monkeypatch):
         psrl=SimpleNamespace(reward_service_ip="reward-service", ps_manager_ip="ps-service"),
         reward=SimpleNamespace(
             reward_loop_worker=SimpleNamespace(
-                num_workers=2, max_concurrency_per_worker=7, placement="reward_service_ip"
+                num_workers=2, max_concurrency_per_worker=7, placement="reward_service_ip", worker_python=train_python
             ),
             validation_reward_loop_worker=SimpleNamespace(
-                num_workers=3, max_concurrency_per_worker=11, placement="all_cpu_nodes"
+                num_workers=3, max_concurrency_per_worker=11, placement="all_cpu_nodes", worker_python=val_python
             ),
             active_loops=[],
             reward_loops={},
@@ -237,6 +241,11 @@ def test_reward_worker_pools_use_separate_roles_and_configuration(monkeypatch):
     assert len(trainer.reward_loop_workers) == 2, "Training pool must use its configured worker count."
     assert len(trainer.validation_reward_loop_workers) == 3, "Validation pool must use its configured worker count."
     options = [call.kwargs for call in actor.options.call_args_list]
+    train_env = {"py_executable": train_python} if train_python else None
+    val_env = {"py_executable": val_python} if val_python else None
+    assert [option["runtime_env"] for option in options] == [train_env] * 2 + [val_env] * 3, (
+        "Training and validation must select their interpreters independently."
+    )
     assert [option["max_concurrency"] for option in options] == [7, 7, 11, 11, 11], (
         "Each pool must use its configured actor concurrency."
     )

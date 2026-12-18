@@ -2,6 +2,7 @@ from importlib import import_module
 
 __all__ = [
     "GenerateAgentLoop",
+    "HarborAgentLoop",
     "MLGymAgentLoop",
     "MultiTurnAgentLoop",
     "MultiTurnCompletionAgentLoop",
@@ -12,6 +13,7 @@ __all__ = [
 
 _LAZY_EXPORTS = {
     "GenerateAgentLoop": (".generate_agent_loop", "GenerateAgentLoop"),
+    "HarborAgentLoop": (".harbor_agent_loop", "HarborAgentLoop"),
     "MLGymAgentLoop": (".mlgym_agent_loop", "MLGymAgentLoop"),
     "MultiTurnAgentLoop": (".multi_turn_agent_loop", "MultiTurnAgentLoop"),
     "MultiTurnCompletionAgentLoop": (".multi_turn_completion_agent_loop", "MultiTurnCompletionAgentLoop"),

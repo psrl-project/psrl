@@ -26,6 +26,14 @@ SMG-based rollout routing, PSRL worker selection, session affinity, and exact
 multi-turn training-data capture.
 :::
 
+:::{grid-item-card} Harbor AgentLoop
+:link: harbor_agent_loop
+:link-type: doc
+
+Run Terminus 2 in P3B, capture policy turns with TITO and grade the live
+sandbox with the asynchronous reward manager.
+:::
+
 :::{grid-item-card} {octicon}`stack;1.5em` TransferQueue
 :link: transfer_queue
 :link-type: doc
@@ -80,6 +88,7 @@ with placement-aware planning and coordinated sleep/wake transitions.
 
 architecture
 router_tito
+harbor_agent_loop
 transfer_queue
 parameter_server
 flexible_rollout

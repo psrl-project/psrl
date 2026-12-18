@@ -600,6 +600,11 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         else:
             psrl_logger.warning("Data processor is not initialized, skipping stop operation.")
 
+    @staticmethod
+    def _worker_runtime_env(worker_python: str | None) -> dict[str, str] | None:
+        """Let the pool inherit the Ray job environment unless it selects a Python executable."""
+        return {"py_executable": worker_python} if worker_python else None
+
     def init_agent_loop_manager(self):
         if self.agent_loop_manager is not None:
             return
@@ -905,6 +910,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
 
                 workers.append(
                     RewardLoopWorker.options(
+                        runtime_env=self._worker_runtime_env(worker_cfg.worker_python),
                         name=f"{pool_name}_{i}",
                         max_concurrency=worker_cfg.max_concurrency_per_worker,
                         num_cpus=0.001,
@@ -1905,10 +1911,12 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             )
             alive_nodes = selected
         alive_node_ids = [n["NodeID"] for n in alive_nodes]
+        agent_runtime_env = self._worker_runtime_env(self.config.gen_actor_rollout_ref.rollout.agent.worker_python)
         for i in range(num_agent_workers):
             node_id = alive_node_ids[i % len(alive_node_ids)]
             self.agent_loop_workers.append(
                 PSRL_AgentLoopWorker.options(
+                    runtime_env=agent_runtime_env,
                     name=f"agent_loop_worker_{i}",
                     max_concurrency=max_concurrency_per_worker,
                     # Hard affinity when an allow list is given, because a soft placement
@@ -1923,7 +1931,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
                     worker_num=num_agent_workers,
                 )
             )
-            psrl_logger.info(f"Agent loop worker {i} scheduled on node {node_id} (soft=True).")
+            psrl_logger.info(f"Agent loop worker {i} scheduled on node {node_id!r} (soft={not allowed_ips}).")
 
         # Model scopes share one coordinator owner.
         self.init_global_coordinator()

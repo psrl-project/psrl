@@ -1,6 +1,7 @@
 from .dapo import DAPORewardLoop
 from .gdpo import GDPORewardLoop
 from .gen import GenRewardLoop
+from .harbor import HarborRewardLoop
 from .naive import NaiveRewardLoop
 from .opd import OPDRewardLoop
 from .prime import PrimeRewardLoop
@@ -13,6 +14,7 @@ from .registry import (
 __all__ = [
     "DAPORewardLoop",
     "GDPORewardLoop",
+    "HarborRewardLoop",
     "NaiveRewardLoop",
     "OPDRewardLoop",
     "PrimeRewardLoop",
