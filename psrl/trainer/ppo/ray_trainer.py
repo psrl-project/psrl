@@ -57,7 +57,7 @@ from verl.utils.seqlen_balancing import (
     log_seqlen_unbalance,
 )
 from verl.utils.torch_dtypes import PrecisionType
-from verl.utils.tracking import ValidationGenerationsLogger
+from verl.utils.tracking import Tracking, ValidationGenerationsLogger
 from verl.workers.config import EngineConfig
 from verl.workers.utils.padding import response_from_nested, response_to_nested
 
@@ -3154,15 +3154,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
                 metrics[f"gdpo/{key}/min"] = float(np.min(vals))
 
     def fit(self):
-        """
-        The training loop of PPO.
-        The driver process only need to call the compute functions of the worker group through RPC
-        to construct the PPO dataflow.
-        The light-weight advantage computation is done on the driver process.
-        """
-        from omegaconf import OmegaConf
-        from verl.utils.tracking import Tracking
-
+        """Run PPO and flush the last training step before the Ray task exits."""
         if self._dump_executor._shutdown:
             self._init_dump_executor()
 
@@ -3172,6 +3164,18 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             default_backend=self.config.trainer.logger,
             config=OmegaConf.to_container(self.config, resolve=True),
         )
+        exit_code = 1
+        try:
+            self._fit_with_tracking(logger)
+            exit_code = 0
+        finally:
+            # Ray can stop the task process before Tracking.__del__ flushes W&B.
+            wandb = logger.logger.pop("wandb", None)
+            if wandb is not None:
+                wandb.finish(exit_code=exit_code)
+
+    def _fit_with_tracking(self, logger: Tracking) -> None:
+        """Drive rollout, grading and optimization with one tracking session."""
         psrl_logger.info(
             f"Initialized tracking logger with project: {self.config.trainer.project_name}, "
             f"experiment: {self.config.trainer.experiment_name}"

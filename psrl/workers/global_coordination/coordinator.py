@@ -19,6 +19,7 @@ from ray.actor import ActorHandle
 from psrl.utils.common.http_utils import find_available_port
 from psrl.utils.logger import DualOutputHandler
 from psrl.workers.gen.stats_recorder import StatsRecorder
+from psrl.workers.gen.utils import RolloutInstanceId
 from psrl.workers.gen.zmq_queue import ZMQPullQueue
 from psrl.workers.global_coordination.auxiliary import PolicyAuxiliary
 from psrl.workers.global_coordination.commands import CommandService
@@ -77,6 +78,8 @@ class GlobalCoordinator:
         """
         Resolve a model scope and dispatch directly to the owning service.
         """
+        if scope == ROLLOUT_SCOPE and method == "set_rollout_instance_model_version":
+            return self._report_pull_version(*args, **kwargs)
         self._check_running()
         if method.startswith("_"):
             raise ValueError(f"Private coordinator methods cannot be invoked: {method!r}.")
@@ -113,9 +116,6 @@ class GlobalCoordinator:
                     "sync_with_ps": partial(self.weights.sync, model),
                     "set_ps_model_version": partial(self.weights.set_ps_version, model),
                     "init_ps_model_version": partial(self._init_version, model),
-                    "set_rollout_instance_model_version": lambda rollout_instance_id, version_tag: model.set_version(
-                        rollout_instance_id, version_tag
-                    ),
                     "update_ready_buffer": model.ready_buffers.add,
                     "check_should_sync": partial(self.weights.should_sync, model),
                     "check_no_activate_tasks": partial(self.weights.check_idle, model),
@@ -128,6 +128,18 @@ class GlobalCoordinator:
             raise ValueError(f"Unknown coordinator method {method!r} for scope {scope!r}.")
         result = handlers[method](*args, **kwargs)
         return await result if inspect.isawaitable(result) else result
+
+    def _report_pull_version(self, rollout_instance_id: RolloutInstanceId, version_tag: int) -> None:
+        """Accept the PS notification while shutdown is draining an existing replica pull."""
+        model = self.models[ROLLOUT_SCOPE]
+        if self._shutdown_task is not None:
+            # The server can finish the pull before its asynchronous PS notification arrives.
+            if model.versions.get(rollout_instance_id) == version_tag:
+                return
+            pull = model.sync_tasks.get(rollout_instance_id[0])
+            if pull is None or pull.done():
+                raise RuntimeError("Global coordinator is shutting down.")
+        model.set_version(rollout_instance_id, version_tag)
 
     async def _sleep_tag(self, model: ModelState, tag: str = "all") -> bool:
         return await self.lifecycle.sleep(model, model.instances(tag))
