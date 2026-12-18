@@ -146,13 +146,18 @@ def test_cancelling_queued_request_does_not_submit_an_rpc():
 
 
 @pytest.mark.parametrize("callback_failure", [True, False])
-def test_worker_keeps_execution_slot_until_result_is_acknowledged(callback_failure, monkeypatch):
+def test_worker_keeps_execution_slot_until_result_is_acknowledged(callback_failure, monkeypatch, tmp_path):
     async def scenario():
         cls = RewardLoopWorker.__ray_metadata__.modified_class.__ray_actor_class__
-        worker = object.__new__(cls)
-        worker.worker_id = 0
-        worker.completed = 0
-        worker.failed = 0
+        monkeypatch.setattr("psrl.workers.reward.reward_worker.tq.init", Mock())
+        monkeypatch.setattr(cls, "_init_reward_fn", Mock())
+        config = SimpleNamespace(
+            psrl=SimpleNamespace(logging_path=str(tmp_path)),
+            reward=SimpleNamespace(
+                reward_loop_worker=SimpleNamespace(max_concurrency_per_worker=1, queue_size_per_worker=1)
+            ),
+        )
+        worker = cls(config, None, None, [], is_validate=False)
         worker.pre_process = Mock(return_value={"responses": torch.ones(1, 2)})
         event_loop = asyncio.get_running_loop()
 
@@ -165,9 +170,7 @@ def test_worker_keeps_execution_slot_until_result_is_acknowledged(callback_failu
         worker._compute_score = AsyncMock(return_value={"reward_score": 1.0})
         acknowledgement = asyncio.get_running_loop().create_future()
         callback = Mock(return_value=acknowledgement)
-        worker.max_concurrency = 1
         worker.set_reward_manager(SimpleNamespace(put_reward_result=SimpleNamespace(remote=callback)))
-        worker._semaphore = asyncio.Semaphore(1)
         request = tu.get_tensordict(
             tensor_dict={
                 "uid": np.array(["request"]),
@@ -176,10 +179,11 @@ def test_worker_keeps_execution_slot_until_result_is_acknowledged(callback_failu
             },
             non_tensor_dict={"validate": False},
         )
-        await worker._semaphore.acquire()
-        task = asyncio.create_task(worker._run_reward_loop_with_release(request))
+        worker.start_busy_loop()
         try:
+            await worker.add_reward_requests([request])
             await _wait_until(lambda: callback.called)
+            task = worker.request_key_to_task["request"]
             assert worker._semaphore.locked()
             assert not task.done()
             result = callback.call_args.args[0]
@@ -196,7 +200,7 @@ def test_worker_keeps_execution_slot_until_result_is_acknowledged(callback_failu
         finally:
             if not acknowledgement.done():
                 acknowledgement.set_result(None)
-            await asyncio.gather(task, return_exceptions=True)
+            await worker.stop_busy_loop()
 
     asyncio.run(scenario())
 

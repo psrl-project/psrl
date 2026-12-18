@@ -16,7 +16,7 @@ DEFAULT_SANDBOX_CONFIG = Path(__file__).resolve().parents[1] / "trainer/config/r
 
 @dataclass
 class SandboxConfig:
-    """Select a handle implementation and the options for its `open` method."""
+    """Select a handle implementation and the options for its `create` method."""
 
     adapter: str
     options: dict[str, Any] = field(default_factory=dict)
@@ -35,5 +35,5 @@ def build_sandbox_factory(config: SandboxConfig | DictConfig | None) -> SandboxF
     if not isinstance(options, dict):
         raise TypeError("Sandbox adapter options must be a mapping of service options.")
     # Validate service options before the first episode supplies its spec.
-    signature(adapter.open).bind(None, **options)
-    return partial(adapter.open, **options)
+    signature(adapter.create).bind(None, **options)
+    return partial(adapter.create, **options)

@@ -127,7 +127,7 @@ SCRIPTED_ACTIONS: list[str] = [
 async def run_scripted_episode(
     task_id: str,
     runtime_config: AirsBenchRuntimeConfig,
-    open_sandbox: SandboxFactory,
+    create_sandbox: SandboxFactory,
 ) -> dict[str, Any]:
     """
     Drive one sandbox through the scripted action sequence.
@@ -135,7 +135,7 @@ async def run_scripted_episode(
     Args:
         task_id (str): AIRS-Bench task identifier.
         runtime_config (AirsBenchRuntimeConfig): Recipe runtime settings.
-        open_sandbox (SandboxFactory): Open a session for the episode.
+        create_sandbox (SandboxFactory): Open a session for the episode.
 
     Returns:
         dict[str, Any]: Result with `actions_run`, `submission_found`, `score`, and
@@ -150,7 +150,8 @@ async def run_scripted_episode(
     )
 
     observations: list[dict[str, Any]] = []
-    async with open_sandbox(spec) as sandbox:
+    sandbox = await create_sandbox(spec)
+    try:
         init = await sandbox.exec(INITIALIZE_SHELL, timeout_s=runtime_config.per_action_timeout_s)
         if init.exit_code != 0:
             raise RuntimeError("The sandbox must provide Bash and the mlgym_generic environment.")
@@ -183,6 +184,8 @@ async def run_scripted_episode(
                 f"Grading {task_id!r} failed with {(eval_result.stdout + eval_result.stderr)[-400:]!r}."
             )
         score = parse_evaluation(eval_result.stdout)
+    finally:
+        await sandbox.terminate()
 
     return {
         "task_id": task_id,
@@ -196,9 +199,9 @@ async def run_scripted_episode(
 async def _main_async(task_id: str, sandbox_config: Path) -> None:
     (loop_config,) = OmegaConf.load(DEFAULT_LOOP_CONFIG)
     runtime_config = build_runtime_config(loop_config.runtime)
-    open_sandbox = build_sandbox_factory(OmegaConf.load(sandbox_config))
+    create_sandbox = build_sandbox_factory(OmegaConf.load(sandbox_config))
     result = await asyncio.wait_for(
-        run_scripted_episode(task_id, runtime_config, open_sandbox),
+        run_scripted_episode(task_id, runtime_config, create_sandbox),
         timeout=runtime_config.episode_timeout_s,
     )
     psrl_logger.info(json.dumps({k: v for k, v in result.items() if k != "observations"}, indent=2))

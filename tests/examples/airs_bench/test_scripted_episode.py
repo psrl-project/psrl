@@ -1,4 +1,3 @@
-from contextlib import asynccontextmanager
 from unittest.mock import Mock
 
 import pytest
@@ -42,15 +41,12 @@ async def test_scripted_check_uses_selected_service_and_training_requirements(tm
     specs = []
     released = Mock()
 
-    @asynccontextmanager
-    async def open_sandbox(spec):
+    async def create_sandbox(spec):
         specs.append(spec)
-        try:
-            yield session
-        finally:
-            released()
+        session.terminate.side_effect = lambda: released()
+        return session
 
-    build = Mock(return_value=open_sandbox)
+    build = Mock(return_value=create_sandbox)
     monkeypatch.setattr(scripted_episode, "build_sandbox_factory", build)
     await scripted_episode._main_async("task", service)
 

@@ -1,7 +1,6 @@
 """Check service-independent handle ownership and the synchronous runner bridge."""
 
 import asyncio
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from unittest.mock import Mock
 
@@ -19,9 +18,8 @@ SPEC = SandboxSpec(image="test", episode_id="one", cpu_count=1, memory_mb=128, l
 
 class LocalAdapter(SandboxHandle):
     @classmethod
-    @asynccontextmanager
-    async def open(cls, spec):
-        yield Mock(spec=SandboxHandle, sandbox_id=spec.episode_id)
+    async def create(cls, spec):
+        return Mock(spec=SandboxHandle, sandbox_id=spec.episode_id)
 
 
 @pytest.mark.parametrize("options", [{"episode_id": ""}, {"memory_mb": 0}, {"cpu_count": float("nan")}])
@@ -34,9 +32,10 @@ def test_spec_rejects_invalid_requirements_before_contacting_a_service(options):
 async def test_config_binds_an_independent_handle_factory_without_a_worker(structured):
     path = f"{__name__}.LocalAdapter"
     config = SandboxConfig(adapter=path) if structured else OmegaConf.create({"adapter": path})
-    open_sandbox = build_sandbox_factory(config)
-    async with open_sandbox(SPEC) as first, open_sandbox(replace(SPEC, episode_id="two")) as second:
-        assert first.sandbox_id == "one" and second.sandbox_id == "two", "Each call must open its own handle."
+    create = build_sandbox_factory(config)
+    first = await create(SPEC)
+    second = await create(replace(SPEC, episode_id="two"))
+    assert first.sandbox_id == "one" and second.sandbox_id == "two", "Each call must open its own handle."
 
 
 def test_invalid_service_configuration_fails_before_running_an_episode():

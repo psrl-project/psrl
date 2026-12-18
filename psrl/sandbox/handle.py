@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
-from contextlib import AbstractAsyncContextManager
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, TypeAlias
 
 from psrl.sandbox.types import ExecResult, SandboxSpec, SandboxStatus
@@ -15,13 +14,12 @@ class SandboxHandle(ABC):
 
     @classmethod
     @abstractmethod
-    def open(cls, spec: SandboxSpec, **options: Any) -> AbstractAsyncContextManager[SandboxHandle]:
-        """
-        Open a dedicated sandbox for one execution attempt.
+    async def create(cls, spec: SandboxSpec, **options: Any) -> SandboxHandle:
+        """Allocate a dedicated sandbox or reject unsupported requirements."""
 
-        Reject unsupported requirements before yielding a new handle.
-        Wait for release on context exit even under repeated cancellation.
-        """
+    @abstractmethod
+    async def terminate(self) -> None:
+        """Release the sandbox once, waiting for cleanup even on cancellation."""
 
     @property
     @abstractmethod
@@ -59,4 +57,4 @@ class SandboxHandle(ABC):
         """Query the state of the sandbox."""
 
 
-SandboxFactory: TypeAlias = Callable[[SandboxSpec], AbstractAsyncContextManager[SandboxHandle]]
+SandboxFactory: TypeAlias = Callable[[SandboxSpec], Awaitable[SandboxHandle]]
