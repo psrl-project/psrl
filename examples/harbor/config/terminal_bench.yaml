@@ -1,0 +1,24 @@
+defaults:
+  - harbor_grpo
+  - _self_
+
+data:
+  train_files: null
+  train_datas: []
+  val_datas: []
+  val_batch_size: 4
+  validation_shuffle: false
+
+reward:
+  reward_loops:
+    harbor:
+      reward_kwargs:
+        binary_reward: true
+
+trainer:
+  project_name: psrl_harbor
+  experiment_name: terminal_bench_2
+  val_only: true
+  val_before_train: true
+  resume_mode: disable
+  validation_data_dir: ${oc.env:OUTPUT_DIR}/validation

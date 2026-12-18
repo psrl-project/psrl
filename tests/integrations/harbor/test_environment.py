@@ -25,6 +25,15 @@ def test_task_and_dataset_contract(harbor_task, harbor_task_root, harbor_runtime
     row = build_rows(harbor_task_root, ["sample"], "score")[0]
     assert row["extra_info"] == {"task_path": "sample", "reward_key": "score", "index": 0}, "Keep task paths portable."
     assert row["prompt"] == [{"role": "user", "content": harbor_task.instruction}], "Use Harbor's parsed instruction."
+    assert row["data_source"] == "harbor", "Keep the generic Harbor dataset name."
+
+
+def test_evaluation_rows_keep_distinct_tasks(harbor_task_root):
+    rows = build_rows(harbor_task_root, ["sample"], "reward", data_source="terminal-bench@2.0")
+    assert rows[0]["data_source"] == "terminal-bench@2.0", "Keep benchmark metrics separate."
+    assert rows[0]["agent_name"] == "harbor_agent", "Use the same Harbor agent for evaluation."
+    with pytest.raises(ValueError, match="Duplicate"):
+        build_rows(harbor_task_root, ["sample", "./sample"], "reward")
 
 
 @pytest.mark.parametrize(

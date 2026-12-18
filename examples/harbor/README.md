@@ -1,4 +1,4 @@
-# Harbor GRPO
+# Harbor training and evaluation
 
 Use a trusted, read-only tree of single-instruction Harbor tasks. Terminus 2
 runs in P3B. The reward worker grades the same live sandbox through Harbor's
@@ -34,6 +34,42 @@ then runs the shared verifier in a different worker.
 ```bash
 "$HARBOR_WORKER_PYTHON" -m pytest -q tests/integrations/harbor/test_live_sandbox.py
 ```
+
+## Evaluate Terminal-Bench 2.0
+
+Use the [official tasks](https://github.com/harbor-framework/terminal-bench-2)
+only for evaluation. Keep them in a dedicated task root outside the training
+tree. To prepare all 89 validation rows without a model, GPUs or P3B, use
+the worker interpreter from the setup above.
+
+```bash
+git clone --no-checkout https://github.com/harbor-framework/terminal-bench-2.git outputs/terminal-bench-2
+git -C outputs/terminal-bench-2 checkout --detach 2fd12b88aafdd04a52c298e3940bcb189f9766d6
+export HARBOR_TASK_ROOT="$PWD/outputs/terminal-bench-2"
+bash examples/harbor/run_terminal_bench.sh --prepare-only
+```
+
+Set `HF_MODEL_PATH` to a local chat checkpoint and `PSRL_P3B_ENDPOINT` to the
+P3B service reachable from the workers. Make the task root available at the
+same path on every worker. P3B needs the images named in each `task.toml`.
+Ensure the sandbox can install terminal tools and verifier dependencies.
+Missing packages can cause a failing grade even on a correct solution.
+
+```bash
+bash examples/harbor/run_terminal_bench.sh --task kv-store-grpc --cfg job --resolve
+bash examples/harbor/run_terminal_bench.sh --task kv-store-grpc --task log-summary-date-ranges
+```
+
+Place repeated `--task` options before Hydra overrides. Omit them to select
+the full dataset. Each invocation writes `val.parquet` under `OUTPUT_DIR`
+(default `outputs/harbor/terminal_bench`). Use a separate directory for
+concurrent runs.
+
+The recipe reserves two GPUs and runs one validation pass with no training
+split or optimizer updates. Each task receives one attempt by default.
+Check `val-core/terminal-bench@2.0/acc/mean@1` and compare task coverage in
+the `validation` directory against the selected tasks before reporting a
+score. Infrastructure failures can leave tasks ungraded.
 
 ## Prepare the data
 

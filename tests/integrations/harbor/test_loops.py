@@ -274,9 +274,25 @@ async def test_native_verifier_reads_original_sandbox(loop, reward, agent_stub, 
     handle.read_bytes.return_value = _archive({"reward.json": json.dumps({"reward": score, "aux": 0.25}).encode()})
     result = await reward.run_single(data)
     assert result["reward_score"] == score, "Keep the exact reward, including zero."
+    assert "acc" not in result["reward_extra_info"], "Continuous metrics are not binary accuracy."
     assert result["reward_metrics"]["aux"] == 0.25, "Preserve additional verifier metrics."
     assert any(env == {"TEST": "verifier"} for _, env in commands), "Apply verifier variables only during grading."
     loop.create_sandbox.return_value.terminate.assert_not_awaited()
+
+
+@pytest.mark.parametrize("score", [0.0, 1.0, 0.5])
+async def test_binary_verification_reports_validation_accuracy(loop, agent_stub, score):
+    await loop.run(_request(validate=True))
+    data = loop.reward_manager.compute_score.await_args.args[0]
+    handle = loop.create_sandbox.return_value
+    handle.read_bytes.return_value = _archive({"reward.txt": str(score).encode()})
+    reward = HarborRewardLoop(loop.config, None, None, task_root=loop.task_root, binary_reward=True)
+    if score == 0.5:
+        with pytest.raises(ValueError, match="binary"):
+            await reward.run_single(data)
+        return
+    result = await reward.run_single(data)
+    assert result["reward_extra_info"]["acc"] == result["reward_score"] == score, "Log the verifier result."
 
 
 @pytest.mark.parametrize("rewards", [{}, {"wrong": 1}, {"reward": float("nan")}])

@@ -33,6 +33,21 @@ def test_base_recipe_does_not_require_harbor(monkeypatch, capsys):
     assert config.reward.validation_reward_loop_worker.worker_python is None, "Use the default validation interpreter."
 
 
+def test_terminal_bench_evaluates_without_a_training_file(recipe, monkeypatch, capsys, tmp_path):
+    monkeypatch.delenv("TRAIN_FILE")
+    config_dir = Path(__file__).resolve().parents[3] / "examples/harbor/config"
+    config = _compose(monkeypatch, capsys, "--config-dir", str(config_dir), "--config-name", "terminal_bench")
+    OmegaConf.resolve(config)
+    assert config.trainer.val_only and config.trainer.val_before_train, "Run one validation pass."
+    assert config.trainer.resume_mode == "disable", "Use the selected model without loading an unrelated checkpoint."
+    assert config.data.train_files is None and not config.data.train_datas, "Keep tasks out of the training split."
+    assert config.data.val_files == str(tmp_path / "val.parquet"), "Use the validation input."
+    assert config.gen_actor_rollout_ref.rollout.agent.default_agent_loop == "harbor_agent", "Run the Harbor agent."
+    assert config.train_actor_rollout_ref.rollout.val_kwargs.n == 1, "Grade one attempt per task."
+    (grading,) = resolve_active_loops(config.reward)
+    assert grading.reward_kwargs.binary_reward, "Use binary verifier scores for validation accuracy."
+
+
 @pytest.fixture
 def recipe(monkeypatch, tmp_path, capsys):
     root = Path(__file__).resolve().parents[3]

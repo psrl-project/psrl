@@ -72,7 +72,6 @@ class DataProcessor:
         self.processor = processor
         self.train_dataloader_iters = None
         self.val_dataloader_iters = None
-        self._validate_data_config()
         self._val_dataloader_idx = 0  # Index for round-robin selection of validation dataloaders
 
         self.global_steps = 0
@@ -114,19 +113,6 @@ class DataProcessor:
         self.total_training_steps = None
         self._create_dataloader()
 
-    def _validate_data_config(self) -> None:
-        """Resolve train/val specs and sampling ratios.
-
-        `train_files` / `val_files` is a one-dataset shorthand. `train_datas` /
-        `val_datas` is an explicit list. Both become a spec list of length >= 1.
-        """
-        self._train_specs = resolve_split_specs(self.config.data, "train")
-        self._val_specs = resolve_split_specs(self.config.data, "val")
-        self.train_datasets_ratios = resolve_train_ratios(
-            self.config.data,
-            n_datasets=len(self._train_specs),
-        )
-
     def set_reward_manager(self, reward_manager_handle: ray.actor.ActorHandle):
         self.reward_manager_handle = reward_manager_handle
 
@@ -147,14 +133,12 @@ class DataProcessor:
         """Merge one split spec onto the global data config and attach tool paths."""
         return self.with_rollout_tool_paths(merge_dataset_config(self.config.data, spec))
 
-    def build_train_and_val_dataset(self) -> None:
-        """Build the training and validation datasets.
-
-        Every split is a list of datasets. A single file becomes a one-element
-        list, so sampling, oversampling, and dataloaders stay on one code path.
-        """
+    def build_train_datasets(self) -> None:
+        """Apply sampling ratios and oversampling to the training split."""
+        specs = resolve_split_specs(self.config.data, "train")
+        self.train_datasets_ratios = resolve_train_ratios(self.config.data, n_datasets=len(specs))
         self.train_datasets = create_multi_rl_datasets(
-            [self._dataset_config(spec) for spec in self._train_specs],
+            [self._dataset_config(spec) for spec in specs],
             self.tokenizer,
             self.processor,
         )
@@ -173,17 +157,9 @@ class DataProcessor:
         for dataset, oversample_ratio in zip(self.train_datasets, oversample_ratios):
             dataset.over_sample_dataset(oversample_ratio)
 
-        self.val_datasets = create_multi_rl_datasets(
-            [self._dataset_config(spec) for spec in self._val_specs],
-            self.tokenizer,
-            self.processor,
-        )
-
     def build_train_sampler(self) -> None:
         """Build the training sampler."""
-        assert self.train_datasets is not None, (
-            "Train datasets are not built yet. Call build_train_and_val_dataset() first."
-        )
+        assert self.train_datasets is not None, "Train datasets are not built yet. Call build_train_datasets() first."
 
         self.train_samplers = [create_rl_sampler(self.config.data, dataset) for dataset in self.train_datasets]
 
@@ -194,9 +170,7 @@ class DataProcessor:
         Note that the batch size is determined by `gen_batch_size` in the configuration,
         use `train_batch_size` as fallback.
         """
-        assert self.train_datasets is not None, (
-            "Train datasets are not built yet. Call build_train_and_val_dataset() first."
-        )
+        assert self.train_datasets is not None, "Train datasets are not built yet. Call build_train_datasets() first."
         assert self.train_samplers is not None, "Train samplers are not built yet. Call build_train_sampler() first."
         assert len(self.train_datasets) == len(self.train_samplers), (
             "The number of train datasets and train samplers must be the same."
@@ -238,8 +212,11 @@ class DataProcessor:
         The batch size is determined by `val_batch_size` in the configuration,
         use the length of the validation dataset as fallback.
         """
-        assert self.val_datasets is not None, (
-            "Validation datasets are not built yet. Call build_train_and_val_dataset() first."
+        specs = resolve_split_specs(self.config.data, "val")
+        self.val_datasets = create_multi_rl_datasets(
+            [self._dataset_config(spec) for spec in specs],
+            self.tokenizer,
+            self.processor,
         )
 
         val_batch_size = self.config.data.val_batch_size  # Prefer config value if set
@@ -267,26 +244,17 @@ class DataProcessor:
         self.val_dataloader_sizes = [len(dataloader) for dataloader in self.val_dataloaders]
         psrl_logger.info(f"Size of validation dataloaders: {self.val_dataloader_sizes}")
 
-    def _create_dataloader(self):
-        """Create the train and validation dataloaders.
-
-        This method initializes the train and validation datasets, samplers, and dataloaders.
-        It also calculates the total number of training steps
-        based on the length of the train dataloader and the total epochs.
-        If `total_training_steps` is specified in the configuration, it overrides the calculated value.
-        """
-
-        # AGENT(VERL): this logic is mapped to `_create_dataloader(...)` in `verl/trainer/ppo/ray_trainer.py`
-
-        self.build_train_and_val_dataset()
-        self.build_train_sampler()
-        self.build_train_dataloader()
+    def _create_dataloader(self) -> None:
+        """Keep evaluation datasets outside the training sampler in validation-only jobs."""
+        self.total_training_steps = 0
+        if not self.config.trainer.get("val_only", False):
+            self.build_train_datasets()
+            self.build_train_sampler()
+            self.build_train_dataloader()
+            self.total_training_steps = min(self.train_dataloader_sizes) * self.config.trainer.total_epochs
+            if self.config.trainer.total_training_steps is not None:
+                self.total_training_steps = min(self.total_training_steps, self.config.trainer.total_training_steps)
         self.build_val_dataloader()
-
-        total_training_steps = min(self.train_dataloader_sizes) * self.config.trainer.total_epochs
-        if self.config.trainer.total_training_steps is not None:
-            total_training_steps = min(total_training_steps, self.config.trainer.total_training_steps)
-        self.total_training_steps = total_training_steps
 
     def get_val_data_size(self):
         """Get the size of the validation dataset."""
