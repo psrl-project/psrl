@@ -83,6 +83,8 @@ class RewardLoopWorker:
         )
         self.max_concurrency = worker_cfg.max_concurrency_per_worker
         self.queue_size = worker_cfg.queue_size_per_worker
+        if self.queue_size < 1:
+            raise ValueError("Reward worker queue size must be positive.")
 
         self.reward_manager_client: RewardManagerClient | None = None
         self.pending_reward_queue = deque()
@@ -117,9 +119,12 @@ class RewardLoopWorker:
     async def add_reward_requests(self, requests: list[TensorDict]):
         if any(bool(tu.get(request, "validate", False)) != self.is_validate for request in requests):
             raise ValueError("Reward request does not belong to this worker's pool.")
-        while len(self.pending_reward_queue) + len(requests) > self.queue_size and not self.stop_busy_loop_task:
-            await asyncio.sleep(0.001)
         for request in requests:
+            # One dispatch batch may exceed the capacity of this worker.
+            while len(self.pending_reward_queue) >= self.queue_size and not self.stop_busy_loop_task:
+                await asyncio.sleep(0.001)
+            if self.stop_busy_loop_task:
+                return
             self.pending_reward_queue.append(request)
 
     def start_busy_loop(self):
@@ -131,10 +136,14 @@ class RewardLoopWorker:
         self.busy_loop_task.add_done_callback(lambda f: f.result())
 
     async def stop_busy_loop(self):
-        if not self.busy_loop_task or self.busy_loop_task.done():
-            return
         self.stop_busy_loop_task = True
-        await asyncio.gather(self.busy_loop_task)
+        self.pending_reward_queue.clear()
+        active = tuple(self.reward_tasks)
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        if self.busy_loop_task is not None:
+            await self.busy_loop_task
         if self.monitor_task is not None:
             self.monitor_task.cancel()
             await asyncio.gather(self.monitor_task, return_exceptions=True)
@@ -161,23 +170,21 @@ class RewardLoopWorker:
                 await asyncio.sleep(0)
                 continue
 
+            await self._semaphore.acquire()
+            if self.stop_busy_loop_task:
+                self._semaphore.release()
+                break
             request: TensorDict = self.pending_reward_queue.popleft()
             request_keys = tu.get(request, "request_keys")[0]
             if any(str(key) in self.aborted_keys for key in request_keys):
+                self._semaphore.release()
                 continue
 
-            await self._semaphore.acquire()
-            task = asyncio.create_task(self._run_reward_loop_with_release(request))
+            task = asyncio.create_task(self._run_reward_loop(request))
             task.add_done_callback(self._create_task_done_callback(task, request_keys))
             self.reward_tasks.add(task)
             for key in request_keys:
                 self.request_key_to_task[str(key)] = task
-
-    async def _run_reward_loop_with_release(self, request: TensorDict):
-        try:
-            await self._run_reward_loop(request)
-        finally:
-            self._semaphore.release()
 
     def _create_task_done_callback(self, task: asyncio.Task, request_keys: list[str]):
         def task_done_callback(future):
@@ -189,9 +196,12 @@ class RewardLoopWorker:
                 tb_str = "".join(traceback.format_exception(type(e), e, e.__traceback__))
                 psrl_logger.error(f"Reward task failed. Task={task!r}, error={e!r}.\nTraceback:\n{tb_str}")
             finally:
+                # Cancellation can happen before the task enters its coroutine.
+                self._semaphore.release()
                 self.reward_tasks.discard(task)
                 for key in request_keys:
-                    self.request_key_to_task.pop(str(key), None)
+                    if self.request_key_to_task.get(str(key)) is task:
+                        self.request_key_to_task.pop(str(key), None)
 
         return task_done_callback
 
@@ -205,19 +215,24 @@ class RewardLoopWorker:
         is_validate = tu.get(request, "validate", False)
         attempt_id = tu.get(request, "attempt_id")[0]
 
+        sandbox = tu.get(request, "reward_sandbox", [None])[0]
         try:
-            reward_data = await asyncio.get_event_loop().run_in_executor(None, self.pre_process, request)
-            response_len = reward_data["responses"].shape[-1]
-            if response_len == 0:
-                psrl_logger.error(
-                    "reward_worker: response_len=0 for uid=%s keys=%s, prompts_shape=%s, responses_shape=%s",
-                    uid,
-                    request_keys,
-                    reward_data["prompts"].shape,
-                    reward_data["responses"].shape,
-                )
+            try:
+                reward_data = await asyncio.get_event_loop().run_in_executor(None, self.pre_process, request)
+                response_len = reward_data["responses"].shape[-1]
+                if response_len == 0:
+                    psrl_logger.error(
+                        "reward_worker: response_len=0 for uid=%s keys=%s, prompts_shape=%s, responses_shape=%s",
+                        uid,
+                        request_keys,
+                        reward_data["prompts"].shape,
+                        reward_data["responses"].shape,
+                    )
 
-            result = await self._compute_score(reward_data)
+                result = await self._compute_score(reward_data)
+            finally:
+                if sandbox is not None:
+                    await sandbox.terminate()
             self.completed += 1
         except asyncio.CancelledError:
             raise
@@ -234,6 +249,7 @@ class RewardLoopWorker:
             "result": result,
             "error": error,
             "response_len": response_len,
+            "trajectory_lengths": tu.get(request, "trajectory_lengths", [None])[0],
             "worker_id": self.worker_id,
         }
 

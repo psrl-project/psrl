@@ -26,6 +26,9 @@ def ensure_reward_attention_mask(inputs: TensorDict) -> TensorDict:
 
 def attach_reward_trajectories(inputs: TensorDict, outputs: list) -> None:
     """Carry every training trajectory to the reward worker before TransferQueue publication."""
+    if len(outputs) > 1:
+        # Scalar grading shares a score, but its position depends on each trajectory's length.
+        tu.assign_non_tensor_stack(inputs, "trajectory_lengths", [[len(output.response_ids) for output in outputs]])
     specs = normalize_reward_model_dicts(tu.get(inputs, "reward_model_dicts")[0])
     if not any(spec.get("reward_loop_type") == "opd" for spec in specs):
         return

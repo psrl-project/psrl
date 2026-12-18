@@ -13,6 +13,8 @@ from verl.trainer.distillation.losses import get_distillation_loss_settings
 from verl.utils import tensordict_utils as tu
 from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 
+from psrl.sandbox.handle import SandboxHandle
+from psrl.sandbox.types import SandboxSessionLost, SandboxStatus
 from psrl.trainer.distillation.data import validate_teacher_targets
 from psrl.utils.logger import (
     DualOutputHandler,
@@ -82,6 +84,7 @@ class RewardLoopManager(CommandExtension):
         self.reward_loop_workers = reward_loop_workers
         self.dispatch_idx = 0
         self.attempt_counter = 0
+        self._sandboxes: dict[Any, tuple[int, SandboxHandle]] = {}
         self.dispatch_queue: asyncio.Queue = asyncio.Queue()
 
         self.ps_manager_handle = ps_manager_handle
@@ -111,19 +114,29 @@ class RewardLoopManager(CommandExtension):
 
     async def stop_busy_loop(self):
         """Stop and await reward request processing tasks."""
-        if (
-            (not self.command_loop_task or self.command_loop_task.done())
-            and (not self.collect_task or self.collect_task.done())
-            and (not self.dispatch_task or self.dispatch_task.done())
-        ):
-            return
-
         self.stop_command_loop_task = True
         self.stop_collect_task = True
         self.stop_dispatch_task = True
         tasks = [task for task in (self.command_loop_task, self.collect_task, self.dispatch_task) if task is not None]
-        await asyncio.gather(*tasks)
-        await asyncio.gather(*[worker.stop_busy_loop.remote() for worker in self.reward_loop_workers])
+        try:
+            if tasks:
+                # A dispatcher may be waiting for a slot on a full worker queue.
+                await asyncio.gather(*tasks, *(worker.stop_busy_loop.remote() for worker in self.reward_loop_workers))
+        finally:
+            await self._release_sandboxes(list(self._sandboxes))
+
+    async def _release_sandboxes(self, uids) -> None:
+        """Reclaim queued and running verifier environments on abort or shutdown."""
+        handles = [self._sandboxes.pop(uid)[1] for uid in uids if uid in self._sandboxes]
+        await self._terminate_handles(handles)
+
+    @staticmethod
+    async def _terminate_handles(handles: list[SandboxHandle]) -> None:
+        if handles:
+            results = await asyncio.gather(*(handle.terminate() for handle in handles), return_exceptions=True)
+            for handle, result in zip(handles, results, strict=True):
+                if isinstance(result, BaseException):
+                    psrl_logger.error("Failed to terminate sandbox %r. Error %r.", handle.sandbox_id, result)
 
     async def _command_event_handler(self):
         """Process reward manager commands until shutdown."""
@@ -200,6 +213,7 @@ class RewardLoopManager(CommandExtension):
                                 aborted_count += 1
                             self.request_key_to_reward[key] = None
 
+                    await self._release_sandboxes(abort_request_uids)
                     if worker_to_abort_keys:
                         await asyncio.gather(
                             *[
@@ -225,7 +239,7 @@ class RewardLoopManager(CommandExtension):
                 else:
                     raise ValueError(f"Unknown command type: {command_type}")
 
-                psrl_logger.debug(f"Completing command={command_id!r} with result={result!r}.")
+                self._complete_command(command_id, result)
 
             await asyncio.sleep(0)
         psrl_logger.info("Command event handler of reward manager has finished.")
@@ -365,22 +379,51 @@ class RewardLoopManager(CommandExtension):
         requests_by_worker: dict[int, list[TensorDict]] = {}
         worker_num = len(self.reward_loop_workers)
         for request in requests:
+            request_keys = tu.get(request, "request_keys")[0]
+            attempt = tu.get(request, "attempt_id")[0]
+            if self.request_key_to_attempt.get(request_keys[0]) != attempt:
+                continue
             worker_index = self.dispatch_idx % worker_num
             self.dispatch_idx += 1
             requests_by_worker.setdefault(worker_index, []).append(request)
-            request_keys = tu.get(request, "request_keys")[0]
             for key in request_keys:
                 self.request_key_to_worker[key] = worker_index
 
-        tasks = []
-        for worker_index, worker_requests in requests_by_worker.items():
-            tasks.append(self.reward_loop_workers[worker_index].add_reward_requests.remote(worker_requests))
-        await asyncio.gather(*tasks)
+        await asyncio.gather(*(self._submit_to_worker(index, batch) for index, batch in requests_by_worker.items()))
+
+    async def _submit_to_worker(self, index: int, batch: list[TensorDict]) -> None:
+        """Complete accepted requests with an error if the worker rejects the dispatch."""
+        try:
+            await self.reward_loop_workers[index].add_reward_requests.remote(batch)
+        except Exception as error:
+            for request in batch:
+                uid = tu.get(request, "uid")[0]
+                attempt = tu.get(request, "attempt_id")[0]
+                active = self._sandboxes.get(uid)
+                if active is not None and active[0] == attempt:
+                    await self._release_sandboxes([uid])
+                await self.put_reward_result(
+                    {
+                        "uid": uid,
+                        "request_keys": tu.get(request, "request_keys")[0],
+                        "attempt_id": attempt,
+                        "is_validate": self.is_validate,
+                        "worker_id": index,
+                        "response_len": 1,
+                        "error": f"Reward dispatch failed. Error {error!r}.",
+                    }
+                )
 
     async def put_reward_result(self, result: dict):
         if bool(result["is_validate"]) != self.is_validate:
             raise ValueError("Reward result does not belong to this manager's worker pool.")
-        await self.result_queue.put(result)
+        uid = result["uid"]
+        active = self._sandboxes.get(uid)
+        if active is not None and active[0] == result["attempt_id"]:
+            # The worker terminates before publishing. A late result must leave a retry intact.
+            self._sandboxes.pop(uid)
+        if not self.stop_collect_task:
+            await self.result_queue.put(result)
 
     async def _collect_results(self):
         while not self.stop_collect_task:
@@ -436,15 +479,22 @@ class RewardLoopManager(CommandExtension):
                 reward = {"reward_error": result["error"]}
             if reward is not None:
                 reward["response_len"] = result["response_len"]
-            await self._set_reward_for_request_keys(result["request_keys"], reward)
+            await self._set_reward_for_request_keys(result["request_keys"], reward, result.get("trajectory_lengths"))
 
-    async def _set_reward_for_request_keys(self, request_keys: list[str], reward: dict[str, Any] | None):
+    async def _set_reward_for_request_keys(
+        self, request_keys: list[str], reward: dict[str, Any] | None, trajectory_lengths: list[int] | None = None
+    ):
+        if trajectory_lengths is not None and len(trajectory_lengths) != len(request_keys):
+            reward = {"reward_error": "Trajectory lengths do not match request_keys."}
+            trajectory_lengths = None
         teacher_outputs = reward.get("teacher_outputs") if reward else None
         if teacher_outputs is not None and set(teacher_outputs) != set(request_keys):
             reward = {"reward_error": "Teacher outputs do not match request_keys."}
             teacher_outputs = None
-        for request_key in request_keys:
+        for index, request_key in enumerate(request_keys):
             per_key_reward = reward.copy() if reward is not None else None
+            if trajectory_lengths is not None and per_key_reward is not None:
+                per_key_reward["response_len"] = trajectory_lengths[index]
             if teacher_outputs is not None:
                 per_key_reward.pop("teacher_outputs")
                 teacher = teacher_outputs[request_key].copy()
@@ -474,10 +524,20 @@ class RewardLoopManager(CommandExtension):
             raise ValueError("Reward request does not belong to this manager's worker pool.")
         request_ids = tu.get(reward_inputs, "uid")
         n_trajectories = tu.get(reward_inputs, "n_trajectory")
+        sandboxes = tu.get(reward_inputs, "reward_sandbox", None)
+        if sandboxes is not None:
+            if len(request_ids) != 1 or not isinstance(sandboxes[0], SandboxHandle):
+                raise ValueError("A sandbox reward must contain exactly one request and a sandbox handle.")
+            if self.stop_dispatch_task:
+                return None
+            handle = sandboxes[0]
+            if await handle.status() is not SandboxStatus.RUNNING:
+                raise SandboxSessionLost("Cannot queue an inactive sandbox.", sandbox_id=handle.sandbox_id)
 
         rollout_n = self.val_rollout_n if is_validate else self.rollout_n
         request_keys = []
         dispatch_items: list[TensorDict] = []
+        replaced = None
 
         with log_dual_events(
             f"Compute reward for requests {request_ids}",
@@ -490,6 +550,8 @@ class RewardLoopManager(CommandExtension):
                 PSRL_RequestStatus.REWARD_RUNNING,
                 is_validate=is_validate,
             )
+            if sandboxes is not None and self.stop_dispatch_task:
+                return None
             if not isinstance(update_status_success, list):
                 update_status_success = [update_status_success]
 
@@ -506,6 +568,15 @@ class RewardLoopManager(CommandExtension):
                     current_request_keys = [str(request_id)]
                 request_keys.extend(current_request_keys)
 
+                # A retry can produce a different set of TITO forks, even for the same uid.
+                previous = self.request_id_to_request_keys.get(request_id, [])
+                for key in set(previous).difference(current_request_keys):
+                    self.request_key_to_attempt.pop(key, None)
+                    self.request_key_to_worker.pop(key, None)
+                    self.request_key_to_reward.pop(key, None)
+                    waiter = self.request_key_to_future.pop(key, None)
+                    if waiter is not None and not waiter.done():
+                        waiter.set_result(None)
                 self.request_id_to_n_trajectory[request_id] = n_trajectory
                 self.request_id_to_request_keys[request_id] = current_request_keys
                 if self.reward_normalization == "batch":
@@ -517,6 +588,7 @@ class RewardLoopManager(CommandExtension):
                 attempt_id = self._next_attempt_id()
                 for request_key in current_request_keys:
                     if status_ok:
+                        self.request_key_to_reward.pop(request_key, None)
                         existing_fut = self.request_key_to_future.get(request_key)
                         if existing_fut is None or existing_fut.done():
                             fut = asyncio.get_running_loop().create_future()
@@ -536,7 +608,14 @@ class RewardLoopManager(CommandExtension):
                 if status_ok:
                     tu.assign_non_tensor_stack(reward_input, "request_keys", [current_request_keys])
                     tu.assign_non_tensor_stack(reward_input, "attempt_id", [attempt_id])
+                    if sandboxes is not None:
+                        # Install the new attempt before awaiting any I/O on the old sandbox.
+                        replaced = self._sandboxes.get(request_id)
+                        self._sandboxes[request_id] = (attempt_id, sandboxes[0])
                     dispatch_items.append(reward_input)
+
+            if replaced is not None:
+                await self._terminate_handles([replaced[1]])
 
             if dispatch_items:
                 if self.config.reward.launch_reward_fn_async:
@@ -546,7 +625,7 @@ class RewardLoopManager(CommandExtension):
                     await self._dispatch_reward_requests(dispatch_items)
 
             if self.config.reward.launch_reward_fn_async:
-                return None
+                return {"accepted": bool(dispatch_items)} if sandboxes is not None else None
 
             # NOTE(linsh): Synchronous reward computation supports only one request.
             sync_keys = tu.get(dispatch_items[0], "request_keys")[0] if dispatch_items else request_keys
