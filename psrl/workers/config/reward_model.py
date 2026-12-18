@@ -144,6 +144,7 @@ class RewardLoopWorkerConfig(BaseConfig):
     """Configuration for the reward loop worker pool."""
 
     num_workers: int = 8
+    worker_python: str | None = None
     max_concurrency_per_worker: int = 256
     queue_size_per_worker: int = 4096
     placement: str = "reward_service_ip"

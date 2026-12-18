@@ -1,0 +1,7 @@
+reward_loop:
+  source: register
+  name: harbor
+reward_loop_type: harbor
+reward_fn:
+  - path: null
+    name: default

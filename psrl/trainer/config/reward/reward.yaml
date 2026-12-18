@@ -18,6 +18,8 @@ reward_normalization: null
 # Training reward worker pool.
 reward_loop_worker:
   num_workers: 8
+  # Use the Ray job's Python interpreter when unset.
+  worker_python: null
   max_concurrency_per_worker: 256
   queue_size_per_worker: 4096
   placement: reward_service_ip
@@ -29,6 +31,7 @@ reward_loop_worker:
 # Validation owns separate workers, submission capacity, and result queues.
 validation_reward_loop_worker:
   num_workers: 2
+  worker_python: null
   max_concurrency_per_worker: 256
   queue_size_per_worker: 4096
   placement: reward_service_ip

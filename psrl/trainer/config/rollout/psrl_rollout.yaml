@@ -111,6 +111,9 @@ agent:
   # Number of agent loop workers.
   num_workers: 1
 
+  # Use the Ray job's Python interpreter when unset.
+  worker_python: null
+
   # Node IPs allowed to host agent loop workers. Empty uses every alive node.
   node_ips: []
 

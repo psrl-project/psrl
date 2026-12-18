@@ -84,6 +84,7 @@ class MultiTurnConfig(_VeRLMultiTurnConfig):
 class AgentLoopConfig(_VeRLAgentLoopConfig):
     """Configure PSRL agent loops."""
 
+    worker_python: str | None = None
     route_strategy: str = "round_robin"
     trajectory_timeout: float | None = None
     env: EnvironmentConfig = field(default_factory=EnvironmentConfig)

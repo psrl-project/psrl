@@ -1,0 +1,8 @@
+- name: harbor_agent
+  _target_: psrl.workers.agent_loop.loops.harbor_agent_loop.HarborAgentLoop
+  runtime:
+    # Use this budget when the task omits the agent timeout.
+    default_agent_timeout_s: 900
+    # Reserve time for the reward queue and sandbox teardown.
+    sandbox_grace_s: 600
+    max_tokens_per_turn: 4096

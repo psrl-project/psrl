@@ -1,0 +1,117 @@
+defaults:
+  - ppo_trainer
+  - /reward/loops@reward.reward_loops.harbor: harbor
+  - _self_
+
+harbor:
+  # Both workers must see the same read-only task tree.
+  task_root: ${oc.env:HARBOR_TASK_ROOT}
+
+algorithm:
+  adv_estimator: grpo
+  use_kl_in_reward: false
+
+data:
+  train_files: ${oc.env:TRAIN_FILE}
+  val_files: ${oc.env:VAL_FILE}
+  prompt_key: prompt
+  return_raw_chat: true
+  train_batch_size: 4
+  max_prompt_length: 4096
+  max_response_length: 12288
+  reward_model_dicts:
+    - reward_fn_key: data_source
+      reward_loop_type: harbor
+      reward_fn: default
+      reward_model_name: null
+      reward_coef: 1.0
+
+train_actor_rollout_ref:
+  model:
+    path: ${oc.env:HF_MODEL_PATH}
+  actor:
+    strategy: fsdp2
+    optim:
+      lr: 1.0e-6
+    rollout_n: ${psrl.rollout_n}
+    ppo_mini_batch_size: ${data.train_batch_size}
+    ppo_micro_batch_size_per_gpu: 1
+    use_dynamic_bsz: true
+    ppo_max_token_len_per_gpu: ${gen_actor_rollout_ref.rollout.max_model_len}
+    use_kl_loss: false
+    fsdp_config:
+      optimizer_offload: true
+  rollout:
+    tensor_model_parallel_size: 1
+    max_model_len: ${gen_actor_rollout_ref.rollout.max_model_len}
+    max_num_batched_tokens: ${gen_actor_rollout_ref.rollout.max_model_len}
+    log_prob_use_dynamic_bsz: true
+    log_prob_micro_batch_size_per_gpu: 1
+    log_prob_max_token_len_per_gpu: ${gen_actor_rollout_ref.rollout.max_model_len}
+    val_kwargs:
+      n: 1
+
+gen_actor_rollout_ref:
+  rollout:
+    tensor_model_parallel_size: 1
+    max_model_len: 16384
+    max_num_batched_tokens: ${gen_actor_rollout_ref.rollout.max_model_len}
+    gpu_memory_utilization: 0.8
+    multi_turn:
+      enable: true
+      max_turns: 64
+    agent:
+      default_agent_loop: harbor_agent
+      agent_loop_config_path: ${oc.env:PSRL_PATH}/examples/harbor/config/harbor_agent_config.yaml
+      worker_python: ${oc.env:HARBOR_WORKER_PYTHON}
+      traj_reward_mode: traj
+      num_workers: 1
+      retry_limit: 2
+
+psrl:
+  ps_mode: nixl_cpu
+  ps_manager_ip: ${oc.env:LOCAL_IP}
+  rollout_n: 2
+  staleness_buffer_entries: ${data.train_batch_size}
+  agentic_rl:
+    batch_agg_mode: request
+  rollout_gateway:
+    trajectory_id_strategy: auto
+  log_prob:
+    enable_rollout_engine_log_prob: true
+  deployment:
+    total_nnodes: 1
+    train_nnodes: 1
+    train_ngpus_per_node: 1
+    n_rollout_instances: 1
+    rollout_ngpus_per_node_per_instance: 1
+  colocate_validate_and_train: false
+  fuse_rollout_with_validate: true
+  logging_path: ${oc.env:OUTPUT_DIR}/psrl_logs
+
+reward:
+  launch_reward_fn_async: true
+  active_loops: [harbor]
+  reward_loops:
+    harbor:
+      reward_kwargs:
+        task_root: ${harbor.task_root}
+  reward_loop_worker:
+    worker_python: ${oc.env:HARBOR_WORKER_PYTHON}
+    num_workers: 1
+    max_concurrency_per_worker: 8
+  validation_reward_loop_worker:
+    worker_python: ${oc.env:HARBOR_WORKER_PYTHON}
+    num_workers: 1
+    max_concurrency_per_worker: 8
+
+trainer:
+  project_name: psrl_harbor
+  experiment_name: harbor_grpo
+  logger: [console, wandb]
+  default_local_dir: ${oc.env:OUTPUT_DIR}/checkpoints
+  n_gpus_per_node: 2
+  nnodes: 1
+  val_before_train: false
+  test_freq: -1
+  save_freq: -1
