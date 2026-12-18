@@ -409,6 +409,49 @@ def test_abort_all_is_deduplicated_per_replica(config):
     asyncio.run(scenario())
 
 
+async def test_shutdown_drains_pull_notifications_without_starting_new_work(config):
+    coordinator = await _make(config)
+    model = coordinator.models[ROLLOUT_SCOPE]
+    server = await _add(coordinator, ROLLOUT_SCOPE, "pulling")
+    await _add(coordinator, ROLLOUT_SCOPE, "idle", rank=1)
+    release = asyncio.Event()
+
+    async def pull(version):
+        await release.wait()
+        return version
+
+    async def report(replica, version):
+        await _call(
+            coordinator,
+            ROLLOUT_SCOPE,
+            "set_rollout_instance_model_version",
+            rollout_instance_id=(replica, 0),
+            version_tag=version,
+        )
+
+    server.pull_model_for_sync.remote.side_effect = pull
+    await _call(coordinator, ROLLOUT_SCOPE, "set_ps_model_version", 1)
+    await _call(coordinator, ROLLOUT_SCOPE, "sync_with_ps", [("pulling", 0)])
+    shutdown = asyncio.create_task(coordinator.stop_busy_loop())
+    try:
+        await asyncio.wait_for(model.closing.wait(), timeout=1)
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await _call(coordinator, ROLLOUT_SCOPE, "sync_with_ps", [("idle", 0)])
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await report("idle", 1)
+        await report("pulling", 1)
+        assert model.versions["pulling", 0] == 1, "A final pull must be able to report its version."
+        assert not shutdown.done(), "Version notification alone cannot release the replica."
+    finally:
+        release.set()
+        await asyncio.wait_for(shutdown, timeout=1)
+
+    server.resume_after_sync.remote.assert_awaited_once_with()
+    await report("pulling", 1)
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await report("pulling", 2)
+
+
 def test_parameter_server_version_notification_accepts_named_arguments(config):
     async def scenario():
         coordinator = await _make(config)

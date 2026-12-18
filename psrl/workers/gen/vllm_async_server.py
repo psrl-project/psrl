@@ -1734,6 +1734,8 @@ class PSRL_vLLMReplica(vLLMReplica):
 
             # AGENT(VERL): PSRL-specific environment variables.
             env_vars = {
+                # Engine subprocesses must find the port scanner in this job's cluster.
+                "RAY_ADDRESS": ray.get_runtime_context().gcs_address,
                 "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
                 "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
                 # Disaggregated weight synchronization requires disabling NCCL cuMem.
