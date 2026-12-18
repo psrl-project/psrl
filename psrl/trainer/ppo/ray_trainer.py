@@ -563,15 +563,17 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
 
         psrl_logger.info(f"Total training steps: {self.total_training_steps}")
 
-        # Set the total training steps in the config
-        # AGENT(VERL): this logic is mapped to `_create_dataloader` in `verl/trainer/ppo/ray_trainer.py`
+        # Workers initialize their LR schedules even when evaluation consumes no training steps.
+        schedule_steps = self.total_training_steps
+        if self.config.trainer.get("val_only", False):
+            schedule_steps = self.config.trainer.get("total_training_steps") or 1
         try:
             OmegaConf.set_struct(self.config, True)
             with open_dict(self.config):
                 if OmegaConf.select(self.config, "train_actor_rollout_ref.actor.optim"):
-                    self.config.train_actor_rollout_ref.actor.optim.total_training_steps = self.total_training_steps
+                    self.config.train_actor_rollout_ref.actor.optim.total_training_steps = schedule_steps
                 if OmegaConf.select(self.config, "critic.optim"):
-                    self.config.critic.optim.total_training_steps = self.total_training_steps
+                    self.config.critic.optim.total_training_steps = schedule_steps
         except Exception as e:
             psrl_logger.warning(f"Could not set total_training_steps in config. Structure missing? Error: {e}")
 
@@ -2569,6 +2571,9 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
                 del_local_after_load=self.config.trainer.del_local_ckpt_after_load,
             )
 
+        if self.config.trainer.get("val_only", False):
+            return
+
         # load dataloader
         dataloader_local_path = os.path.join(global_step_folder, "data.pt")
         if os.path.exists(dataloader_local_path):
@@ -3197,7 +3202,8 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         # AGENT(VERL): ignore checkpoint manager in PSRL
 
         # AGENT(VERL): earlier check in PSRL
-        if self.global_steps >= self.total_training_steps:
+        val_only = self.config.trainer.get("val_only", False)
+        if not val_only and self.global_steps >= self.total_training_steps:
             psrl_logger.warning(
                 f"Global steps {self.global_steps} >= total training steps {self.total_training_steps}, "
                 "skipping training."
@@ -3254,12 +3260,12 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         # AGENT(VERL): continue verl's fit logics
 
         # perform validation before training
-        if self.config.trainer.get("val_before_train", True):
+        if val_only or self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             psrl_logger.info(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 self._shutdown_dump_executor()
                 return
 
