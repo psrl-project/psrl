@@ -1,6 +1,5 @@
 import asyncio
 import threading
-from contextlib import asynccontextmanager
 from unittest.mock import Mock
 
 import pytest
@@ -59,15 +58,12 @@ async def test_first_action_waits_for_both_inference_and_sandbox(order):
     handle = Mock(spec=SandboxHandle, sandbox_id="one")
     handle.exec.return_value = ExecResult(0, "done")
 
-    @asynccontextmanager
-    async def open_sandbox(spec):
+    async def create_sandbox(spec):
         actions.append("open")
         if order == "inference_first":
             await query_started.wait()
-        try:
-            yield handle
-        finally:
-            actions.append("release")
+        handle.terminate.side_effect = lambda: actions.append("release")
+        return handle
 
     def query():
         actions.append("query")
@@ -86,7 +82,7 @@ async def test_first_action_waits_for_both_inference_and_sandbox(order):
         actions.append("action")
         return episode.env.attach.call_args.args[0].exec("pwd").stdout
 
-    agent.open_sandbox = open_sandbox
+    agent.create_sandbox = create_sandbox
     episode = Mock(infer_first_action=Mock(side_effect=query), run=Mock(side_effect=run))
     episode.env.attach.side_effect = attach
     pending = asyncio.create_task(agent._run_in_sandbox(episode, Mock()))
@@ -123,8 +119,7 @@ async def test_overlap_failure_never_executes_a_late_action(failure):
     released = Mock()
     handle = Mock(spec=SandboxHandle, sandbox_id="one")
 
-    @asynccontextmanager
-    async def open_sandbox(spec):
+    async def create_sandbox(spec):
         await query_started.wait()
         if failure == "admission":
             raise SandboxCapacityError("No capacity.")
@@ -134,10 +129,8 @@ async def test_overlap_failure_never_executes_a_late_action(failure):
                 await asyncio.Event().wait()
             finally:
                 admission_cancelled.set()
-        try:
-            yield handle
-        finally:
-            released()
+        handle.terminate.side_effect = lambda: released()
+        return handle
 
     def query():
         worker.call_soon_threadsafe(query_started.set)
@@ -148,7 +141,7 @@ async def test_overlap_failure_never_executes_a_late_action(failure):
         finally:
             worker.call_soon_threadsafe(query_done.set)
 
-    agent.open_sandbox = open_sandbox
+    agent.create_sandbox = create_sandbox
     episode = Mock(infer_first_action=Mock(side_effect=query))
     episode.env.attach.side_effect = lambda sandbox: worker.call_soon_threadsafe(shell_ready.set)
     pending = asyncio.create_task(agent._run_in_sandbox(episode, Mock()))

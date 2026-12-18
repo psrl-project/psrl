@@ -81,7 +81,7 @@ class MLGymAgentLoop(SessionAgentLoop):
         rollout = context.config.gen_actor_rollout_ref.rollout
         if not getattr(rollout.multi_turn, "enable", False):
             raise ValueError("The MLGym agent loop requires rollout.multi_turn.enable=True.")
-        self.open_sandbox = build_sandbox_factory(rollout.agent.sandbox)
+        self.create_sandbox = build_sandbox_factory(rollout.agent.sandbox)
         self.overlap_sandbox_startup = rollout.agent.overlap_sandbox_startup
 
     async def _run_in_sandbox(self, episode: MLGymEpisode, spec: SandboxSpec) -> dict:
@@ -89,11 +89,15 @@ class MLGymAgentLoop(SessionAgentLoop):
         loop = asyncio.get_running_loop()
 
         async def execute(first_action: asyncio.Future[None] | None = None) -> dict:
-            async with self.open_sandbox(spec) as handle, SyncSandboxHandle(handle) as sandbox:
-                await loop.run_in_executor(_RUNNER_THREAD_POOL, episode.env.attach, sandbox)
-                if first_action is not None:
-                    await first_action
-                return await loop.run_in_executor(_RUNNER_THREAD_POOL, episode.run)
+            handle = await self.create_sandbox(spec)
+            try:
+                async with SyncSandboxHandle(handle) as sandbox:
+                    await loop.run_in_executor(_RUNNER_THREAD_POOL, episode.env.attach, sandbox)
+                    if first_action is not None:
+                        await first_action
+                    return await loop.run_in_executor(_RUNNER_THREAD_POOL, episode.run)
+            finally:
+                await handle.terminate()
 
         if not self.overlap_sandbox_startup:
             return await execute()

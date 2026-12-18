@@ -4,7 +4,6 @@ Test configured agent construction and fatal initialization failures.
 
 import asyncio
 import sys
-from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -141,14 +140,11 @@ class RecordingAdapter(SandboxHandle):
     released: list[SandboxHandle] = []
 
     @classmethod
-    @asynccontextmanager
-    async def open(cls, spec, *, pool):
+    async def create(cls, spec, *, pool):
         session = Mock(spec=SandboxHandle, sandbox_id=f"{pool}/{spec.episode_id}")
         session.exec.return_value = ExecResult(exit_code=0, stdout=spec.episode_id)
-        try:
-            yield session
-        finally:
-            cls.released.append(session)
+        session.terminate.side_effect = lambda: cls.released.append(session)
+        return session
 
 
 @pytest.mark.asyncio

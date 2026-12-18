@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator, Mapping
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 
 from psrl.sandbox.handle import SandboxHandle
 from psrl.sandbox.types import (
     ExecResult,
+    SandboxBusyError,
     SandboxCapabilityError,
     SandboxCapacityError,
     SandboxCommandTimeout,
@@ -23,7 +24,6 @@ from psrl.sandbox.types import (
 
 try:
     import p3b
-    from p3b import open_sandbox
 except ModuleNotFoundError as exc:
     if exc.name != "p3b":
         raise
@@ -42,6 +42,8 @@ def _translate_errors(sandbox_id: str = "") -> Iterator[None]:
     except p3b.SandboxCapabilityError as exc:
         raise SandboxCapabilityError(str(exc)) from exc
     except p3b.SandboxCapacityTimeout as exc:
+        if exc.retryable:
+            raise SandboxBusyError(str(exc)) from exc
         raise SandboxCapacityError(str(exc)) from exc
     except p3b.SandboxTransportError as exc:
         raise SandboxTransportError(str(exc)) from exc
@@ -72,23 +74,23 @@ def _translate_errors(sandbox_id: str = "") -> Iterator[None]:
 class P3bAdapter(SandboxHandle):
     """Translate operations for a single P3B handle."""
 
-    def __init__(self, handle: p3b.Sandbox) -> None:
+    def __init__(self, handle: p3b.SandboxHandle) -> None:
         self._handle = handle
 
     @classmethod
-    @asynccontextmanager
-    async def open(
+    async def create(
         cls,
         spec: SandboxSpec,
         *,
         endpoint: str,
         resource_class: str,
-    ) -> AsyncIterator[P3bAdapter]:
+    ) -> P3bAdapter:
         request = p3b.SandboxSpec(
             source=p3b.Source.image(spec.image),
-            resources=p3b.Resources(cpu_count=spec.cpu_count, memory_mb=spec.memory_mb),
+            resources=p3b.Resources(cpu_count=spec.cpu_count, memory_mb=spec.memory_mb, disk_mb=spec.disk_mb),
             mounts=tuple(p3b.Mount(m.source, m.target, read_only=m.read_only) for m in spec.mounts),
             env=spec.env,
+            workdir=spec.workdir,
             exec_mode=p3b.ExecMode.PERSISTENT if spec.persistent_shell else p3b.ExecMode.ONE_SHOT,
             lifetime_s=spec.lifetime_s,
             workflow_id=spec.episode_id,
@@ -97,8 +99,11 @@ class P3bAdapter(SandboxHandle):
             metadata=spec.metadata,
         )
         with _translate_errors():
-            async with open_sandbox(request, endpoint=endpoint) as handle:
-                yield cls(handle)
+            return cls(await p3b.SandboxHandle.create(request, endpoint=endpoint))
+
+    async def terminate(self) -> None:
+        with _translate_errors(self.sandbox_id):
+            await self._handle.terminate()
 
     @property
     def sandbox_id(self) -> str:

@@ -56,6 +56,8 @@ class SandboxSpec:
     mounts: tuple[Mount, ...] = ()
     env: Mapping[str, str] = field(default_factory=dict)
     metadata: Mapping[str, str] = field(default_factory=dict)
+    disk_mb: int | None = None
+    workdir: str | None = None
 
     def __post_init__(self) -> None:
         if not self.image.strip() or not self.episode_id.strip():
@@ -63,6 +65,8 @@ class SandboxSpec:
         limits = (self.cpu_count, self.memory_mb, self.lifetime_s)
         if any(not math.isfinite(value) or value <= 0 for value in limits):
             raise ValueError("Sandbox CPU count, memory and lifetime must be finite and positive.")
+        if self.disk_mb is not None and self.disk_mb <= 0:
+            raise ValueError("Sandbox disk space must be positive.")
 
 
 @dataclass(frozen=True)
@@ -85,6 +89,10 @@ class SandboxCapabilityError(SandboxError):
 
 class SandboxCapacityError(SandboxError):
     """The service could not allocate the requested resources."""
+
+
+class SandboxBusyError(SandboxCapacityError):
+    """A capable node has no free capacity. No sandbox was created."""
 
 
 class SandboxSetupError(SandboxError):

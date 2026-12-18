@@ -14,6 +14,7 @@ from verl.utils import tensordict_utils as tu
 from verl.utils.chat_template import apply_chat_template, initialize_system_prompt
 from verl.utils.tokenizer import build_multimodal_processor_inputs, normalize_token_ids
 
+from psrl.sandbox.handle import SandboxHandle
 from psrl.utils.common.http_io_thread import get_http_io_thread
 from psrl.utils.common.http_utils import (
     RequestAbortedByGatewayError,
@@ -204,6 +205,8 @@ class AgentLoopBase(ABC):
     async def compute_reward_score(
         self,
         outputs: TokenOutput | list[TokenOutput],
+        *,
+        reward_sandbox: SandboxHandle | None = None,
         **kwargs,
     ) -> TokenOutput | list[TokenOutput] | None:
         """Compute reward score for the generated response and merge it into the output.
@@ -213,7 +216,8 @@ class AgentLoopBase(ABC):
         output. If the request is aborted during reward computation, it returns ``None``.
 
         Args:
-            data (TokenOutput): The output data structure containing the generated response and associated metadata.
+            outputs (TokenOutput | list[TokenOutput]): Trajectories belonging to a single request.
+            reward_sandbox (SandboxHandle | None): Sandbox to transfer to the reward manager.
         Returns:
             TokenOutput | None: The output with reward score, or None if the request was aborted.
         """
@@ -246,8 +250,14 @@ class AgentLoopBase(ABC):
             },
         )
 
+        if reward_sandbox is not None:
+            # Only the reward RPC needs the live capability. Keep it out of trajectory dumps and training rows.
+            tu.assign_non_tensor_stack(reward_requests, "reward_sandbox", [reward_sandbox])
         attach_reward_trajectories(reward_requests, outputs)
         reward_result = await self.reward_manager.compute_score(reward_requests)
+        if reward_sandbox is not None and self.config.reward.launch_reward_fn_async:
+            if not reward_result or not reward_result["accepted"]:
+                return None
         if not self.config.reward.launch_reward_fn_async:
             if not reward_result:
                 return None
