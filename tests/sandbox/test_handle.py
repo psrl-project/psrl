@@ -94,4 +94,4 @@ async def test_sync_runner_uses_worker_loop_and_detaches_inflight_commands():
     with pytest.raises(RuntimeError, match="ended"):
         await asyncio.to_thread(sandbox.write_bytes, "late.py", b"")
     handle.write_bytes.assert_awaited_once()
-    assert not hasattr(handle, "release"), "The runner must only receive session operations."
+    handle.terminate.assert_not_awaited()

@@ -1,4 +1,4 @@
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from examples.airs_bench import scripted_episode
@@ -38,23 +38,17 @@ async def test_scripted_check_uses_selected_service_and_training_requirements(tm
     monkeypatch.setattr(scripted_episode, "DEFAULT_LOOP_CONFIG", recipe)
     session = Mock(spec=SandboxHandle)
     session.exec.return_value = ExecResult(0, '--- EVALUATION RESULT ---{"Accuracy": 0.3}')
-    specs = []
-    released = Mock()
-
-    async def create_sandbox(spec):
-        specs.append(spec)
-        session.terminate.side_effect = lambda: released()
-        return session
-
+    create_sandbox = AsyncMock(return_value=session)
     build = Mock(return_value=create_sandbox)
     monkeypatch.setattr(scripted_episode, "build_sandbox_factory", build)
     await scripted_episode._main_async("task", service)
 
-    assert build.call_args.args[0] == OmegaConf.load(service), "The scripted check must load the chosen service."
-    (spec,) = specs
+    build.assert_called_once_with(OmegaConf.load(service))
+    create_sandbox.assert_awaited_once()
+    (spec,) = create_sandbox.await_args.args
     assert (spec.cpu_count, spec.memory_mb) == (1.5, 2048), "The scripted check must use the training limits."
     assert session.exec.await_count == len(SCRIPTED_ACTIONS) + 3, (
         "Setup, actions, check and grading share one session."
     )
     session.write_bytes.assert_awaited_once()
-    released.assert_called_once_with()
+    session.terminate.assert_awaited_once_with()

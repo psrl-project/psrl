@@ -30,7 +30,7 @@ def test_build_sandbox_spec_mounts_prepared_task_data_read_only(tmp_path):
     task_dir = tmp_path / "airs_configs" / "data" / "t1"
     task_dir.mkdir(parents=True)
     (task_dir / "evaluate.py").touch()
-    config = build_runtime_config({"data_root": str(tmp_path)})
+    config = build_runtime_config({"data_root": str(tmp_path), "episode_timeout_s": 15.5})
     spec = build_sandbox_spec(
         config,
         dataset_data_path="airs_prepared/GraphRegressionZincMae",
@@ -46,19 +46,7 @@ def test_build_sandbox_spec_mounts_prepared_task_data_read_only(tmp_path):
     assert "airs_prepared" in spec.mounts[0].source, "The sandbox must mount the prepared data."
     assert spec.mounts[1].source == str(task_dir / "evaluate.py"), "The grader must come from the task directory."
     assert spec.metadata["psrl.airs_task_id"] == "t1", "Metadata must identify the task."
-
-
-@pytest.mark.cpu_test
-def test_build_sandbox_spec_scopes_the_handle_to_one_episode():
-    config = build_runtime_config({"episode_timeout_s": 15.5})
-    spec = build_sandbox_spec(
-        config,
-        dataset_data_path="airs_prepared/SomeTask",
-        task_id="SomeTask",
-        episode_id="ep-7",
-    )
-
-    assert spec.episode_id == "ep-7", "One attempt must identify one sandbox."
+    assert spec.episode_id == "ep-1", "One attempt must identify one sandbox."
     assert spec.persistent_shell, "Shell state must carry across commands."
     assert spec.lifetime_s == 16, "The sandbox lifetime must cover the entire episode."
 
