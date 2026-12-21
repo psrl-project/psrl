@@ -61,6 +61,17 @@ def service(monkeypatch):
     return create, allocate, sdk
 
 
+@pytest.fixture
+async def session(service, spec):
+    create, allocate, sdk = service
+    handle = allocate.return_value
+    handle.sandbox_id = "attempt"
+    adapter = await create(spec)
+    yield adapter, handle, sdk
+    await adapter.terminate()
+    handle.terminate.assert_awaited_once_with()
+
+
 def test_missing_sdk_is_only_required_for_selected_adapter(monkeypatch):
     # Hydra can resolve a cached module from its parent package before importing it.
     monkeypatch.delattr(backends, "p3b", raising=False)
@@ -121,39 +132,41 @@ async def test_concurrent_episodes_preserve_requests_and_terminate_independently
     assert spec.metadata["owner_id"] == "ignored", "Translation must leave the input specification unchanged."
 
 
-async def test_handle_translates_commands_files_and_status(service, spec):
-    create, allocate, sdk = service
-    handle = allocate.return_value
+async def test_handle_translates_commands_files_and_status(session):
+    adapter, handle, sdk = session
     handle.exec.return_value = sdk.ExecResult(17, "out", "err", truncated=True)
-    handle.read_bytes.return_value = b"payload"
-    handle.status.return_value = sdk.SandboxStatus.RUNNING
-    session = await create(spec)
-    result = await session.exec("run", cwd="work", env={"A": "1"}, timeout_s=10, silence_timeout_s=3)
+    result = await adapter.exec("run", cwd="work", env={"A": "1"}, timeout_s=10, silence_timeout_s=3)
     assert result == ExecResult(17, "out", "err", truncated=True), "Command failures must preserve all output."
     handle.exec.assert_awaited_once_with("run", cwd="work", env={"A": "1"}, timeout_s=10, silence_timeout_s=3)
-    await session.write_bytes("file", b"payload")
+
+    await adapter.write_bytes("file", b"payload")
     handle.write_bytes.assert_awaited_once_with("file", b"payload")
-    assert await session.read_bytes("file") == b"payload", "File transfers must preserve binary content."
-    assert await session.status() is SandboxStatus.RUNNING, "Status must use the PSRL enum."
-    await session.terminate()
-    handle.terminate.assert_awaited_once_with()
+    handle.read_bytes.side_effect = [b"payload", sdk.SandboxPathNotFound("Missing file.")]
+    assert await adapter.read_bytes("file") == b"payload", "File transfers must preserve binary content."
+    with pytest.raises(FileNotFoundError):
+        await adapter.read_bytes("missing")
+    handle.status.return_value = sdk.SandboxStatus.RUNNING
+    assert await adapter.status() is SandboxStatus.RUNNING, "Status must use the PSRL enum."
 
 
-@pytest.mark.parametrize("preserved", [True, False])
-async def test_only_recoverable_command_timeouts_reach_the_agent_as_timeouts(service, spec, preserved):
-    create, allocate, sdk = service
-    failure = sdk.SandboxCommandTimeout("Deadline exceeded.", sandbox_preserved=preserved)
-    allocate.return_value.sandbox_id = "attempt"
-    allocate.return_value.exec.side_effect = failure
-    with pytest.raises(SandboxCommandTimeout if preserved else SandboxSessionLost) as error:
-        session = await create(spec)
-        await session.exec("train")
-    assert isinstance(error.value, TimeoutError) == preserved, "A lost session must stop the episode."
-    if not preserved:
-        assert error.value.sandbox_id == "attempt", "A destructive timeout must identify the lost session."
-    assert error.value.__cause__ is failure, "The SDK error must remain available for diagnostics."
-    await session.terminate()
-    allocate.return_value.terminate.assert_awaited_once_with()
+@pytest.mark.parametrize(
+    ("failure", "options", "expected"),
+    [
+        ("SandboxCommandTimeout", {"sandbox_preserved": True}, SandboxCommandTimeout),
+        ("SandboxCommandTimeout", {"sandbox_preserved": False}, SandboxSessionLost),
+        ("SandboxTransportError", {}, SandboxTransportError),
+    ],
+)
+async def test_only_recoverable_command_timeouts_allow_continuation(session, failure, options, expected):
+    adapter, handle, sdk = session
+    handle.exec.side_effect = getattr(sdk, failure)("Deadline exceeded.", **options)
+    with pytest.raises(expected) as caught:
+        await adapter.exec("train", silence_timeout_s=1)
+    recoverable = expected is SandboxCommandTimeout
+    assert isinstance(caught.value, TimeoutError) == recoverable, "Only a preserved sandbox may continue."
+    if expected is SandboxSessionLost:
+        assert caught.value.sandbox_id == handle.sandbox_id, "A destructive timeout must identify the lost session."
+    assert caught.value.__cause__ is handle.exec.side_effect, "Preserve the SDK failure."
 
 
 @pytest.mark.parametrize(
@@ -168,13 +181,11 @@ async def test_only_recoverable_command_timeouts_reach_the_agent_as_timeouts(ser
         ("", None, SandboxExitReason.UNKNOWN, SandboxSessionLost),
     ],
 )
-async def test_lost_session_preserves_exit_details_and_releases_once(service, spec, label, code, reason, expected):
-    create, allocate, sdk = service
-    handle = allocate.return_value
-    handle.sandbox_id = "attempt"
+async def test_lost_session_preserves_exit_details(session, label, code, reason, expected):
+    adapter, handle, sdk = session
     failure = sdk.SandboxSessionLost(
         "Session lost.",
-        sandbox_id="attempt",
+        sandbox_id="service-id",
         exit_reason=label,
         exit_code=code,
         finished_at="2026-01-01T00:00:00Z",
@@ -182,8 +193,7 @@ async def test_lost_session_preserves_exit_details_and_releases_once(service, sp
     )
     handle.exec.side_effect = failure
     with pytest.raises(SandboxSessionLost) as caught:
-        session = await create(spec)
-        async with SyncSandboxHandle(session) as sandbox:
+        async with SyncSandboxHandle(adapter) as sandbox:
             await asyncio.to_thread(sandbox.exec, "train")
     error = caught.value
     assert type(error) is expected, "Only a confirmed memory failure should be classified as OOM."
@@ -193,81 +203,36 @@ async def test_lost_session_preserves_exit_details_and_releases_once(service, sp
     assert error.finished_at == failure.finished_at, "Keep the runtime timestamp."
     assert error.state_error == failure.state_error, "Keep the runtime evidence."
     assert error.__cause__ is failure, "The original service exception must remain available."
-    await session.terminate()
-    handle.terminate.assert_awaited_once_with()
 
 
-async def test_direct_oom_uses_the_handle_id_without_inventing_an_exit_code(service, spec):
-    create, allocate, sdk = service
-    handle = allocate.return_value
-    handle.sandbox_id = "attempt"
+async def test_direct_oom_uses_the_handle_id_without_inventing_an_exit_code(session):
+    adapter, handle, sdk = session
     handle.read_bytes.side_effect = sdk.SandboxOomError("Out of memory.")
     with pytest.raises(SandboxOomError) as caught:
-        session = await create(spec)
-        await session.read_bytes("result")
-    assert caught.value.sandbox_id == "attempt", "The SDK handle identifies the failed sandbox."
+        await adapter.read_bytes("result")
+    assert caught.value.sandbox_id == handle.sandbox_id, "The SDK handle identifies the failed sandbox."
     assert caught.value.exit_reason is SandboxExitReason.OOM, "A direct memory failure must keep its cause."
     assert caught.value.exit_code is None, "Only the runtime can supply an exit code."
-    await session.terminate()
-    handle.terminate.assert_awaited_once_with()
 
 
 @pytest.mark.parametrize(
-    ("failure", "expected"),
+    ("failure", "options", "expected"),
     [
-        ("SandboxCapacityTimeout", SandboxCapacityError),
-        ("SandboxCapabilityError", SandboxCapabilityError),
-        ("SandboxSetupError", SandboxSetupError),
-        ("SandboxTransportError", SandboxTransportError),
-        ("SandboxError", SandboxError),
+        ("SandboxCapacityTimeout", {"retryable": True}, SandboxBusyError),
+        ("SandboxCapacityTimeout", {"retryable": False}, SandboxCapacityError),
+        ("SandboxCapabilityError", {}, SandboxCapabilityError),
+        ("SandboxSetupError", {}, SandboxSetupError),
+        ("SandboxTransportError", {}, SandboxTransportError),
+        ("SandboxError", {}, SandboxError),
     ],
 )
-async def test_admission_failure_has_no_session_to_release(service, spec, failure, expected):
+async def test_admission_failure_has_no_session_to_release(service, spec, failure, options, expected):
     create, allocate, sdk = service
-    allocate.side_effect = getattr(sdk, failure)("Rejected.")
-    with pytest.raises(expected) as error:
-        await create(spec)
-    assert type(error.value) is expected, "Admission must report a service-independent error."
-    allocate.return_value.terminate.assert_not_awaited()
-
-
-@pytest.mark.parametrize(("retryable", "expected"), [(True, SandboxBusyError), (False, SandboxCapacityError)])
-async def test_only_temporary_exhaustion_allows_an_admission_retry(service, spec, retryable, expected):
-    create, allocate, sdk = service
-    allocate.side_effect = sdk.SandboxCapacityTimeout("Rejected.", retryable=retryable)
+    allocate.side_effect = getattr(sdk, failure)("Rejected.", **options)
     with pytest.raises(expected) as caught:
         await create(spec)
-    assert type(caught.value) is expected, "A permanent refusal must never enter the capacity wait loop."
+    assert type(caught.value) is expected, "Only temporary exhaustion may produce a retryable error."
     allocate.return_value.terminate.assert_not_awaited()
-
-
-async def test_transport_timeout_never_claims_the_session_is_usable(service, spec):
-    create, allocate, sdk = service
-    allocate.return_value.exec.side_effect = sdk.SandboxTransportError("Silence timeout exceeded.")
-    with pytest.raises(SandboxTransportError) as error:
-        session = await create(spec)
-        await session.exec("train", silence_timeout_s=1)
-    assert not isinstance(error.value, TimeoutError), "Unknown command state must abort the attempt."
-    await session.terminate()
-    allocate.return_value.terminate.assert_awaited_once_with()
-
-
-async def test_failed_episode_and_retry_use_separate_handles(service, spec):
-    create, allocate, sdk = service
-    first, retry = AsyncMock(sandbox_id="first"), AsyncMock(sandbox_id="retry")
-    first.read_bytes.side_effect = sdk.SandboxPathNotFound("Missing file.")
-    allocate.side_effect = [first, retry]
-    session = await create(spec)
-    try:
-        with pytest.raises(FileNotFoundError):
-            await session.read_bytes("missing")
-    finally:
-        await session.terminate()
-    first.terminate.assert_awaited_once_with()
-    session = await create(replace(spec, episode_id="retry"))
-    assert session.sandbox_id == "retry", "Retrying an episode must request a fresh sandbox."
-    await session.terminate()
-    retry.terminate.assert_awaited_once_with()
 
 
 async def test_termination_translates_sdk_errors(service, spec):

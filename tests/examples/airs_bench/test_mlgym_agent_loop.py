@@ -52,25 +52,25 @@ async def test_first_action_waits_for_both_inference_and_sandbox(order):
     agent.overlap_sandbox_startup = order != "serial"
     worker = asyncio.get_running_loop()
     query_started = asyncio.Event()
+    reply_ready = asyncio.Event()
     shell_ready = asyncio.Event()
     allow_reply = threading.Event()
     actions = []
     handle = Mock(spec=SandboxHandle, sandbox_id="one")
     handle.exec.return_value = ExecResult(0, "done")
+    handle.terminate.side_effect = lambda: actions.append("release")
 
     async def create_sandbox(spec):
-        actions.append("open")
         if order == "inference_first":
-            await query_started.wait()
-        handle.terminate.side_effect = lambda: actions.append("release")
+            await reply_ready.wait()
         return handle
 
     def query():
-        actions.append("query")
         worker.call_soon_threadsafe(query_started.set)
         if order == "sandbox_first":
             assert allow_reply.wait(5), "The shell must start while inference is pending."
         actions.append("reply")
+        worker.call_soon_threadsafe(reply_ready.set)
 
     def attach(sandbox):
         actions.append("shell")
@@ -96,12 +96,8 @@ async def test_first_action_waits_for_both_inference_and_sandbox(order):
         allow_reply.set()
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
-    assert actions.count("query") == 1 and actions[-2:] == ["action", "release"], "Run and release exactly once."
-    assert actions.index("action") > max(actions.index("reply"), actions.index("shell")), "Wait for both results."
-    if order == "serial":
-        assert actions.index("shell") < actions.index("query"), "Default inference requires the real shell."
-    elif order == "inference_first":
-        assert actions.index("query") < actions.index("shell"), "First inference must not require admission."
+    startup = ["reply", "shell"] if order == "inference_first" else ["shell", "reply"]
+    assert actions == [*startup, "action", "release"], "Run once after both results and release the sandbox last."
     handle.exec.assert_awaited_once()
 
 
@@ -116,7 +112,6 @@ async def test_overlap_failure_never_executes_a_late_action(failure):
     allow_reply = threading.Event()
     query_done = asyncio.Event()
     admission_cancelled = asyncio.Event()
-    released = Mock()
     handle = Mock(spec=SandboxHandle, sandbox_id="one")
 
     async def create_sandbox(spec):
@@ -129,7 +124,6 @@ async def test_overlap_failure_never_executes_a_late_action(failure):
                 await asyncio.Event().wait()
             finally:
                 admission_cancelled.set()
-        handle.terminate.side_effect = lambda: released()
         return handle
 
     def query():
@@ -161,4 +155,5 @@ async def test_overlap_failure_never_executes_a_late_action(failure):
     episode.run.assert_not_called()
     handle.exec.assert_not_awaited()
     assert admission_cancelled.is_set() == (failure == "query_before_admission"), "Cancel pending admission."
-    assert released.call_count == int(failure in {"query", "cancellation"}), "Only acquired sandboxes need release."
+    acquired = failure in {"query", "cancellation"}
+    assert handle.terminate.await_count == int(acquired), "Only acquired sandboxes need release."
