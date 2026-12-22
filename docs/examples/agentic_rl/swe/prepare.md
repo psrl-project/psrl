@@ -11,6 +11,7 @@ Each training path requires converting raw datasets into PSRL training parquets 
 | **Toy** | `simple_cases_train.json` (40 tasks) | `prepare_simple_data.py` | `python:3.11-slim` (baked as `psrl-mini-swe:latest`) | Minimal |
 | **SWE-smith** | [SWE-bench/SWE-smith-py](https://huggingface.co/datasets/SWE-bench/SWE-smith-py) (50k) | `prepare_swebench.py` | `swebench/swesmith.x86_64.*` (~3 GB each) | 500 GB-1 TB shared FS |
 | **SWE-Gym** | [SWE-Gym/SWE-Gym](https://huggingface.co/datasets/SWE-Gym/SWE-Gym) (2438) | `prepare_swe_gym.py` | `xingyaoww/sweb.eval.x86_64.*` | 500-800 GB shared FS |
+| **SWE-Gym-293** | [NovaSky-AI/SkyRL-v0-293-data](https://huggingface.co/datasets/NovaSky-AI/SkyRL-v0-293-data) (293 + 23) | `prepare_swe_gym_293.py` | `xingyaoww/*` (train) + `swebench/*` (val) | Same per-image cost as SWE-Gym |
 
 ---
 
@@ -76,9 +77,33 @@ python -m examples.mini_swe.prepare.prepare_swe_gym \
     --dataset gym \
     --output-dir examples/mini_swe/data/swe_gym_2438
 
-# Pre-fetch images
+# SWE-Gym-293 (293 train + 23 val rows with frozen eval scripts)
+python -m examples.mini_swe.prepare.prepare_swe_gym_293 \
+    --output-dir examples/mini_swe/data/swe_gym_293 \
+    --ensure-fork --fork-venv /tmp/swegym-fork-venv
+
+# Pre-fetch images (swe_gym_293.sh prefetches both train and disjoint val images)
 bash examples/mini_swe/prepare/docker_scripts/swe_gym.sh
+bash examples/mini_swe/prepare/docker_scripts/swe_gym_293.sh
 ```
+
+---
+
+## Harness Mode Preparation
+
+Claude Code and Codex harness loops bind-mount a read-only native runtime tree into each sandbox (default `/opt/harness`) and optionally use per-image git-purged derivatives.
+
+```bash
+# 1. Build read-only runtime trees once on shared storage
+export PSRL_HARNESS_RUNTIME_ROOT=/shared/psrl/harness-runtimes
+bash examples/mini_swe/prepare/docker_scripts/build_harness_runtimes.sh
+
+# 2. Optional: bake git-purged per-image derivatives on each worker node
+bash examples/mini_swe/prepare/docker_scripts/bake_harness_image.sh \
+    --parquet examples/mini_swe/data/swe_gym_293/train.parquet
+```
+
+A missing bake never blocks training because the harness loop falls back to a fast runtime git probe and purges only images that leak future commits.
 
 ---
 

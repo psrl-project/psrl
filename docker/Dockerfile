@@ -95,6 +95,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         libaio-dev \
         libcap-dev \
         libcurl4-openssl-dev \
+        libdw-dev \
         libgl1 \
         libibverbs-dev \
         libnuma-dev \
@@ -229,6 +230,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Rust is needed for the SMG gateway and its Python binding. SMG may carry a
 # rust-toolchain file; rustup will honor it when Cargo enters the checkout.
+# Override RUSTUP_UPDATE_ROOT / RUSTUP_DIST_SERVER if a build network uses a mirror.
+ARG RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
+ARG RUSTUP_DIST_SERVER=https://static.rust-lang.org
+ENV CARGO_HTTP_MULTIPLEXING=false \
+    CARGO_NET_RETRY=10
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
         sh -s -- -y --profile minimal --default-toolchain stable && \
     rustup component add rustfmt clippy
@@ -300,6 +306,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     cd ${PSRL_THIRD_PARTY}/vllm && \
     python use_existing_torch.py && \
     uv pip install -r requirements/build/cuda.txt && \
+    rm -rf /root/venv/lib/python${PYTHON_VERSION}/site-packages/cudnn && \
     uv pip install --no-build-isolation -e .
 
 # Match vLLM's DeepEP v2 installation path. The helper installs the pinned
@@ -435,7 +442,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     git -C ${PSRL_THIRD_PARTY}/LMCache apply ${PSRL_PATCH_DIR}/lm_cache.patch && \
     LMCACHE_CUDA_MAJOR="${CUDA_VERSION%%.*}" \
         uv pip install --no-build-isolation -e ${PSRL_THIRD_PARTY}/LMCache && \
-    python -c "import lmcache"
+    python -c "from lmcache.lmcache_native import Bitmap; import lmcache"
 
 # Build SMG with PSRL routing/state support and install all Python protocol
 # packages plus the native binding.
@@ -478,7 +485,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         "import torch; expected='${expected_cuda}'; assert torch.version.cuda == expected, \
         f'Expected PyTorch CUDA {expected}, got {torch.version.cuda}.'" && \
     python -c "import psrl, smg.router, torch, transfer_queue, verl, vllm, vllm_patches" && \
-    python -c "import lmcache, nixl, torch_memory_saver"
+    python -c "import lmcache, nixl, torch_memory_saver" && \
+    python -c "from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncCallsQueue; print('nvrx OK')"
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     CUDA_MAJOR="${CUDA_VERSION%%.*}" && \

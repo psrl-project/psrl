@@ -143,22 +143,37 @@ psrl/
 │   │       ├── replica.py        # RewardModelReplica (vLLM-backed RM instance)
 │   │       └── gateway.py        # RM gateway wiring
 │   │
-│   ├── agent_loop/               # --- Multi-Turn / Session Agent Loop ---
-│   │   ├── manager.py            # PSRL_AgentLoopManager (~1708): dispatch, chunk emission for
-│   │   │                         #   fine-grain overlap, distributed HTTP POST actor pool
+│   ├── agent_loop/               # --- Multi-Turn / Session / CLI Harness Agent Loops ---
+│   │   ├── manager.py            # PSRL_AgentLoopManager: dispatch, chunk emission, refill
 │   │   ├── worker.py             # AgentLoopWorker: single worker process
+│   │   ├── timeouts.py           # RolloutTimeouts: episode, grading, and sandbox lifetime budgets
 │   │   ├── gateway_client.py     # Client for SMG rollout gateway
 │   │   ├── sticky_session.py     # Session affinity for multi-turn
 │   │   ├── prometheus_utils.py   # Monitoring metrics
+│   │   ├── harness/              # Sandboxed CLI harness adapters on SandboxHandle
+│   │   │   ├── base.py           # Harness ABC, shared HarnessConfig, HarnessTaskContext, runtime_mount
+│   │   │   ├── claude_code.py    # ClaudeCodeConfig + ClaudeCodeHarness (/v1/messages)
+│   │   │   ├── codex.py          # CodexConfig + CodexHarness (/v1/responses + model_catalog)
+│   │   │   ├── command.py        # CommandConfig + CommandHarness (in-image workspace scripts)
+│   │   │   └── episode.py        # Structured CLI episode summary parsing
 │   │   ├── agent_data/           # Data structures for agent interactions
 │   │   │   ├── base.py, conversation_agent_data.py, tool_agent_data.py
 │   │   │   └── mini_swe_agent_data.py  # MiniSWEAgentData (patch + grading state)
 │   │   └── loops/                # Agent loop implementations
-│   │       ├── base_agent_loop.py, generate_agent_loop.py, batch_generate_agent_loop.py
+│   │       ├── base_agent_loop.py, generate_agent_loop.py, budget.py
 │   │       ├── multi_turn_agent_loop.py, multi_turn_completion_agent_loop.py
-│   │       ├── session_agent_loop.py    # ★ NEW: SMG SessionRouter + TITO-backed loop
-│   │       ├── mini_swe_agent_loop_v1.py# ★ CURRENT active SWE-bench agent loop (Docker + async PSRL rollout)
+│   │       ├── session_agent_loop.py      # SMG SessionRouter + TITO-backed loop (with subagent policy)
+│   │       ├── harness_agent_loop.py      # Generic CLI HarnessAgentLoop on SandboxHandle
+│   │       ├── mini_swe_agent_loop_v1.py  # Native mini-SWE-agent loop on SandboxHandle
+│   │       ├── mini_swe_harness_agent_loop.py  # SWE-bench Claude Code / Codex harness loop
 │   │       └── utils.py
+│
+├── sandbox/                      # Service-independent sandbox handle layer (p3b adapter)
+│   ├── handle.py                 # SandboxHandle ABC + SandboxFactory
+│   ├── sync.py                   # SyncSandboxHandle thread bridge
+│   ├── types.py                  # SandboxSpec, Mount, ExecResult, sandbox errors
+│   ├── config.py                 # SandboxConfig + build_sandbox_factory
+│   └── backends/p3b.py           # P3bAdapter translating to standalone psrl-project/p3b SDK
 │   │
 │   ├── elastic/                  # Resource elasticity runtime
 │   │   ├── executor.py, cluster_topology.py, pool_layout.py
@@ -198,10 +213,10 @@ psrl/
 │   │   ├── node_shared_memfd_broker.py  # Cross-process memfd sharing
 │   │   └── optimizer_state.py    # Optimizer tensor placement checks
 │   │
-│   ├── kv_cache/                 # ★ NEW: LMCache integration
+│   ├── kv_cache/                 # LMCache v0.5.5 MP integration
 │   │   ├── manager.py            # KVCacheManager (offload / prefix retrieval / cross-instance xfer)
 │   │   ├── config.py             # LMCacheConfig
-│   │   └── types.py              # KVCacheBackend (CPU/DISK/REMOTE)
+│   │   └── runtime.py            # MP server and coordinator process lifecycle
 │   │
 │   ├── elastic/                  # Shared elasticity utilities
 │   │   ├── cost_model.py
@@ -215,9 +230,15 @@ psrl/
 │   ├── checkpoint/               # ★ NEW: checkpoint helpers
 │   │   └── megatron_saver.py     # Per-rank Megatron save (bypasses DCP to dodge UCX corruption)
 │   │
-│   ├── tito/                     # ★ NEW: TITO session → training arrays
-│   │   ├── training_data.py      # Build prompt/response/mask/logprob arrays from TITO sessions
+│   ├── tito/                     # TITO session snapshots -> training arrays
+│   │   ├── snapshot.py           # Compact/expanded TITO snapshot normalization
+│   │   ├── trajectory_selection.py # Subagent-aware live leaf selection & contribution masking
+│   │   ├── training_data.py      # Build prompt/response/mask/logprob/sampler/routed_experts arrays
 │   │   └── templates/            # TITO templates
+│   ├── subagent_training.py      # SubagentTrainingPolicy & single-source effective_agent_role
+│   ├── sampler_distribution.py   # Score Centering sampler distribution capture (topk / support)
+│   ├── sampler_adapter.py        # Dense and compact sampler support producers for training
+│   ├── routed_experts.py         # Compact int16 MoE routed-expert canonicalization
 │   │
 │   ├── nixl/                     # GPU-direct communication (client/server/comm_plan/... 9 files)
 │   ├── converter/                # Model format conversion (see §8)

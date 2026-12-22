@@ -50,8 +50,12 @@ pairs depending on the dataset path.
 | Not resolved (tests failed) | `-1.0` | `0.0` |
 | No patch / 0 turns (aborted) | `0.0` | `0.0` |
 
-Grading runs in a **fresh** Docker container started from the same per-problem image,
-so it is independent of any side effects from the agent's exploration.
+Grading runs in a **fresh** sandbox started from the same per-problem image,
+so it is independent of any side effects from the agent's exploration. The eval
+script and log parser are frozen into the prepared row (`swe_problem.eval_script`
+plus a vendored parser registry), and the test log is parsed *inside* the grading
+sandbox. No `swebench` or `swesmith` package is imported on the training host, so
+rewards stay reproducible across worker hosts. See the [preparation guide](prepare).
 
 ### Toy path
 
