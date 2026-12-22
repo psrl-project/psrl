@@ -148,6 +148,12 @@ agent:
   # Episode wall-clock budget in seconds (null disables the limit).
   trajectory_timeout: 7200.0
 
+  # Action when the episode budget expires: `discard` cancels and retries, `keep` grades partial work.
+  trajectory_timeout_action: discard
+
+  # Separate wall-clock budget in seconds for post-episode grading. Null leaves grading unbounded.
+  grading_timeout: null
+
   # Environment configuration for the agent loop.
   env:
 
