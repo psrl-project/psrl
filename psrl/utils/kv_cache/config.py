@@ -1,5 +1,7 @@
 import json
 import logging
+import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -116,6 +118,9 @@ class LMCacheConfig:
     # Replica this server belongs to. Registered as coordinator metadata so a
     # caller that names a replica can reach every one of its nodes.
     replica_id: str = ""
+
+    # Runtime node count for coordinator membership checks, independent of the connector's server URLs.
+    replica_nnodes: int = field(default=1, kw_only=True)
 
     # --- P2P transfer ---
 
@@ -245,6 +250,11 @@ class LMCacheConfig:
         """Endpoint consumers subscribe to for the LMCache-tier event stream."""
         return f"{self.http_base_url}/cache/events/stream"
 
+    @property
+    def coordinator_url(self) -> str:
+        """HTTP endpoint of the shared MP coordinator."""
+        return f"http://{self.coordinator_host}:{self.coordinator_port}"
+
     def coordinator_metadata(self) -> dict[str, str]:
         """
         Build the free-form metadata this server registers with the coordinator.
@@ -259,6 +269,8 @@ class LMCacheConfig:
         metadata: dict[str, str] = {}
         if self.replica_id:
             metadata["replica_id"] = self.replica_id
+            if self.enable_p2p:
+                metadata["replica_nnodes"] = str(self.replica_nnodes)
         if self.replica_id and self.lmcache_instance_id:
             metadata["node_instance_id"] = self.lmcache_instance_id
         if self.coordinator_event_reporting and self.enable_kv_events:
@@ -443,10 +455,10 @@ class LMCacheConfig:
             ]
 
         if self.coordinator_host:
-            argv += [
-                "--coordinator-url",
-                f"http://{self.coordinator_host}:{self.coordinator_port}",
-            ]
+            argv += ["--coordinator-url", self.coordinator_url]
+            if self.http_advertise_host:
+                # Match the address used by Ray even when the default network route uses another interface.
+                argv += ["--coordinator-advertise-ip", self.http_advertise_host]
 
         if self.coordinator_event_reporting:
             argv += ["--coordinator-event-reporting"]
@@ -510,14 +522,14 @@ def enable_for_pool(
     still avoids a re-prefill when the prefix migrates with it.
 
     Args:
-        lmcache_raw: The resolved `psrl.lmcache` config node.
+        lmcache_raw: The resolved CPU backend config node.
         tag: Server role, for example `rollout` or `validate`.
         is_reward_model: Whether this server serves a reward model.
         is_teacher_model: Whether this server serves a teacher model.
         is_single_turn: Whether this pool runs the generate-only agent loop.
 
     Returns:
-        bool: True when the server should build and start LMCache.
+        bool: True when this pool can reuse external KV.
     """
     if not lmcache_raw.get("enable", False):
         return False
@@ -534,3 +546,217 @@ def enable_for_pool(
     ):
         return False
     return True
+
+
+def parse_size(value: int | str) -> int:
+    """
+    Resolve a per-rank size in bytes using vLLM's binary unit multipliers.
+    """
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str):
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(gb|mb|kb|b)?", value.strip().lower())
+        if match:
+            size = float(match[1]) * {"gb": 1024**3, "mb": 1024**2, "kb": 1024, "b": 1}[match[2] or "b"]
+            if math.isfinite(size) and size >= 1:
+                return int(size)
+    raise ValueError(f"Expected positive bytes or a size in B, KB, MB or GB, got {value!r}.")
+
+
+@dataclass(frozen=True)
+class MooncakeConfig:
+    """
+    Configure a private embedded store and its native vLLM connector.
+    """
+
+    enable: bool = False
+    mode: str = "embedded"
+    protocol: str = "tcp"
+    device_name: str = ""
+    enable_offload: bool = False
+    master_server_address: str = "127.0.0.1:0"
+    startup_timeout_s: float = 60
+    drain_timeout_s: float = 120
+    runtime_dir: str = ""
+    cache_prefix: str = "psrl"
+    global_segment_size: int | str = "8GB"
+    local_buffer_size: int | str = "1GB"
+    load_async: bool = True
+    lookup_async: bool = False
+    save_decode_cache: bool = False
+
+    def __post_init__(self) -> None:
+        if self.mode != "embedded" or self.protocol != "tcp" or self.enable_offload is not False:
+            raise ValueError("Mooncake requires mode=embedded, protocol=tcp and enable_offload=false.")
+        if self.load_async is not True:
+            raise ValueError("MooncakeStoreConnector in vLLM 0.30.0 requires load_async=true.")
+        if not all(isinstance(flag, bool) for flag in (self.enable, self.lookup_async, self.save_decode_cache)):
+            raise ValueError("Mooncake enable, lookup_async and save_decode_cache must be booleans.")
+        if not isinstance(self.runtime_dir, str) or not isinstance(self.device_name, str):
+            raise ValueError("Mooncake runtime_dir and device_name must be strings.")
+        if not isinstance(self.cache_prefix, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", self.cache_prefix):
+            raise ValueError("Use letters, digits, dots, hyphens or underscores for mooncake.cache_prefix.")
+        address = self.master_server_address
+        if not isinstance(address, str) or not re.fullmatch(r"127\.0\.0\.1:\d{1,5}", address) or self.port > 65535:
+            raise ValueError("Mooncake requires a dedicated local Master at 127.0.0.1:port. Use port 0 to allocate.")
+        for seconds in (self.startup_timeout_s, self.drain_timeout_s):
+            if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError(f"Mooncake timeouts must be positive finite numbers, got {seconds!r}.")
+        self.memory_budget(1)
+
+    @property
+    def port(self) -> int:
+        return int(self.master_server_address.rsplit(":", 1)[1])
+
+    def memory_budget(self, ranks: int) -> tuple[int, int]:
+        """
+        Return total shared segment bytes and total private buffer bytes.
+        """
+        if type(ranks) is not int or ranks < 1:
+            raise ValueError(f"Expected a positive number of contributing ranks, got {ranks!r}.")
+        return parse_size(self.global_segment_size) * ranks, parse_size(self.local_buffer_size) * ranks
+
+    def store_config(self) -> dict:
+        """
+        Build the worker JSON after the owned Master has a concrete endpoint.
+        """
+        if not self.port:
+            raise ValueError("Allocate the Mooncake Master port before writing the worker config.")
+        return {
+            "mode": self.mode,
+            "metadata_server": "P2PHANDSHAKE",
+            "master_server_address": self.master_server_address,
+            "global_segment_size": parse_size(self.global_segment_size),
+            "local_buffer_size": parse_size(self.local_buffer_size),
+            "protocol": self.protocol,
+            "device_name": self.device_name,
+            "enable_offload": self.enable_offload,
+        }
+
+    def to_engine_kwargs(self) -> dict:
+        if not self.enable:
+            return {}
+        return {
+            "kv_transfer_config": {
+                "kv_connector": "MooncakeStoreConnector",
+                "kv_role": "kv_both",
+                "kv_load_failure_policy": "recompute",
+                "kv_connector_extra_config": {
+                    "cache_prefix": self.cache_prefix,
+                    # vLLM derives the lookup and reset IPC socket name from this port.
+                    "lookup_rpc_port": self.port,
+                    "load_async": self.load_async,
+                    "lookup_async": self.lookup_async,
+                    "save_decode_cache": self.save_decode_cache,
+                },
+            },
+        }
+
+
+def resolve_backend(
+    psrl_config: Mapping[str, Any],
+    rollout_config: Mapping[str, Any],
+    tag: str = "rollout",
+    *,
+    is_reward_model: bool = False,
+) -> str:
+    """
+    Validate switches before startup and resolve the connector for one pool.
+    """
+    lm = psrl_config.get("lmcache") or {}
+    mc = psrl_config.get("mooncake") or {}
+    lm_enabled = lm.get("enable", False)
+    mc_enabled = mc.get("enable", False)
+    if type(lm_enabled) not in (bool, int) or lm_enabled not in (0, 1):
+        raise ValueError("Use a boolean or 0/1 for psrl.lmcache.enable.")
+    if not isinstance(mc_enabled, bool):
+        raise ValueError("Use a boolean for psrl.mooncake.enable.")
+    if lm_enabled and mc_enabled:
+        raise ValueError("Enable only one of psrl.lmcache.enable and psrl.mooncake.enable.")
+    if not lm_enabled and not mc_enabled:
+        return "none"
+
+    mooncake = MooncakeConfig(**mc) if mc_enabled else None
+    if mooncake is not None:
+        routing = (psrl_config.get("rollout_coordination") or {}).get("routing_strategy") or {}
+        if (
+            any(
+                lm.get(key) for key in ("enable_p2p", "enable_kv_events", "coordinator_event_reporting", "l2_adapters")
+            )
+            or lm.get("pin_policy", "off") != "off"
+            or (routing.get("kv_transfer") or {}).get("enable")
+            or (routing.get("cache_aware_policy") or {}).get("lmcache_overlap_weight", 0)
+        ):
+            raise ValueError("Disable LMCache P2P, KV transfer, events, overlap scoring, pin groups and L2 adapters.")
+        if tag != "rollout":
+            return "none"
+
+    agent = rollout_config.get("agent") or {}
+    if not enable_for_pool(
+        mc if mc_enabled else lm,
+        tag,
+        is_reward_model=is_reward_model or tag == "reward",
+        is_teacher_model=tag == "teacher",
+        is_single_turn=agent.get("default_agent_loop") == "generate_only_agent",
+    ):
+        return "none"
+    raw = (rollout_config.get("engine_kwargs") or {}).get("vllm") or {}
+    engine = {}
+    for key, value in raw.items():
+        if value is None:
+            continue
+        key = key.replace("-", "_")
+        if mooncake is None:
+            # vLLM activates native offloading only when a size is supplied.
+            if key == "kv_offloading_backend" and value == "native":
+                continue
+            if key == "kv_transfer_config" and isinstance(value, Mapping) and not value:
+                continue
+        if key.partition(".")[0] in {"config", "kv_transfer_config", "kv_offloading_size", "kv_offloading_backend"}:
+            raise ValueError(f"Remove conflicting vLLM option {key!r} and use PSRL cache switches.")
+        engine[key] = value
+    if (
+        not rollout_config.get("enable_prefix_caching", True)
+        or engine.get("enable_prefix_caching", True) is not True
+        or engine.get("no_enable_prefix_caching")
+    ):
+        raise ValueError("Enable prefix caching for the external KV cache backend.")
+    if rollout_config.get("enable_rollout_routing_replay") or engine.get("enable_return_routed_experts"):
+        raise ValueError("Disable routed expert replay when using a KV connector in vLLM 0.30.0.")
+    if mooncake is None:
+        return "lmcache"
+
+    if engine.get("cpu_offload_gb", 0) or engine.get("offload_group_size", 0):
+        raise ValueError("Disable cpu_offload_gb and offload_group_size for the Mooncake KV cache experiment.")
+    deployment = psrl_config.get("deployment") or {}
+    replicas = deployment.get("n_rollout_instances", 1)
+    if type(replicas) is not int or replicas < 1:
+        raise ValueError("Mooncake requires a positive integer n_rollout_instances.")
+    if replicas > 1 and mooncake.port:
+        raise ValueError("Set psrl.mooncake.master_server_address=127.0.0.1:0 for independent rollout replicas.")
+    dimensions = (
+        deployment.get("rollout_nnodes_per_instance", 1),
+        deployment.get("rollout_ngpus_per_node_per_instance", 1),
+        rollout_config.get("tensor_model_parallel_size", 1),
+        rollout_config.get("pipeline_model_parallel_size", 1),
+        rollout_config.get("data_parallel_size", 1),
+        rollout_config.get("expert_parallel_size", 1),
+    )
+    if (
+        any(size != 1 for size in dimensions)
+        or any(
+            engine.get(key, 1) != 1
+            for key in (
+                "tensor_parallel_size",
+                "pipeline_parallel_size",
+                "data_parallel_size",
+                "prefill_context_parallel_size",
+                "decode_context_parallel_size",
+            )
+        )
+        or engine.get("distributed_executor_backend", "mp") != "mp"
+        or deployment.get("trainer_pool_idle_rollout_instances", 0)
+        or (deployment.get("heterogeneous_rollout") or {}).get("enable")
+    ):
+        raise ValueError("Mooncake requires one GPU per rollout replica with mp and TP=PP=DP=EP=1.")
+    return "mooncake"

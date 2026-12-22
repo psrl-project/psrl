@@ -73,15 +73,15 @@ class CommandService:
             version = args.get("curr_ps_model_version")
             if version is None:
                 raise ValueError("SYNC requires curr_ps_model_version.")
+
             instances = await self.lifecycle.awake(model, instances)
             async with await model.reserve([iid[0] for iid in instances]):
                 instances = await self.lifecycle.awake(model, instances)
-                await asyncio.gather(
-                    *(
-                        model.replicas[rid].server.sync_with_ps.remote(version, pause_generation=True)
-                        for rid in sorted({iid[0] for iid in instances})
-                    )
+                replica_ids = sorted({iid[0] for iid in instances})
+                results = await asyncio.gather(
+                    *(self.lifecycle.sync_replica(model, rid, version) for rid in replica_ids), return_exceptions=True
                 )
+                self.lifecycle._raise_failures("Weight synchronization", results)
             return None
         raise ValueError(f"Unsupported inference command: {command.type!r}.")
 

@@ -50,6 +50,11 @@ def _patch_engine_core_psrl_methods() -> None:
     def psrl_unpin_all_gpu(self) -> int:
         return self.scheduler.psrl_unpin_all_gpu()
 
+    def psrl_drain_mooncake(self, config_path: str, timeout: float) -> bool:
+        from vllm_patches.mooncake import drain_engine_core
+
+        return drain_engine_core(self, config_path, timeout)
+
     def psrl_get_runtime_snapshot(
         self,
     ) -> dict:
@@ -88,6 +93,7 @@ def _patch_engine_core_psrl_methods() -> None:
     EngineCore.psrl_pin_gpu = psrl_pin_gpu
     EngineCore.psrl_unpin_gpu = psrl_unpin_gpu
     EngineCore.psrl_unpin_all_gpu = psrl_unpin_all_gpu
+    EngineCore.psrl_drain_mooncake = psrl_drain_mooncake
     EngineCore.psrl_get_runtime_snapshot = psrl_get_runtime_snapshot
     EngineCore.psrl_is_memory_sleeping = psrl_is_memory_sleeping
     EngineCore.psrl_wake_up_memory = psrl_wake_up_memory

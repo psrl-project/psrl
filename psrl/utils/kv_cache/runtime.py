@@ -3,7 +3,7 @@
 LMCache runs out of process under the multiprocess (MP) connector, so PSRL
 owns process startup, port allocation, log capture, and readiness polling.
 This module is intentionally transport-only: it never inspects or mutates
-cache state. Cache operations live in :mod:`psrl.utils.kv_cache.manager`.
+cache state. Cache operations live in :mod:`psrl.utils.kv_cache.lmcache`.
 """
 
 import asyncio
@@ -16,6 +16,7 @@ import sys
 import aiohttp
 
 from psrl.utils.kv_cache.config import LMCacheConfig
+from psrl.utils.kv_cache.process import CacheRuntimeError, spawn_process, stop_process
 
 psrl_logger = logging.getLogger(__file__)
 
@@ -23,12 +24,9 @@ psrl_logger = logging.getLogger(__file__)
 _POLL_INTERVAL_S = 0.5
 _PROBE_TIMEOUT_S = 2.0
 
-# Grace period for a terminated process before it is killed.
-_TERMINATE_GRACE_S = 10.0
 
-
-class LMCacheMPRuntimeError(RuntimeError):
-    """Raised when an MP process fails to start or become ready."""
+class LMCacheMPRuntimeError(CacheRuntimeError):
+    """Raised when an LMCache MP server or coordinator fails to start."""
 
 
 async def _probe(url: str) -> bool:
@@ -71,55 +69,6 @@ async def _await_ready(url: str, timeout_s: float, what: str) -> None:
     raise LMCacheMPRuntimeError(
         f"{what} did not become ready at {url} within {timeout_s:.0f}s. Check the process log for startup errors."
     )
-
-
-def _spawn(argv: list[str], log_path: str, what: str) -> subprocess.Popen:
-    """
-    Launch a detached LMCache process with its output redirected to a file.
-
-    Args:
-        argv (list[str]): Full command line.
-        log_path (str): File to append stdout/stderr to.
-        what (str): Human-readable process name for logging.
-
-    Returns:
-        subprocess.Popen: The running process handle.
-
-    Raises:
-        LMCacheMPRuntimeError: If the process could not be spawned.
-    """
-    log_dir = os.path.dirname(log_path)
-    if log_dir:
-        os.makedirs(log_dir, exist_ok=True)
-    psrl_logger.info(f"[LMCache] Starting {what}: {' '.join(argv)} (log: {log_path})")
-    try:
-        with open(log_path, "ab") as log_file:
-            return subprocess.Popen(
-                argv,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-    except OSError as e:
-        raise LMCacheMPRuntimeError(f"Failed to start {what}: {e}") from e
-
-
-def _terminate(process: subprocess.Popen, what: str) -> None:
-    """
-    Terminate a child process, escalating to SIGKILL after a grace period.
-
-    Args:
-        process (subprocess.Popen): The process to stop.
-        what (str): Human-readable process name for logging.
-    """
-    if process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=_TERMINATE_GRACE_S)
-    except subprocess.TimeoutExpired:
-        psrl_logger.warning(f"[LMCache] {what} ignored SIGTERM. Killing it.")
-        process.kill()
 
 
 def _server_cli(*args: str) -> list[str]:
@@ -176,7 +125,10 @@ class LMCacheMPRuntime:
         if self._process is not None:
             return
         argv = _server_cli("server", *self.config.to_server_argv())
-        self._process = _spawn(argv, log_path, "LMCache MP server")
+        # Synchronous usage reports can exhaust the shutdown grace period on restricted networks.
+        env = os.environ.copy()
+        env.setdefault("LMCACHE_TRACK_USAGE", "false")
+        self._process = spawn_process(argv, log_path, "LMCache MP server", error_type=LMCacheMPRuntimeError, env=env)
         atexit.register(self.stop)
         try:
             await _await_ready(
@@ -184,7 +136,7 @@ class LMCacheMPRuntime:
                 float(self.config.coordinator_health_timeout_s),
                 "LMCache MP server",
             )
-        except LMCacheMPRuntimeError:
+        except BaseException:
             self.stop()
             raise
         psrl_logger.info(f"[LMCache] MP server ready at {self.base_url}.")
@@ -195,7 +147,7 @@ class LMCacheMPRuntime:
         process = self._process
         self._process = None
         if process is not None:
-            _terminate(process, "MP server")
+            stop_process(process, "MP server")
 
 
 async def start_coordinator(config: LMCacheConfig, log_path: str) -> subprocess.Popen:
@@ -218,16 +170,16 @@ async def start_coordinator(config: LMCacheConfig, log_path: str) -> subprocess.
             ready within `coordinator_health_timeout_s`.
     """
     argv = _server_cli("coordinator", *config.to_coordinator_argv())
-    process = _spawn(argv, log_path, "LMCache coordinator")
-    readiness_url = f"http://{config.coordinator_host}:{config.coordinator_port}/instances"
+    process = spawn_process(argv, log_path, "LMCache coordinator", error_type=LMCacheMPRuntimeError)
+    readiness_url = f"{config.coordinator_url}/instances"
     try:
         await _await_ready(
             readiness_url,
             float(config.coordinator_health_timeout_s),
             "LMCache coordinator",
         )
-    except LMCacheMPRuntimeError:
-        _terminate(process, "coordinator")
+    except BaseException:
+        stop_process(process, "coordinator")
         raise
     psrl_logger.info(f"[LMCache] Coordinator ready at {config.coordinator_host}:{config.coordinator_port}.")
     return process

@@ -307,58 +307,57 @@ hang/continue scheduling interacts with sticky routing.
 
 ## LMCache
 
-**Config**: `psrl.lmcache.*`
-
-LMCache offloads KV cache blocks to CPU (or disk) once they age out of GPU memory, so
-a later request that shares a prefix can reuse them instead of re-prefilling. It is off
-by default. Turn it on when you need to push the prefix cache hit rate further than
-GPU-resident cache alone can provide, typically in long-sequence, multi-turn settings
-where reloading cached KV from CPU is clearly cheaper than recomputing it.
+LMCache stores KV chunks in CPU memory so later turns can reuse a prefix after
+vLLM evicts it from the GPU. It is off by default. For a mini-SWE run, use the
+following overrides with the agent configuration from
+[test_perf.sh](https://github.com/psrl-project/psrl/blob/main/examples/mini_swe/test_perf.sh).
+Preview the configuration from the repository root with `--cfg job`.
 
 ```bash
-psrl.lmcache.enable=True \
-psrl.lmcache.backend=cpu \
-psrl.lmcache.offload_size_gb=100.0
+lmcache=(
+    gen_actor_rollout_ref.rollout.agent.default_agent_loop=mini_swe_agent
+    gen_actor_rollout_ref.rollout.multi_turn.enable=True
+    gen_actor_rollout_ref.rollout.enable_prefix_caching=True
+    psrl.lmcache.enable=True
+    psrl.lmcache.offload_size_gb=100.0
+    psrl.lmcache.l1_init_size_gb=20
+)
+python -m psrl.trainer.main_ppo --cfg job "${lmcache[@]}"
 ```
 
-### Cache versioning: multi_version_kv and clear_on_weight_update
+Set `default_agent_loop` to the registered loop for your workload. With
+`generate_only_agent`, PSRL skips offloading unless `enable_single_turn` or
+`enable_p2p` is enabled. Keep the independent Mooncake backend disabled.
 
-Every weight pull invalidates KV cache entries that were computed under the previous
-weights. PSRL has two ways to prevent stale KV from being reused after a pull.
-`clear_on_weight_update` wipes the entire offload backend right after each pull, which
-is simple and correct but discards every reusable prefix once per training step, GPU
-cache included. `multi_version_kv` instead tags every stored entry with the model
-version that produced it, so a request running under version N can never structurally
-hit an entry produced under version M, and stale entries are left to age out through
-ordinary LRU eviction as new-version entries fill the cache.
+Budget `offload_size_gb` in GiB per LMCache MP server. Each rollout replica starts
+one server per node. With lazy allocation enabled, `l1_init_size_gb` is the initial
+allocation and must be between 1 GiB and the server capacity.
 
-`multi_version_kv` is the shipped default, because under `psrl.staleness > 0` different
-rollout instances legitimately sit at different model versions at the same time, and a
-partial rollout can even straddle a weight update mid-generation. Clearing the whole
-cache on every pull would throw away prefixes that other, still-behind instances could
-still use.
+### Cache versioning
 
-```bash
-psrl.lmcache.multi_version_kv=True \
-psrl.lmcache.clear_on_weight_update=False
-```
-
-Note that this only concerns the LMCache offload tier. vLLM's own on-GPU prefix cache
-is always cleared on every weight pull, independent of these two flags.
+By default, `psrl.lmcache.multi_version_kv=True` tags entries with the model
+version and `psrl.lmcache.clear_on_weight_update=False` lets older entries age
+out. Set `clear_on_weight_update=True` to clear the local MP server on each weight
+pull when P2P is disabled. PSRL resets the GPU prefix cache on every weight pull.
 
 ### P2P transfer
 
-When the SMG router re-routes a request to an instance different from the one it was
-previously hinted to, it can trigger a direct CPU-to-CPU KV transfer over NIXL's RDMA
-path instead of letting the new instance re-prefill from scratch. This needs P2P mode
-enabled on the LMCache side, and the matching switch on the routing side.
+For partial rollout, SMG can ask the destination replica to prefetch a prefix
+from its peers when a request moves between replicas. Enable both P2P and router
+transfer. Use `nixl_cpu` or `nixl_gpu` for the parameter server. To preview the
+NIXL configuration, reuse the `lmcache` array above.
 
 ```bash
-psrl.lmcache.enable_p2p=True \
-psrl.lmcache.multi_version_kv=True \
-psrl.lmcache.clear_on_weight_update=False \
-psrl.rollout_coordination.routing_strategy.kv_transfer.enable=True \
-psrl.rollout_coordination.routing_strategy.kv_transfer.transfer_mode=async
+python -m psrl.trainer.main_ppo --cfg job "${lmcache[@]}" \
+    psrl.ps_mode=nixl_cpu \
+    psrl.lmcache.enable_p2p=True \
+    psrl.lmcache.p2p_transfer_engine=nixl \
+    psrl.lmcache.l1_align_bytes=65536 \
+    psrl.lmcache.multi_version_kv=True \
+    psrl.lmcache.clear_on_weight_update=False \
+    psrl.rollout_coordination.partial_rollout.enable=True \
+    psrl.rollout_coordination.routing_strategy.kv_transfer.enable=True \
+    psrl.rollout_coordination.routing_strategy.kv_transfer.transfer_mode=async
 ```
 
 P2P transfer *requires* `multi_version_kv=True` and `clear_on_weight_update=False`,
@@ -372,8 +371,8 @@ Once offload is enabled, let the router account for off-GPU hits too by pairing
 ```
 
 ```{seealso}
-{doc}`../design/kv_cache` for the full LMCache Controller architecture, and the
-LMCache section of {doc}`configuration` for every individual switch.
+See the [LMCache configuration](https://github.com/psrl-project/psrl/blob/main/psrl/trainer/config/psrl/lmcache.yaml)
+for the MP server, connector and P2P settings.
 ```
 
 ## Torch Memory Saver

@@ -114,7 +114,7 @@ class PolicyAuxiliary:
 
     async def close(self) -> None:
         if self.controller is not None:
-            from psrl.utils.kv_cache.runtime import stop_process
+            from psrl.utils.kv_cache.process import stop_process
 
-            await asyncio.to_thread(stop_process, self.controller)
+            await asyncio.to_thread(stop_process, self.controller, "LMCache coordinator")
             self.controller = None

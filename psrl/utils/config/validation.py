@@ -15,6 +15,7 @@ from psrl.utils.agent.thinking import (
 )
 from psrl.utils.common.chat_template import resolve_chat_template_value
 from psrl.utils.config.deployment_mode import resolve_deployment_mode, validate_trainer_sleep_optimizer_offload
+from psrl.utils.kv_cache.config import resolve_backend
 
 
 def resolve_fine_grain_chunk_size(config, dp_size: int) -> tuple[str, int]:
@@ -224,6 +225,10 @@ def validate_config(
     """
 
     resolve_deployment_mode(config)
+    backend = resolve_backend(config.psrl, config.gen_actor_rollout_ref.rollout)
+    tq = (config.get("transfer_queue") or {}).get("backend") or {}
+    if backend == "mooncake" and tq.get("storage_backend") == "MooncakeStore":
+        raise ValueError("Use SimpleStorage for TransferQueue with the dedicated Mooncake KV Master.")
     validate_nixl_actor_offload(config)
     validate_reward_loops(config)
     validate_opd_config(config)

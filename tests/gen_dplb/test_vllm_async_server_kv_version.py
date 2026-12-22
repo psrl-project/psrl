@@ -138,7 +138,7 @@ def test_reward_wake_resumes_scheduling_only_after_memory_is_restored(cuda_graph
         ("close_admission", None),
         ("wake_memory", ["weights"]),
         ("load_weights", None),
-        ("wake_memory", ["kv_cache", "graph"] if cuda_graph else ["kv_cache"]),
+        ("wake_memory", ["kv_cache"]),
         ("resume", None),
         ("open_admission", None),
     ]
@@ -186,7 +186,7 @@ def test_reward_sleep_closes_admission_before_draining_and_releasing_memory():
     assert events == ["close_admission", ("sleep", 2, "abort")]
 
 
-def test_rollout_wake_restores_weights_cache_and_graph_together():
+def test_rollout_wake_uses_only_executor_tags_with_cuda_graph_enabled():
     server = object.__new__(PSRL_vLLMHttpServer)
     wake_calls = []
 
@@ -199,7 +199,8 @@ def test_rollout_wake_restores_weights_cache_and_graph_together():
 
     asyncio.run(server.wake_up())
 
-    assert wake_calls == [["weights", "kv_cache", "graph"]]
+    # TMS resumes graph memory once both regions have been restored.
+    assert wake_calls == [["weights", "kv_cache"]]
 
 
 def test_nixl_sleep_deregisters_before_releasing_rollout_memory():

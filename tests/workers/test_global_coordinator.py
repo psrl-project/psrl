@@ -104,7 +104,7 @@ async def _add(coordinator, scope, worker_id, rank=0, dp_size=1, **kwargs):
         "init_nixl_client",
         "nixl_protocol",
         "nixl_convert_params",
-        "sync_with_ps",
+        "shutdown",
         "abort_all_requests",
         "abort_requests",
     ):
@@ -958,9 +958,11 @@ async def test_sync_commands_skip_sleeping_replicas_and_deduplicate_dp_ranks(con
             command = Command(CommandType.SYNC, instance_ids=[("worker", 0), ("worker", 1)], curr_ps_model_version=3)
             await _call(coordinator, ROLLOUT_SCOPE, "exec_command", command, timeout=1)
             if sleeping:
-                server.sync_with_ps.remote.assert_not_awaited()
+                server.pull_model_for_sync.remote.assert_not_awaited()
             else:
-                server.sync_with_ps.remote.assert_awaited_once_with(3, pause_generation=True)
+                server.pause_for_sync.remote.assert_awaited_once()
+                server.pull_model_for_sync.remote.assert_awaited_once_with(3)
+                server.resume_after_sync.remote.assert_awaited_once()
     finally:
         await coordinator.stop_busy_loop()
 

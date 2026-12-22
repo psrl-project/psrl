@@ -108,6 +108,11 @@ class NIXLWorker(Worker):
 
 
 class vLLMWorkerExtension:
+    def psrl_drain_mooncake_worker(self, config_path: str, timeout: float) -> bool:
+        from vllm_patches.mooncake import drain_worker
+
+        return drain_worker(config_path, timeout)
+
     def monkey_patch_model(self, vocab_size: int) -> None:
         """Apply model patches required before serving requests."""
         model = self.model_runner.model

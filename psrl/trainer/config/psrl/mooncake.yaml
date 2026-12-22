@@ -1,0 +1,24 @@
+# Dedicated, actor-owned Mooncake Store for multi-turn rollout.
+enable: false
+mode: embedded
+protocol: tcp
+device_name: ""
+enable_offload: false
+
+# Zero requests a free loopback port. The actor always starts its own Master.
+master_server_address: "127.0.0.1:0"
+startup_timeout_s: 60
+drain_timeout_s: 120
+
+# Empty selects the job log directory. Each launch gets a private subdirectory.
+runtime_dir: ""
+cache_prefix: psrl
+
+# Both sizes are per contributing rank. GB denotes 1024**3 bytes.
+global_segment_size: 8GB
+local_buffer_size: 1GB
+
+# vLLM 0.30 requires asynchronous loads.
+load_async: true
+lookup_async: false
+save_decode_cache: false

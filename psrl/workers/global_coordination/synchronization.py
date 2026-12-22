@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 
-from psrl.workers.elastic.cluster_topology import InstanceStatus
 from psrl.workers.gen.smg_adapter import build_weight_version_updates
 
 from .commands import CommandService
@@ -30,14 +29,6 @@ class WeightSynchronization:
             raise ValueError(f"Invalid parameter server version {version} for ready buffers {model.ready_buffers!r}.")
         model.ps_version = version
         model.ready_buffers.discard(version - 1)
-
-    async def quarantine(self, model: ModelState, replica_ids: list[str]) -> None:
-        for rid in replica_ids:
-            model.replicas[rid].status = InstanceStatus.UNKNOWN
-        await asyncio.gather(
-            *(model.replicas[rid].server.fail_sync.remote() for rid in replica_ids), return_exceptions=True
-        )
-        await self.gateway.eligibility(model, replica_ids, False)
 
     async def sync(
         self,
@@ -76,7 +67,7 @@ class WeightSynchronization:
                         model.target_versions[iid] = version
                 except BaseException:
                     await asyncio.gather(*pulls, return_exceptions=True)
-                    await self.quarantine(model, replica_ids)
+                    await self.lifecycle.quarantine(model, replica_ids)
                     quarantined = True
                     raise
                 finally:
@@ -101,7 +92,7 @@ class WeightSynchronization:
             if not transferred:
                 await asyncio.gather(*pulls, return_exceptions=True)
                 if not quarantined:
-                    await self.quarantine(model, replica_ids)
+                    await self.lifecycle.quarantine(model, replica_ids)
             raise
         finally:
             if not transferred:
@@ -122,7 +113,7 @@ class WeightSynchronization:
             await self.gateway.publish_versions(model, corrections)
             await asyncio.gather(*(model.replicas[rid].server.resume_after_sync.remote() for rid in replicas))
         except BaseException:
-            await self.quarantine(model, replicas)
+            await self.lifecycle.quarantine(model, replicas)
             raise
         finally:
             await operations.aclose()

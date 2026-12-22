@@ -158,9 +158,9 @@ PYTHONUNBUFFERED=1 python -m psrl.trainer.main_ppo --config-path=./config --conf
     psrl.lmcache.enable_p2p=True \
     psrl.lmcache.clear_on_weight_update=False \
     psrl.lmcache.multi_version_kv=True \
-    psrl.lmcache.p2p_transfer_channel=nixl \
-    psrl.lmcache.save_decode_cache=True \
-    psrl.lmcache.enable_async_loading=True \
+    psrl.lmcache.p2p_transfer_engine=nixl \
+    psrl.lmcache.l1_align_bytes=65536 \
+    psrl.rollout_coordination.partial_rollout.enable=True \
     psrl.rollout_coordination.routing_strategy.kv_transfer.enable=True \
     psrl.rollout_coordination.routing_strategy.kv_transfer.transfer_mode=async \
     psrl.rollout_coordination.sync_and_mig_strategy.mig.enable=True \
@@ -184,6 +184,7 @@ PYTHONUNBUFFERED=1 python -m psrl.trainer.main_ppo --config-path=./config --conf
     gen_actor_rollout_ref.rollout.gpu_memory_utilization=0.8 \
     gen_actor_rollout_ref.rollout.tensor_model_parallel_size=${GEN_TP} \
     gen_actor_rollout_ref.rollout.pipeline_model_parallel_size=${GEN_PP} \
+    gen_actor_rollout_ref.rollout.enable_prefix_caching=True \
     gen_actor_rollout_ref.rollout.enable_chunked_prefill=True \
     gen_actor_rollout_ref.rollout.max_num_batched_tokens=${packing_length} \
     gen_actor_rollout_ref.rollout.temperature=${temperature} \
@@ -191,6 +192,7 @@ PYTHONUNBUFFERED=1 python -m psrl.trainer.main_ppo --config-path=./config --conf
     gen_actor_rollout_ref.rollout.top_k=${top_k} \
     gen_actor_rollout_ref.rollout.multi_turn.enable=True \
     gen_actor_rollout_ref.rollout.multi_turn.max_turns=$max_turns \
+    gen_actor_rollout_ref.rollout.agent.default_agent_loop=mini_swe_agent \
     gen_actor_rollout_ref.rollout.agent.agent_loop_config_path=$agent_loop_config_path \
     gen_actor_rollout_ref.rollout.agent.env.name=mini_swe_env \
     gen_actor_rollout_ref.rollout.agent.data.name=mini_swe_agent_data \
@@ -233,11 +235,9 @@ PYTHONUNBUFFERED=1 python -m psrl.trainer.main_ppo --config-path=./config --conf
     train_actor_rollout_ref.actor.ppo_mini_batch_size=${train_prompt_mini_bsz} \
     train_actor_rollout_ref.actor.megatron.param_offload=False \
     train_actor_rollout_ref.actor.megatron.optimizer_offload=${offload} \
-    train_actor_rollout_ref.actor.megatron.grad_offload=${offload} \
     train_actor_rollout_ref.actor.megatron.tensor_model_parallel_size=${TRAIN_TP} \
     train_actor_rollout_ref.actor.megatron.pipeline_model_parallel_size=${TRAIN_PP} \
     train_actor_rollout_ref.actor.megatron.context_parallel_size=${TRAIN_CP} \
-    train_actor_rollout_ref.actor.megatron.vanilla_mbridge=False \
     train_actor_rollout_ref.actor.megatron.use_dist_checkpointing=True \
     train_actor_rollout_ref.actor.megatron.dist_checkpointing_path=${DIST_CKPT_PATH} \
     +train_actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method=uniform \

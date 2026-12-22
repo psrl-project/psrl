@@ -30,6 +30,8 @@ class ReplicaState:
     dp_size: int
     status: InstanceStatus = InstanceStatus.AWAKEN
     operation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # A forced sleep can change UNKNOWN to ASLEEP without reopening gRPC.
+    needs_sync_recovery: bool = False
 
 
 @dataclass

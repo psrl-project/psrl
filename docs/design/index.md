@@ -62,6 +62,13 @@ Trajectory-level version binding with the Reserve/Occupy/Consume protocol for bo
 LMCache integration for CPU offloading, prefix reuse, and cross-instance P2P KV transfer.
 :::
 
+:::{grid-item-card} Mooncake Store
+:link: mooncake_store
+:link-type: doc
+
+Configure private DRAM storage and compare prefix recovery with APC and LMCache.
+:::
+
 :::{grid-item-card} {octicon}`pulse;1.5em` Resource Elasticity
 :link: resource_elasticity
 :link-type: doc
@@ -85,5 +92,6 @@ parameter_server
 flexible_rollout
 staleness_control
 kv_cache
+mooncake_store
 resource_elasticity
 ```

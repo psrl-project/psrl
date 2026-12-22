@@ -38,7 +38,7 @@ ARG TRANSFORMER_ENGINE_REF=v2.17
 ARG DEEPEP_REF=73b6ea4
 ARG GDRCOPY_REF=v2.5.1
 ARG NVSHMEM_VERSION=3.3.24
-ARG MOONCAKE_VERSION=0.3.10.post2
+ARG MOONCAKE_VERSION=0.3.14
 ARG FLASH_ATTN_VERSION=2.8.3.post1
 # No tagged FlashAttention-3 release contains the upstream CUDA 13 toolchain
 # path yet. Pin a `main` commit that uses CUDA 13's system `nvcc`, adds the

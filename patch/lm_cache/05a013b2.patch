@@ -34,10 +34,18 @@ index 9ca40a4..7237b4b 100644
      def pop_items_for_offload(self, count: int) -> list[PendingStoreItem]:
          """Return up to ``count`` finished requests in insertion order.
 diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
-index 8a58699..7c49b34 100644
+index 8a58699fd123d04f55982aba60585d0c11a7038e..5ba94a3306cc430142fbee251f4cc684374e6c79 100644
 --- a/lmcache/integration/vllm/lmcache_mp_connector.py
 +++ b/lmcache/integration/vllm/lmcache_mp_connector.py
-@@ -580,6 +580,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -574,12 +574,19 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+
+         dcp_size = parallel_strategy.dcp_size
+         self._dcp_size = dcp_size
++        # Both roles track the requests whose blocks vLLM retains for a STORE.
++        self._delay_free_req_ids: set[str] = set()
+
+         # Lazy offload configuration: when enabled, store operations are
+         # deferred until some threshold is reached, rather than submitted at every step
          self.lazy_offload = vllm_config.kv_transfer_config.get_from_extra_config(
              "lmcache.mp.lazy_offload", False
          )
@@ -46,18 +54,123 @@ index 8a58699..7c49b34 100644
 +        self.report_block_allocations = vllm_config.kv_transfer_config.get_from_extra_config(
 +            "lmcache.mp.report_block_allocations", True
 +        )
- 
+
          if self.role == KVConnectorRole.SCHEDULER:
              # Banner from the scheduler role only, so tensor-parallel
-@@ -1526,6 +1531,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -756,6 +763,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         """
+         metadata = self._get_connector_metadata()
+         assert isinstance(metadata, LMCacheMPConnectorMetadata)
++        self._delay_free_req_ids.update(metadata.delay_free_req_ids)
+
+         request_ids = []
+         ops = []
+@@ -906,11 +914,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+             call to this method (this call or a prior one).
+         """
+         if self.lazy_offload:
+-            val = self.worker_adapter.get_finished_with_lazy_offload()
+-        else:
+-            val = self.worker_adapter.get_finished(finished_req_ids)
+-        # logger.error("Finished req ids: %s, %s", val[0], val[1])
+-        return val
++            return self.worker_adapter.get_finished_with_lazy_offload()
++
++        sending, receiving = self.worker_adapter.get_finished(finished_req_ids)
++        # The adapter also reports requests without a STORE for telemetry.
++        # vLLM may already have freed these when their RETRIEVE completed.
++        finished = self._delay_free_req_ids.intersection(sending or ())
++        self._delay_free_req_ids.difference_update(finished)
++        return finished, receiving
+
+     def build_connector_worker_meta(self):
+         if not self.lazy_offload:
+@@ -1210,6 +1221,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         """
+         metadata = LMCacheMPConnectorMetadata()
+         metadata.need_flush_before_forward = _has_preemption_reqs(scheduler_output)
++        metadata.delay_free_req_ids = self._delay_free_req_ids
++        self._delay_free_req_ids = set()
+
+         self._process_retrieve_requests(metadata)
+         self._process_new_requests(scheduler_output, metadata)
+@@ -1284,6 +1297,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+                 "num_lmcache_extra_cached_tokens": max(0, num_lmcache - num_vllm),
+             }
+
++        # A new tracker after preemption starts with no scheduled STORE.
++        tracker = self.request_trackers.get(request.request_id)
++        delay_free = tracker is not None and tracker.store_scheduled
++
+         # Clean up request tracker to prevent memory leak
+         self._cleanup_request_tracker(request.request_id)
+
+@@ -1297,7 +1314,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+         if self.lazy_offload:
+             self._pending_store.mark_req_finished(request.request_id)
+             return False, (return_params or None)
+-        return True, (return_params or None)
++        if delay_free:
++            self._delay_free_req_ids.add(request.request_id)
++        return delay_free, (return_params or None)
+
+     def request_finished_all_groups(
+         self,
+@@ -1427,6 +1446,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+                     self._pending_store.add(r_meta)
+                 else:
+                     metadata.add_request_metadata(r_meta)
++                    request_tracker.store_scheduled = True
+         # if scheduler_output.total_num_scheduled_tokens is 0,
+         # vllm `gpu_model_runner` will call `kv_connector_no_forward`
+         # in `execute_model`, which will result in lose some store ops.
+@@ -1468,6 +1488,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+                     self._pending_store.add(r_meta)
+                 else:
+                     metadata.add_request_metadata(r_meta)
++                    request_tracker.store_scheduled = True
+         # if scheduler_output.total_num_scheduled_tokens is 0,
+         # vllm `gpu_model_runner` will call `kv_connector_no_forward`
+         # in `execute_model`, which will result in lose some store ops.
+@@ -1526,6 +1547,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
          For cached requests: only newly appended block_ids and token_ids.
          The L0 allocation telemetry is flat today, so HMA reports engine group 0.
          """
 +        if not self.report_block_allocations:
 +            return
          records: list[RequestAllocationRecord] = []
- 
+
          # New requests: send all tokens covering all allocated blocks so
+diff --git a/lmcache/integration/vllm/lmcache_mp_metadata.py b/lmcache/integration/vllm/lmcache_mp_metadata.py
+index 8b2b05d42e6d5df99bc8780a0fbaa96d2b60d388..84019da7e7c09323a4bac2f23f42fd626e2f1cb9 100644
+--- a/lmcache/integration/vllm/lmcache_mp_metadata.py
++++ b/lmcache/integration/vllm/lmcache_mp_metadata.py
+@@ -65,6 +65,9 @@ class LMCacheMPRequestTracker:
+     # requests.
+     num_stored_tokens: int = 0
+
++    # Lookup hits also count toward `num_stored_tokens`. Only a STORE needs a wait.
++    store_scheduled: bool = False
++
+     # Staging load operation -- save vllm and lmcache hit tokens during lookup
+     num_vllm_hit_tokens: int = 0
+     num_lmcache_hit_tokens: int = 0
+@@ -84,6 +87,7 @@ class LMCacheMPRequestTracker:
+         self.all_token_ids = request.all_token_ids
+         self.allocated_block_ids = {}
+         self.num_stored_tokens = 0
++        self.store_scheduled = False
+         self.num_vllm_hit_tokens = 0
+         self.num_lmcache_hit_tokens = 0
+         self.state = LMCacheMPRequestState.PREFETCHING
+@@ -359,6 +363,7 @@ class LMCacheMPConnectorMetadata(KVConnectorMetadata):
+         super().__init__()
+         self.requests: list[LMCacheMPRequestMetadata] = []
+         self.need_flush_before_forward: bool = False
++        self.delay_free_req_ids: set[str] = set()
+
+     def add_request_metadata(self, request_metadata: LMCacheMPRequestMetadata):
+         self.requests.append(request_metadata)
 diff --git a/lmcache/v1/distributed/api.py b/lmcache/v1/distributed/api.py
 index ab8876c..ba67d96 100644
 --- a/lmcache/v1/distributed/api.py
@@ -2947,6 +3060,157 @@ index 0000000..f7b8eb0
 +        keys=tuple(obj_key for group_keys in resolved for obj_key in group_keys),
 +        prefix_hashes=prefix_hashes,
 +    )
+diff --git a/lmcache/v1/multiprocess/transfer_context/pickle.py b/lmcache/v1/multiprocess/transfer_context/pickle.py
+index 8628380..a7b9335 100644
+--- a/lmcache/v1/multiprocess/transfer_context/pickle.py
++++ b/lmcache/v1/multiprocess/transfer_context/pickle.py
+@@ -2,7 +2,9 @@
+ """Pickle-based EngineDrivenContext implementation for multiprocess mode."""
+
+ # Standard
++from dataclasses import replace
+ import pickle
++import time
+
+ # Third Party
+ import torch
+@@ -15,6 +17,14 @@ from lmcache.v1.multiprocess.transfer_context.base import (
+ )
+ from lmcache.v1.multiprocess.transport.base import RequestClient
+
++# Bound transient copies and keep each MessagePack binary below its uint32 limit.
++_BATCH_BYTES = 128 * 1024 * 1024
++_PICKLE_OVERHEAD = 4096
++
++
++def _remaining(deadline: float) -> float:
++    return max(0.0, deadline - time.monotonic())
++
+
+ class EngineDrivenContextPickle(EngineDrivenContext):
+     """Pickle-based implementation of :class:`EngineDrivenContext`.
+@@ -35,12 +45,33 @@ class EngineDrivenContextPickle(EngineDrivenContext):
+         mq_timeout: float,
+     ) -> None:
+         super().__init__(metadata, req_client, mq_timeout)
++        # DCP can give each worker fewer physical slots than logical tokens.
++        self._chunk_size = req_client.get_chunk_size().result(timeout=mq_timeout)
++        shape = self.layout_desc.shapes[0]
++        chunk_bytes = shape.numel() * self.layout_desc.dtypes[0].itemsize
++        if chunk_bytes + 2 * _PICKLE_OVERHEAD >= 2**32:
++            raise ValueError(
++                "A single chunk exceeds MessagePack capacity. Reduce chunk size."
++            )
++        self._batch_size = max(
++            1, (_BATCH_BYTES - _PICKLE_OVERHEAD) // (chunk_bytes + _PICKLE_OVERHEAD)
++        )
++
++    def _batches(self, key: IPCCacheServerKey) -> list[IPCCacheServerKey]:
++        """Keep the full sequence for prefix hashing. Slice only the token range."""
++        step = self._batch_size * self._chunk_size
++        if key.end - key.start <= step:
++            return [key]
++        return [
++            replace(key, start=start, end=min(start + step, key.end))
++            for start in range(key.start, key.end, step)
++        ]
+
+     def prepare_store(
+         self, key: IPCCacheServerKey, instance_id: int
+     ) -> tuple[list[torch.Tensor], list[int]] | None:
+         """Send PREPARE_STORE RPC. For pickle, returns no pre-allocated buffers."""
+-        future = self.req_client.prepare_store(key, instance_id)
++        future = self.req_client.prepare_store(self._batches(key)[0], instance_id)
+         try:
+             future.result(timeout=self.mq_timeout)
+         except TimeoutError:
+@@ -55,12 +86,30 @@ class EngineDrivenContextPickle(EngineDrivenContext):
+         Returns:
+             ``True`` on success, ``False`` on failure or timeout.
+         """
+-        serialised = pickle.dumps(chunks)
+-        future = self.req_client.commit_store(key, instance_id, serialised)
+-        try:
+-            return bool(future.result(timeout=self.mq_timeout))
+-        except TimeoutError:
++        if len(chunks) * self._chunk_size != key.end - key.start:
+             return False
++        deadline = time.monotonic() + self.mq_timeout
++        for index, batch in enumerate(self._batches(key)):
++            offset = index * self._batch_size
++            # Pickling a tensor view serializes its entire backing storage.
++            data = pickle.dumps(
++                [
++                    t.clone() if t.untyped_storage().nbytes() > t.nbytes else t
++                    for t in chunks[offset : offset + self._batch_size]
++                ]
++            )
++            try:
++                if index:
++                    prepare = self.req_client.prepare_store(batch, instance_id)
++                    prepare.result(timeout=_remaining(deadline))
++                if not _remaining(deadline):
++                    return False
++                future = self.req_client.commit_store(batch, instance_id, data)
++                if not future.result(timeout=_remaining(deadline)):
++                    return False
++            except TimeoutError:
++                return False
++        return True
+
+     def prepare_retrieve(
+         self, key: IPCCacheServerKey, instance_id: int
+@@ -70,24 +119,40 @@ class EngineDrivenContextPickle(EngineDrivenContext):
+         Returns:
+             Chunks on hit, or None on miss/timeout.
+         """
+-        future = self.req_client.prepare_retrieve(key, instance_id)
+-        try:
+-            response = future.result(timeout=self.mq_timeout)
+-        except TimeoutError:
+-            return None
+-        if not response.success or not response.data:
+-            return None
+-        chunks: list[torch.Tensor] = pickle.loads(response.data)
++        chunks: list[torch.Tensor] | None = []
++        deadline = time.monotonic() + self.mq_timeout
++        for batch in self._batches(key):
++            # Even after a miss, submit every range to release its prefetch locks.
++            future = self.req_client.prepare_retrieve(batch, instance_id)
++            try:
++                response = future.result(timeout=_remaining(deadline))
++                if not response.success or not response.data:
++                    chunks = None
++                elif chunks is not None:
++                    part = pickle.loads(response.data)
++                    if len(part) * self._chunk_size != batch.end - batch.start:
++                        chunks = None
++                    else:
++                        chunks.extend(part)
++            except TimeoutError:
++                chunks = None
++            if batch.end != key.end:
++                self._finish_batch(batch, instance_id, _remaining(deadline))
+         return chunks
+
+     def commit_retrieve(self, key: IPCCacheServerKey, instance_id: int) -> bool:
+         """Send COMMIT_RETRIEVE (no-op for pickle path)."""
++        self._finish_batch(self._batches(key)[-1], instance_id, self.mq_timeout)
++        return True
++
++    def _finish_batch(
++        self, key: IPCCacheServerKey, instance_id: int, timeout: float
++    ) -> None:
+         future = self.req_client.commit_retrieve(key, instance_id)
+         try:
+-            future.result(timeout=self.mq_timeout)
++            future.result(timeout=timeout)
+         except TimeoutError:
+             pass
+-        return True
+
+     def close(self) -> None:
+         """No-op: the pickle path holds no persistent resources."""
 diff --git a/lmcache/v1/multiprocess/transport/grpc_impl/_proto_gen/common_pb2.pyi b/lmcache/v1/multiprocess/transport/grpc_impl/_proto_gen/common_pb2.pyi
 index bc49016..0c6eeb8 100644
 --- a/lmcache/v1/multiprocess/transport/grpc_impl/_proto_gen/common_pb2.pyi
@@ -3001,3 +3265,28 @@ index 1355823..1b66cba 100644
              )
          )
          request_id = uuid.uuid4().hex
+diff --git a/requirements/common.txt b/requirements/common.txt
+--- a/requirements/common.txt
++++ b/requirements/common.txt
+@@ -13,10 +13,10 @@
+ numpy<=2.2.6
+ numba
+ nvtx
+-opentelemetry-api >= 1.20.0, <= 1.40.0
++opentelemetry-api >= 1.20.0, < 2
+ opentelemetry-sdk >= 1.20.0
+ opentelemetry-exporter-otlp >= 1.20.0
+-opentelemetry-exporter-prometheus >= 0.50b0, <= 0.61b0
++opentelemetry-exporter-prometheus >= 0.50b0, < 1
+ prometheus_client >= 0.18.0, <= 0.24.1
+ psutil
+ py-cpuinfo
+@@ -26,7 +26,7 @@
+ pyyaml
+ pyzmq >= 25.0.0
+ grpcio>=1.78.0
+-protobuf>=6.31.1,<7
++protobuf>=7.35.1,<8
+ redis
+ safetensors
+ setuptools>=77.0.3,<81.0.0
