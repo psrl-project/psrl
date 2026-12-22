@@ -208,6 +208,14 @@ class GlobalCoordinator:
         results = await asyncio.gather(*tasks, return_exceptions=True)
         pending_syncs = {task for model in self.models.values() for task in model.sync_tasks.values()}
         results.extend(await asyncio.gather(*pending_syncs, return_exceptions=True))
+        rollout = self.models[ROLLOUT_SCOPE]
+
+        async def shutdown_server(rid: str) -> None:
+            await rollout.replicas[rid].server.shutdown.remote()
+
+        results.extend(
+            await asyncio.gather(*(shutdown_server(rid) for rid in rollout.replica_ids()), return_exceptions=True)
+        )
         failures = [result for result in results if isinstance(result, BaseException)]
         for model in self.models.values():
             try:

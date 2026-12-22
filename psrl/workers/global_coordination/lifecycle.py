@@ -89,6 +89,48 @@ class ReplicaLifecycle:
         awake = {rid for rid, asleep in zip(replica_ids, sleeping, strict=True) if not asleep}
         return [iid for iid in instance_ids if iid[0] in awake]
 
+    async def pull_and_publish(self, model: ModelState, rid: str, required_version: int) -> None:
+        """Publish the version actually loaded by the replica to every data parallel rank."""
+        version = await model.replicas[rid].server.pull_model_for_sync.remote(required_version)
+        await self._publish_loaded_versions(model, {rid: version})
+
+    async def _publish_loaded_versions(self, model: ModelState, versions: dict[str, int]) -> None:
+        """Publish all loaded replicas together and commit only after gateway acknowledgement."""
+        loaded = {iid: versions[iid[0]] for iid in model.versions if iid[0] in versions}
+        updates = []
+        for iid, version in loaded.items():
+            updates.extend(build_weight_version_updates([iid], version))
+        await self.gateway.publish_versions(model, updates)
+        for iid, version in loaded.items():
+            model.set_version(iid, version)
+            model.target_versions[iid] = version
+
+    async def sync_replica(self, model: ModelState, rid: str, required_version: int) -> None:
+        """Keep admission closed until the gateway has accepted the loaded version."""
+        replica = model.replicas[rid]
+        try:
+            await replica.server.pause_for_sync.remote()
+            await self.pull_and_publish(model, rid, required_version)
+            await replica.server.resume_after_sync.remote()
+            replica.needs_sync_recovery = False
+        except BaseException:
+            await self.quarantine(model, [rid])
+            raise
+
+    async def quarantine(self, model: ModelState, replica_ids: list[str]) -> None:
+        """
+        Exclude failed replicas from synchronization and routing until recovery.
+        """
+        for rid in replica_ids:
+            model.replicas[rid].status = InstanceStatus.UNKNOWN
+            model.replicas[rid].needs_sync_recovery = True
+
+        async def fail_sync(rid: str) -> None:
+            await model.replicas[rid].server.fail_sync.remote()
+
+        await asyncio.gather(*(fail_sync(rid) for rid in replica_ids), return_exceptions=True)
+        await self.gateway.eligibility(model, replica_ids, False)
+
     async def sleep(self, model: ModelState, instance_ids: list) -> bool:
         replica_ids = sorted({iid[0] for iid in model.expand_instances(instance_ids)})
         async with await model.reserve(replica_ids):
@@ -139,12 +181,10 @@ class ReplicaLifecycle:
                 if model.dynamic_weights:
                     method = replica.server.nixl_wake_up if self.use_nixl else replica.server.wake_up
                     await method.remote()
-                    version = await replica.server.pull_model_for_sync.remote(model.ps_version)
-                    instances = [iid for iid in model.versions if iid[0] == rid]
-                    await self.gateway.publish_versions(model, build_weight_version_updates(instances, version))
-                    for iid in instances:
-                        model.set_version(iid, version)
-                        model.target_versions[iid] = version
+                    if replica.needs_sync_recovery:
+                        await self.sync_replica(model, rid, model.ps_version)
+                    else:
+                        await self.pull_and_publish(model, rid, model.ps_version)
                 else:
                     await replica.server.wake_up.remote()
 
@@ -187,12 +227,19 @@ class ReplicaLifecycle:
 
     async def initial_pull(self, model: ModelState, tag: str = "rollout") -> None:
         self.require_dynamic(model)
-        await asyncio.gather(*(model.replicas[rid].server.pull_model.remote() for rid in model.replica_ids(tag)))
-        instances = model.instances(tag)
-        await self.gateway.publish_versions(model, build_weight_version_updates(instances, model.ps_version))
-        for iid in instances:
-            model.set_version(iid, model.ps_version)
-            model.target_versions[iid] = model.ps_version
+        replicas = model.replica_ids(tag)
+        version = model.ps_version
+
+        async def load(rid: str) -> int:
+            server = model.replicas[rid].server
+            if version:
+                return await server.pull_model_for_sync.remote(version)
+            # Version zero still needs a real load because the engine starts with dummy weights.
+            await server.pull_model.remote()
+            return 0
+
+        loaded = await asyncio.gather(*(load(rid) for rid in replicas))
+        await self._publish_loaded_versions(model, dict(zip(replicas, loaded, strict=True)))
 
     @staticmethod
     def require_dynamic(model: ModelState) -> None:

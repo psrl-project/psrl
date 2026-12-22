@@ -20,6 +20,7 @@ defaults:
   - buffer_post_process@buffer_post_process
   - tms@tms
   - lmcache@lmcache
+  - mooncake@mooncake
   - rollout_gateway@rollout_gateway
   - _self_
 

@@ -18,6 +18,8 @@ import logging
 
 from smg_grpc_servicer.vllm.servicer import VllmEngineServicer
 
+import grpc
+from psrl.utils.kv_cache import KVCacheManager
 from psrl.workers.gen.lmcache_kv_events import LMCacheKvEventBridge
 
 psrl_logger = logging.getLogger(__file__)
@@ -47,21 +49,49 @@ class _MetadataGate:
         return getattr(self._context, name)
 
 
+class _VersionedEngine:
+    """Apply the LMCache tag at SMG's admitted request boundary."""
+
+    def __init__(self, engine, manager: KVCacheManager) -> None:
+        self._engine = engine
+        self._manager = manager
+
+    async def add_request(self, *, params, **kwargs):
+        # SMG builds sampling parameters before waiting for a paused engine to finish loading weights.
+        self._manager.tag_request(params)
+        return await self._engine.add_request(params=params, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+
 class PSRLVllmEngineServicer(VllmEngineServicer):
     """`VllmEngineServicer` that also forwards the node's LMCache events."""
 
-    def __init__(self, *args, lmcache_bridge: LMCacheKvEventBridge | None = None, **kwargs) -> None:
-        """
-        Initialize the servicer.
-
-        Args:
-            *args: Positional arguments forwarded to `VllmEngineServicer`.
-            lmcache_bridge: Bridge for this node's off-GPU events, or None to
-                serve only the native vLLM stream.
-            **kwargs: Keyword arguments forwarded to `VllmEngineServicer`.
-        """
+    def __init__(
+        self,
+        *args,
+        cache_aware: bool = False,
+        lmcache_bridge: LMCacheKvEventBridge | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(*args, **kwargs)
+        manager = self.kv_cache_manager
         self._lmcache_bridge = lmcache_bridge
+        if manager is None or not manager.enabled:
+            return
+        if manager.config.multi_version_kv:
+            self.engine = _VersionedEngine(self.engine, manager)
+        if lmcache_bridge is None and cache_aware and manager.config.enable_kv_events:
+            self._lmcache_bridge = LMCacheKvEventBridge(
+                f"http://127.0.0.1:{manager.config.http_port}", current_version=lambda: manager.current_version
+            )
+
+    async def TransferKv(self, request, context):
+        """Reject peer transfers before SMG reads LMCache-specific instance metadata."""
+        if self.kv_cache_manager is None or not self.kv_cache_manager.enabled:
+            return await context.abort(grpc.StatusCode.UNIMPLEMENTED, "KV transfer requires LMCache.")
+        return await super().TransferKv(request, context)
 
     async def SubscribeKvEvents(self, request, context):
         """Stream GPU and off-GPU cache events as one monotonic sequence."""
