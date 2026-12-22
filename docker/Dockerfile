@@ -21,8 +21,8 @@ ARG INSTALL_FLASH_ATTN_3=1
 # Source revisions are build arguments so downstream releases can update one
 # component without rewriting the installation graph. Patch compatibility must
 # be revalidated whenever one of these defaults changes.
-ARG UCX_REF=v1.20.0
-ARG NIXL_REF=v1.2.0
+ARG UCX_REF=v1.23.x
+ARG NIXL_REF=v1.5.2
 ARG VLLM_REF=v0.30.0
 ARG VERL_REF=dc709af
 ARG TRANSFER_QUEUE_REF=434f8c476b4be24bc087e6e95070e64efcc739f9
@@ -247,8 +247,14 @@ COPY patch/vllm/v0.30.0.patch ${PSRL_PATCH_DIR}/vllm.patch
 COPY patch/verl/dc709af.patch ${PSRL_PATCH_DIR}/verl.patch
 COPY patch/lm_cache/05a013b2.patch ${PSRL_PATCH_DIR}/lm_cache.patch
 
-# UCX and NIXL provide the PSRL model-transfer data plane. NIXL v1.2.0 follows
-# the upstream CUDA 13 source-packaging flow without the legacy PSRL patch.
+# UCX and NIXL provide the PSRL model-transfer data plane. GDRCopy is installed
+# first so UCX configures with --with-gdrcopy against gdrapi.h and libgdrapi.
+RUN git clone --depth 1 --branch ${GDRCOPY_REF} \
+        https://github.com/NVIDIA/gdrcopy.git /root/gdrcopy && \
+    make -C /root/gdrcopy -j${MAX_JOBS} prefix=/usr/local lib_install && \
+    ldconfig && \
+    rm -rf /root/gdrcopy
+
 RUN --mount=type=cache,target=/root/.cache/uv \
     git clone https://github.com/openucx/ucx.git /root/ucx-source && \
     git -C /root/ucx-source checkout ${UCX_REF} && \
@@ -268,6 +274,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         --with-rdmacm \
         --with-mlx5 \
         --with-dm \
+        --with-gdrcopy \
         --enable-mt && \
     make -j${MAX_JOBS} && \
     make -j${MAX_JOBS} install-strip && \
@@ -311,12 +318,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Match vLLM's DeepEP v2 installation path. The helper installs the pinned
 # DeepEP revision and its legacy NVSHMEM backend for workloads that still use it.
-RUN git clone --depth 1 --branch ${GDRCOPY_REF} \
-        https://github.com/NVIDIA/gdrcopy.git /root/gdrcopy && \
-    make -C /root/gdrcopy -j${MAX_JOBS} prefix=/usr/local lib_install && \
-    ldconfig && \
-    rm -rf /root/gdrcopy
-
 RUN --mount=type=cache,target=/root/.cache/uv \
     cd ${PSRL_THIRD_PARTY}/vllm && \
     NVSHMEM_VER=${NVSHMEM_VERSION} \
