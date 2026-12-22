@@ -3,28 +3,13 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 import numpy as np
 
 MAX_SAMPLER_CAPTURE_WIDTH = 1 << 20
 RESPONSES_LOGPROBS_INCLUDE = "message.output_text.logprobs"
-
-
-def capture_width(mode: str, max_tokens: int) -> int:
-    """Return the per-token wire width the gateway emits for a capture mode.
-
-    - ``topk``: ``max_tokens`` columns.
-    - ``support``: ``max_tokens`` support slots plus one completeness sentinel slot.
-    """
-    if mode not in ("disabled", "topk", "support") or max_tokens < 1:
-        raise ValueError("Invalid sampler distribution mode or sampler_max_tokens budget.")
-    width = 0 if mode == "disabled" else max_tokens + (mode == "support")
-    if width > MAX_SAMPLER_CAPTURE_WIDTH:
-        raise ValueError(
-            f"sampler_max_tokens resolves to width {width}, above the protocol limit {MAX_SAMPLER_CAPTURE_WIDTH}."
-        )
-    return width
 
 
 @dataclass(frozen=True)
@@ -36,31 +21,50 @@ class SamplerCapture:
     compact_support: bool = True
     strict: bool = False
 
+    def __post_init__(self) -> None:
+        if self.mode not in ("disabled", "topk", "support"):
+            raise ValueError(f"Unknown sampler_distribution mode {self.mode!r}.")
+        if self.budget < 1 or self.width > MAX_SAMPLER_CAPTURE_WIDTH:
+            raise ValueError(f"Invalid sampler_max_tokens budget {self.budget!r} for mode {self.mode!r}.")
+
     @property
     def enabled(self) -> bool:
         return self.mode != "disabled"
 
     @property
     def width(self) -> int:
-        return capture_width(self.mode, self.budget)
+        # Support capture needs one extra column to prove that no finite entry was dropped.
+        return self.budget + (self.mode == "support") if self.enabled else 0
+
+    def validate_sampling(self, params: Mapping) -> None:
+        """Check the sampling policy against the requested head layout."""
+        if not self.enabled:
+            return
+        if float(params.get("temperature", 1.0)) <= 0:
+            raise ValueError("Sampler distribution capture requires positive temperature.")
+        if float(params.get("min_p", 0.0)) > 0:
+            raise ValueError("Sampler distribution capture requires min_p=0.")
+        top_p = float(params.get("top_p", 1.0))
+        top_k = int(params.get("top_k", -1))
+        if self.mode == "topk" and (top_p < 1 or top_k > 0):
+            raise ValueError("Truncated sampling requires sampler_distribution=support.")
+        if self.mode == "support" and top_p == 1 and top_k > self.budget:
+            raise ValueError(f"Sampling top_k={top_k} exceeds sampler_max_tokens={self.budget}.")
 
     @classmethod
     def from_rollout_config(cls, rollout_config) -> SamplerCapture:
+        mode = rollout_config.get("sampler_distribution", "disabled")
+        if mode == "auto":
+            mode = "support" if rollout_config["top_p"] < 1 or rollout_config["top_k"] > 0 else "topk"
         return cls(
-            mode=rollout_config.get("sampler_distribution", "disabled"),
+            mode=mode,
             budget=int(rollout_config.get("sampler_max_tokens", 32)),
             compact_support=bool(rollout_config.get("sampler_compact_support", True)),
             strict=bool(rollout_config.get("sampler_strict_validation", False)),
         )
 
 
-def resolve_capture_mode(mode: str, *, top_p: float, top_k: int) -> str:
-    """Resolve ``auto`` from sampling parameters (truncated -> support, untruncated -> topk)."""
-    if mode == "disabled":
-        return "disabled"
-    if mode == "auto":
-        return "support" if float(top_p) < 1.0 or int(top_k) > 0 else "topk"
-    return mode
+DISABLED_CAPTURE = SamplerCapture()
 
 
 def configure_capture(body: dict, capture: SamplerCapture, *, protocol: str) -> None:
@@ -70,7 +74,7 @@ def configure_capture(body: dict, capture: SamplerCapture, *, protocol: str) -> 
     if protocol in ("chat", "responses"):
         if protocol == "chat":
             body["logprobs"] = True
-        body["top_logprobs"] = 0
+        body.setdefault("top_logprobs", 0)
         if protocol == "responses":
             include = body.get("include")
             if include is None:
@@ -82,15 +86,11 @@ def configure_capture(body: dict, capture: SamplerCapture, *, protocol: str) -> 
             if RESPONSES_LOGPROBS_INCLUDE not in items:
                 items.append(RESPONSES_LOGPROBS_INCLUDE)
             body["include"] = items
-    body["sampler_top_logprobs"] = capture.width
-    if not capture.enabled:
-        return
-    if float(body.get("temperature", 1.0)) <= 0:
-        raise ValueError("Sampler distribution capture requires positive temperature.")
-    if float(body.get("min_p", 0.0)) > 0:
-        raise ValueError("Sampler distribution capture requires min_p=0.")
-    if capture.mode == "topk" and (float(body.get("top_p", 1.0)) < 1 or int(body.get("top_k", -1)) > 0):
-        raise ValueError("Truncated sampling requires sampler_distribution=support.")
+    if capture.enabled:
+        capture.validate_sampling(body)
+        body["sampler_top_logprobs"] = capture.width
+    else:
+        body.pop("sampler_top_logprobs", None)
 
 
 @dataclass(frozen=True)
@@ -156,11 +156,9 @@ class SamplerDistribution:
             distribution._validate_sampled(sampled)
         return distribution
 
-    def _validate_sampled(self, sampled: list) -> None:
+    def _validate_sampled(self, sampled: Iterable[tuple[float, int]]) -> None:
         """Validate per-row ID uniqueness, probability mass, and sampled-token agreement."""
-        if len(sampled) != len(self):
-            raise ValueError("Sampler distribution row count does not match sampled tokens.")
-        for row, (sample_logprob, sample_id) in enumerate(sampled):
+        for row, (sample_logprob, sample_id) in zip(range(len(self)), sampled, strict=True):
             if not np.isfinite(sample_logprob) or sample_logprob > 1e-6 or sample_id < 0:
                 raise ValueError(f"Invalid sampled token or log probability at row {row}.")
             start, end = self.offsets[row : row + 2]
@@ -177,7 +175,13 @@ class SamplerDistribution:
                 raise ValueError(f"Sampler head and sampled log probability disagree at row {row}.")
 
     @classmethod
-    def from_topk_rows(cls, token_ids, log_probs, sampled: list, *, strict: bool = False) -> SamplerDistribution:
+    def from_topk_rows(
+        cls,
+        token_ids: np.ndarray,
+        log_probs: np.ndarray,
+        *,
+        sampled: Iterable[tuple[float, int]] | None = None,
+    ) -> SamplerDistribution:
         """Build a distribution from a fixed-width `/generate` head (`-inf` marks support completeness)."""
         ids = np.asarray(token_ids)
         logps = np.asarray(log_probs, dtype=np.float32)
@@ -189,21 +193,23 @@ class SamplerDistribution:
         sentinel = np.isneginf(logps)
         if np.any((~finite) & (~sentinel)):
             raise ValueError("Sampler rows contain NaN or positive infinity.")
-        if np.any(logps[finite] > 1e-6) or np.any(ids[finite] < 0) or np.any(ids[finite] > np.iinfo(np.int32).max):
-            raise ValueError("Sampler rows contain invalid IDs or log probabilities.")
         if np.any(np.maximum.accumulate(sentinel, axis=-1) & finite):
             raise ValueError("Finite sampler entries must precede the support sentinel.")
+        flat_ids = ids[finite]
+        flat_log_probs = logps[finite]
+        if np.any(flat_log_probs > 1e-6) or np.any(flat_ids < 0) or np.any(flat_ids > np.iinfo(np.int32).max):
+            raise ValueError("Sampler rows contain invalid IDs or log probabilities.")
         complete = sentinel.any(-1)
         counts = finite.sum(-1)
         offsets = np.zeros(len(ids) + 1, dtype=np.int64)
         np.cumsum(counts, out=offsets[1:])
         distribution = cls(
             offsets=offsets,
-            token_ids=ids[finite].astype(np.int32, copy=False),
-            log_probs=logps[finite].astype(np.float32, copy=False),
+            token_ids=flat_ids.astype(np.int32, copy=False),
+            log_probs=flat_log_probs,
             complete=complete,
         )
-        if strict:
+        if sampled is not None:
             distribution._validate_sampled(sampled)
         return distribution
 
@@ -212,6 +218,8 @@ class SamplerDistribution:
         """Join turn and environment segments with one allocation per entry buffer."""
         if not segments:
             return cls.empty(0)
+        if len(segments) == 1:
+            return segments[0]
         counts = np.concatenate([np.diff(segment.offsets) for segment in segments])
         offsets = np.empty(len(counts) + 1, dtype=np.int64)
         offsets[0] = 0
@@ -223,15 +231,18 @@ class SamplerDistribution:
             np.concatenate([segment.complete for segment in segments]),
         )
 
-    def validate_capture(self, capture: SamplerCapture, response_mask: list[int]) -> None:
-        """Reject incomplete supports or rows misaligned with `response_mask` before training."""
+    def validate_capture(self, capture: SamplerCapture, response_mask: list[int]) -> np.ndarray:
+        """Validate the final trajectory and return row lengths for transport."""
         active = np.asarray(response_mask, dtype=np.bool_)
         if active.shape != (len(self),):
             raise ValueError("Sampler distribution and response mask lengths differ.")
         if not capture.enabled:
             raise ValueError("Sampler distribution present while capture is disabled.")
         counts = np.diff(self.offsets)
-        if np.any(counts[active] == 0) or np.any(counts[~active] != 0):
+        if not np.array_equal(counts > 0, active):
             raise ValueError("Sampler distribution rows do not match the response mask.")
+        if capture.mode == "topk" and np.any(counts[active] != capture.budget):
+            raise ValueError(f"Expected exactly {capture.budget} sampler entries per active topk row.")
         if capture.mode == "support" and (not self.complete[active].all() or np.any(counts > capture.budget)):
             raise ValueError("Sampler support exceeds the capture budget. Increase sampler_max_tokens.")
+        return counts

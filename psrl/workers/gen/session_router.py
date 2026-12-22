@@ -17,7 +17,7 @@ from psrl.utils.common.http_utils import (
     request_raw,
 )
 from psrl.utils.rollout.turn_output_writer import TurnOutputWriter
-from psrl.utils.sampler_distribution import SamplerCapture, configure_capture
+from psrl.utils.sampler_distribution import DISABLED_CAPTURE, SamplerCapture, configure_capture
 from psrl.workers.gen.session_protocol import (
     anthropic_error_body,
     anthropic_error_response,
@@ -88,7 +88,7 @@ class SessionRouter:
         client_concurrency: int = 1024,
         trajectory_id_strategy: str = "manual",
         turn_output_writer: TurnOutputWriter | None = None,
-        sampler_capture: SamplerCapture | None = None,
+        sampler_capture: SamplerCapture = DISABLED_CAPTURE,
     ):
         trajectory_id_strategy = trajectory_id_strategy.lower()
         if trajectory_id_strategy not in TRAJECTORY_ID_STRATEGIES:
@@ -100,8 +100,7 @@ class SessionRouter:
         self.client_concurrency = client_concurrency
         self.trajectory_id_strategy = trajectory_id_strategy
         self.turn_output_writer = turn_output_writer
-        self.sampler_capture = sampler_capture or SamplerCapture()
-        _ = self.sampler_capture.width
+        self.sampler_capture = sampler_capture
         self.states: dict[str, SessionState] = {}
         self.states_lock = asyncio.Lock()
         self.setup_routes()
@@ -240,7 +239,7 @@ class SessionRouter:
         body.pop("stream_options", None)
         state = await self._ensure_state(sid)
         is_validate = state.headers.get("x-is-validate") == "true"
-        capture = SamplerCapture() if is_validate else self.sampler_capture
+        capture = DISABLED_CAPTURE if is_validate else self.sampler_capture
         try:
             configure_capture(body, capture, protocol=protocol)
         except (ValueError, TypeError) as error:

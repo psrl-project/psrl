@@ -17,6 +17,7 @@ from psrl.utils.agent.thinking import (
 )
 from psrl.utils.common.chat_template import resolve_chat_template_value
 from psrl.utils.config.deployment_mode import resolve_deployment_mode, validate_trainer_sleep_optimizer_offload
+from psrl.utils.sampler_distribution import SamplerCapture
 
 
 def resolve_fine_grain_chunk_size(config, dp_size: int) -> tuple[str, int]:
@@ -233,30 +234,10 @@ def mirror_bypass_config_to_actor(config: DictConfig) -> None:
 def validate_score_centering_config(config: DictConfig) -> None:
     """Resolve `sampler_distribution=auto`, mirror bypass config, and validate score centering."""
     rollout_config = config.gen_actor_rollout_ref.rollout
-    capture_mode = rollout_config.get("sampler_distribution", "disabled")
-    if capture_mode == "auto":
-        from psrl.utils.sampler_distribution import resolve_capture_mode
-
-        resolved = resolve_capture_mode("auto", top_p=rollout_config.top_p, top_k=rollout_config.top_k)
-        with open_dict(rollout_config):
-            rollout_config.sampler_distribution = resolved
-        capture_mode = resolved
-    if capture_mode not in ("disabled", "topk", "support"):
-        raise ValueError(f"Unknown sampler_distribution mode {capture_mode!r}.")
-    if capture_mode in ("topk", "support"):
-        from psrl.utils.sampler_distribution import SamplerCapture, configure_capture
-
-        capture = SamplerCapture.from_rollout_config(rollout_config)
-        configure_capture(
-            {
-                "temperature": rollout_config.temperature,
-                "top_p": rollout_config.top_p,
-                "top_k": rollout_config.top_k,
-                "min_p": rollout_config.get("min_p", 0.0),
-            },
-            capture,
-            protocol="chat",
-        )
+    capture = SamplerCapture.from_rollout_config(rollout_config)
+    if capture.enabled:
+        rollout_config.sampler_distribution = capture.mode
+        capture.validate_sampling(rollout_config)
         if rollout_config.logprobs_mode != "processed_logprobs":
             raise ValueError("Sampler capture requires rollout.logprobs_mode=processed_logprobs.")
         if OmegaConf.select(rollout_config, "mtp.enable", default=False) or OmegaConf.select(
@@ -271,7 +252,7 @@ def validate_score_centering_config(config: DictConfig) -> None:
 
         known_fields = {f.name for f in dataclass_fields(RolloutCorrectionConfig)}
         RolloutCorrectionConfig(**{k: v for k, v in rollout_correction.items() if k in known_fields})
-        if capture_mode == "disabled":
+        if not capture.enabled:
             raise ValueError(
                 "algorithm.rollout_correction.score_centering requires "
                 "gen_actor_rollout_ref.rollout.sampler_distribution=topk, support, or auto."

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from examples.mini_swe.runner import _build_model_config
 from psrl.utils.rollout.vision_utils import normalize_messages
+from psrl.utils.sampler_distribution import SamplerCapture
 from psrl.workers.agent_loop.loops import session_agent_loop as module
 from psrl.workers.agent_loop.loops.session_agent_loop import SessionAgentLoop
 
@@ -14,11 +15,13 @@ pytestmark = pytest.mark.cpu_test
 
 def _bare_loop(trajectory_id_strategy: str = "manual") -> SessionAgentLoop:
     loop = SessionAgentLoop.__new__(SessionAgentLoop)
+    loop.sampler_capture = SamplerCapture()
     loop.session_router_url = "http://session-router"
     loop.trajectory_id_strategy = trajectory_id_strategy
     loop.config = SimpleNamespace(
         psrl=SimpleNamespace(
-            rollout_coordination=SimpleNamespace(routing_strategy=SimpleNamespace(enable_trajectory_sticky=True))
+            rollout_coordination=SimpleNamespace(routing_strategy=SimpleNamespace(enable_trajectory_sticky=True)),
+            rollout_gateway={},
         )
     )
     loop.timer = SimpleNamespace(generation=nullcontext)
@@ -224,7 +227,7 @@ async def test_get_training_data_rejects_legacy_flat_snapshot():
         return {"session_id": session_id, "accumulated_token_ids": [], "records": []}
 
     loop.get_session_data = get_session_data
-    with pytest.raises(RuntimeError, match="expected a trajectories list"):
+    with pytest.raises(ValueError, match="no trajectories list"):
         await loop.get_training_data("sid")
 
 

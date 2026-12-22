@@ -27,6 +27,7 @@ logprobs_mode: raw_logprobs
 sampler_distribution: disabled
 sampler_max_tokens: 32
 sampler_compact_support: true
+sampler_strict_validation: false
 
 # Select the rollout weight loader. Large safetensors models should set `use_shm=True`.
 load_format: dummy

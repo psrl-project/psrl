@@ -208,12 +208,8 @@ class ConversationAgentData(AgentData[ConversationType, object]):
             self.start_step(observation=[], reward=None, done=False, info={})
 
         self.update_trajectory_state_from_output(output)
-        response_ids = list(output.response_ids)
-        self.append_assistant_tokens(
-            response_ids,
-            logprobs=output.response_log_probs,
-            routed_experts=output.routed_experts,
-        )
+        self.append_assistant_tokens(output)
+        response_ids = output.response_ids
 
         assistant_content = self.tokenizer.decode(response_ids, skip_special_tokens=True)
         self.add_step_chat_message({"role": "assistant", "content": assistant_content})

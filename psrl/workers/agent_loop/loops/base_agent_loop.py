@@ -48,8 +48,6 @@ psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 class AgentLoopBase(ABC):
     """Base class for one rollout episode."""
 
-    sampler_capture: SamplerCapture = SamplerCapture()
-
     def __init__(
         self,
         context: AgentLoopContext,
@@ -313,7 +311,8 @@ class AgentLoopBase(ABC):
         is_sticky_session: bool,
     ) -> "TokenOutput":
         """Call SMG /generate and consume its token-native response."""
-        capture_mode = "disabled" if request_input.is_validate else self.sampler_capture.mode
+        capture = self.sampler_capture
+        capture_enabled = capture.enabled and not request_input.is_validate
         request_url = f"{self.rollout_gateway_url}/generate"
 
         payload_sampling_params = dict(sampling_params)
@@ -342,8 +341,8 @@ class AgentLoopBase(ABC):
             "stream": False,
             "return_logprob": sampling_params.get("logprobs") is not None,
         }
-        if capture_mode != "disabled":
-            payload["sampler_top_logprobs"] = self.sampler_capture.width
+        if capture_enabled:
+            payload["sampler_top_logprobs"] = capture.width
 
         # Multimodal payload.
         mm_data = request_input.multi_modal_data or {}
@@ -428,13 +427,8 @@ class AgentLoopBase(ABC):
             routed_experts = self._decode_routed_experts_payload(meta_info.get("routed_experts"))
 
         sampler_distribution = None
-        if capture_mode != "disabled":
-            sampler_distribution = self._decode_sampler_head_payload(
-                meta_info,
-                list(zip(log_probs, token_ids, strict=True)),
-                self.sampler_capture.width,
-                strict=self.sampler_capture.strict,
-            )
+        if capture_enabled:
+            sampler_distribution = self._decode_sampler_head_payload(meta_info, token_ids, log_probs, capture)
 
         return TokenOutput(
             prompt_ids=prompt_ids,
@@ -443,7 +437,6 @@ class AgentLoopBase(ABC):
             response_log_probs=log_probs,
             routed_experts=routed_experts,
             sampler_distribution=sampler_distribution,
-            sampler_capture=self.sampler_capture,
             multi_modal_data=request_input.multi_modal_data,
             mm_processor_kwargs=request_input.mm_processor_kwargs,
             stop_reason=finish_reason,
@@ -617,14 +610,16 @@ class AgentLoopBase(ABC):
     @staticmethod
     def _decode_sampler_head_payload(
         meta_info: dict,
-        sampled: list[tuple[float, int]],
-        expected_width: int,
-        strict: bool = False,
+        token_ids: list[int],
+        sampled_log_probs: list[float] | None,
+        capture: SamplerCapture,
     ) -> SamplerDistribution:
         """Decode SMG /generate `output_topk_*` metadata into a `SamplerDistribution`."""
-        rows = len(sampled)
+        rows = len(token_ids)
         if rows == 0:
             return SamplerDistribution.empty(0)
+        if sampled_log_probs is None or len(sampled_log_probs) != rows:
+            raise ValueError("Sampler capture requires one sampled log probability per generated token.")
         ids_b64 = meta_info.get("output_topk_token_ids")
         logps_b64 = meta_info.get("output_topk_log_probs")
         shape = meta_info.get("output_topk_shape")
@@ -636,14 +631,15 @@ class AgentLoopBase(ABC):
         if len(shape) != 2 or shape[0] != rows:
             raise RuntimeError(f"sampler head shape {shape} does not match {rows} generated tokens.")
         width = shape[1]
-        if width != expected_width:
+        if width != capture.width:
             raise RuntimeError(
-                f"sampler head width {width} does not match requested capture width {expected_width} "
+                f"Sampler head width {width} does not match requested capture width {capture.width} "
                 "(check vLLM max_logprobs >= sampler_max_tokens, plus one for support mode)."
             )
         ids = np.frombuffer(base64.b64decode(ids_b64), dtype="<i4").reshape(rows, width)
         log_probs = np.frombuffer(base64.b64decode(logps_b64), dtype="<f4").reshape(rows, width)
-        return SamplerDistribution.from_topk_rows(ids, log_probs, sampled, strict=strict)
+        sampled = zip(sampled_log_probs, token_ids, strict=True) if capture.strict else None
+        return SamplerDistribution.from_topk_rows(ids, log_probs, sampled=sampled)
 
     async def _post_generate(
         self,

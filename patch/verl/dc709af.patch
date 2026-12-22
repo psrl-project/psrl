@@ -259,7 +259,7 @@ diff --git a/verl/trainer/ppo/padding_utils.py b/verl/trainer/ppo/padding_utils.
      template_sample = {}
      for key in source_td.keys():
          value = source_td[key]
-+        if key.startswith("sampler_"):
++        if key in ("rollout_support_ids", "rollout_support_log_probs"):
 +            continue
          template_sample[key] = value.clone() if isinstance(value, torch.Tensor) else copy.deepcopy(value)
 +
@@ -273,16 +273,10 @@ diff --git a/verl/trainer/ppo/padding_utils.py b/verl/trainer/ppo/padding_utils.
  
      # Deep copy the template tag from an existing sample.
      template_tag = copy.deepcopy(source_tag)
-@@ -103,14 +117,29 @@
+@@ -103,14 +117,23 @@
      position_ids = build_padding_position_ids(template_sample.get("position_ids"), attention_mask)
      routed_experts = build_padding_routed_experts(template_sample.get("routed_experts"), input_ids.size(0))
  
-+    if "sampler_offsets" in source_td:
-+        template_sample["sampler_offsets"] = source_td["sampler_offsets"].new_zeros(input_ids.size(0) + 1)
-+        template_sample["sampler_complete"] = source_td["sampler_complete"].new_zeros(input_ids.size(0))
-+        template_sample["sampler_token_ids"] = source_td["sampler_token_ids"].new_empty(0)
-+        template_sample["sampler_log_probs"] = source_td["sampler_log_probs"].new_empty(0)
-+
      sequence_length = input_ids.size(0)
 -    teacher_ids = template_sample.get("teacher_ids")
 -    if teacher_ids is not None:
@@ -310,16 +304,18 @@ diff --git a/verl/trainer/ppo/padding_utils.py b/verl/trainer/ppo/padding_utils.
  
      rollout_topk_ids = template_sample.get("rollout_topk_ids")
      if rollout_topk_ids is not None:
-@@ -120,8 +149,15 @@
-         if "rollout_support_complete" in template_sample:
-             template_sample["rollout_support_complete"] = torch.ones(sequence_length, dtype=torch.bool)
+@@ -120,8 +143,15 @@
+-        if "rollout_support_complete" in template_sample:
+-            template_sample["rollout_support_complete"] = torch.ones(sequence_length, dtype=torch.bool)
++    if "rollout_support_complete" in template_sample:
++        template_sample["rollout_support_complete"] = torch.ones(sequence_length, dtype=torch.bool)
  
-+    # Compact support transport: padding rows contribute no support (zero-length rows, no ids/values).
++    # Padding contributes no support entries.
 +    rollout_topk_lengths = template_sample.get("rollout_topk_lengths")
 +    if rollout_topk_lengths is not None:
 +        template_sample["rollout_topk_lengths"] = rollout_topk_lengths.new_zeros(sequence_length)
-+        template_sample["rollout_support_ids"] = rollout_topk_lengths.new_empty(0)
-+        template_sample["rollout_support_log_probs"] = torch.empty(0, dtype=torch.float32)
++        template_sample["rollout_support_ids"] = source_td["rollout_support_ids"].new_empty(0)
++        template_sample["rollout_support_log_probs"] = source_td["rollout_support_log_probs"].new_empty(0)
 +
      # Update the fields and remove redundant parts
 -    template_sample.update(
@@ -327,7 +323,7 @@ diff --git a/verl/trainer/ppo/padding_utils.py b/verl/trainer/ppo/padding_utils.
          prompts=prompts,
          responses=responses,
          input_ids=input_ids,
-@@ -133,6 +169,12 @@
+@@ -133,6 +163,12 @@
          rm_scores=torch.zeros_like(response_mask, dtype=torch.float32),
          rollout_log_probs=torch.zeros_like(response_mask, dtype=torch.float32),
      )
@@ -340,7 +336,7 @@ diff --git a/verl/trainer/ppo/padding_utils.py b/verl/trainer/ppo/padding_utils.
      if "multi_modal_inputs" in template_sample:
          template_sample["multi_modal_inputs"] = {}
      if routed_experts is not None:
-@@ -146,6 +188,7 @@
+@@ -146,6 +182,7 @@
          prompt_len=SYNTHETIC_PADDING_SEQ_LEN - 1,
          response_len=1,
          seq_len=SYNTHETIC_PADDING_SEQ_LEN,
@@ -348,7 +344,7 @@ diff --git a/verl/trainer/ppo/padding_utils.py b/verl/trainer/ppo/padding_utils.
      )
      return template_sample, template_tag
  
-@@ -180,26 +223,18 @@
+@@ -180,26 +217,18 @@
      source_key = batch.keys[source_idx]
      source_td = tq.kv_batch_get(keys=[source_key], partition_id=batch.partition_id)[0]
  
@@ -444,7 +440,7 @@ index 561772cc..0f55453f 100644
  from tensordict import TensorDict
  
  from verl.trainer.ppo.rollout_corr_helper import _parse_rollout_is_threshold
-@@ -34,6 +35,53 @@ from verl.workers.utils.losses import ppo_loss
+@@ -34,6 +35,52 @@ from verl.workers.utils.losses import ppo_loss
  
  TOPK_LOG_PROB_CHUNK_SIZE = 4096
  
@@ -474,31 +470,30 @@ index 561772cc..0f55453f 100644
 +    return torch.as_tensor(tensor)
 +
 +
-+def _reconstruct_compact_field(lengths: torch.Tensor, flat: torch.Tensor, *, fill, dtype) -> torch.Tensor:
-+    """Scatter flat per-row entries into a ``[rows, max_len]`` dense array.
-+
-+    ``lengths`` is one entry count per row; ``flat`` holds the concatenated entries. Unused columns
-+    are filled with ``fill`` (the support sentinel). Rows are built with vectorized indexing, so the
-+    row count, which can be tens of thousands, costs no Python loop.
-+    """
-+    rows = int(lengths.numel())
-+    max_len = int(lengths.max().item()) if rows else 0
-+    out = torch.full((rows, max_len), fill, dtype=dtype, device=flat.device)
-+    if max_len == 0:
-+        return out
-+    total = int(lengths.sum().item())
++def _reconstruct_compact_head(
++    lengths: torch.Tensor, flat_ids: torch.Tensor, flat_log_probs: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Rebuild both sampler fields with one shared scatter layout."""
++    total = flat_ids.numel()
++    rows = lengths.numel()
++    width = int(lengths.max().item()) if total else 1
++    ids = flat_ids.new_full((rows, width), HEAD_PADDING_ID)
++    log_probs = flat_log_probs.new_full((rows, width), -math.inf)
++    # A masked row still needs a finite normalizer, including on padding-only ranks.
++    ids[:, 0] = 0
++    log_probs[:, 0] = 0.0
 +    if total:
-+        row_idx = torch.repeat_interleave(torch.arange(rows, device=flat.device), lengths)
-+        col_idx = torch.arange(total, device=flat.device) - torch.repeat_interleave(
-+            torch.cumsum(lengths, 0) - lengths, lengths
-+        )
-+        out[row_idx, col_idx] = flat[:total].to(dtype)
-+    return out
++        row_idx = torch.repeat_interleave(lengths, output_size=total)
++        starts = torch.cumsum(lengths, 0) - lengths
++        col_idx = torch.arange(total, device=lengths.device) - starts[row_idx]
++        ids[row_idx, col_idx] = flat_ids
++        log_probs[row_idx, col_idx] = flat_log_probs
++    return ids.unsqueeze(0), log_probs.unsqueeze(0)
 +
  
  def dummy_rollout_topk(
      num_rows: int, k: int, device: Optional[torch.device] = None
-@@ -130,8 +178,84 @@ class _TopKLogProbsFromLogits(torch.autograd.Function):
+@@ -130,8 +177,84 @@ class _TopKLogProbsFromLogits(torch.autograd.Function):
          return grad_input, None, None
  
  
@@ -584,7 +579,7 @@ index 561772cc..0f55453f 100644
  ) -> torch.Tensor:
      """Compute full-vocab-normalized log-probs of ``logits`` at ``token_ids``, chunked for memory.
  
-@@ -142,13 +266,25 @@ def topk_log_probs_from_logits(
+@@ -142,13 +265,25 @@ def topk_log_probs_from_logits(
      Args:
          logits: Trainer logits, shape (N, V), any float dtype.
          token_ids: Token ids to gather, shape (N, k), any integer dtype.
@@ -612,7 +607,7 @@ index 561772cc..0f55453f 100644
  
  
  def score_centering_weight_fn(
-@@ -304,61 +440,169 @@ def score_centering_auto_correction(
+@@ -304,61 +439,168 @@ def score_centering_auto_correction(
  
  
  def score_centering_logits_processor(
@@ -691,12 +686,11 @@ index 561772cc..0f55453f 100644
 +        # The compact transport ships full-sequence lengths plus flat per-row entries. Rebuild the
 +        # dense heads first so the shared split below pads and slices them like the dense pair.
 +        lengths = _flatten_rows(data["rollout_topk_lengths"]).to(torch.long)
-+        topk_ids = _reconstruct_compact_field(
-+            lengths, _flatten_rows(data["rollout_support_ids"]), fill=HEAD_PADDING_ID, dtype=torch.int32
-+        ).unsqueeze(0)
-+        topk_log_probs = _reconstruct_compact_field(
-+            lengths, _flatten_rows(data["rollout_support_log_probs"]), fill=-math.inf, dtype=torch.float32
-+        ).unsqueeze(0)
++        topk_ids, topk_log_probs = _reconstruct_compact_head(
++            lengths,
++            _flatten_rows(data["rollout_support_ids"]),
++            _flatten_rows(data["rollout_support_log_probs"]),
++        )
      receipt = data.get("rollout_support_complete", None)
      support_complete = (
 -        receipt.values().unsqueeze(0)
@@ -796,7 +790,7 @@ index 561772cc..0f55453f 100644
  
  def score_centering_ppo_loss(
      config: ActorConfig,
-@@ -367,6 +611,7 @@ def score_centering_ppo_loss(
+@@ -367,6 +609,7 @@ def score_centering_ppo_loss(
      dp_group=None,
      student_logits: torch.Tensor = None,
      data_format: str = "thd",
@@ -804,7 +798,7 @@ index 561772cc..0f55453f 100644
  ):
      """Actor loss function used both for the logits processor and the final policy loss.
      - student_logits is not None, compute the centering term in the logits processor.
-@@ -385,7 +630,9 @@ def score_centering_ppo_loss(
+@@ -385,7 +628,9 @@ def score_centering_ppo_loss(
          student_logits is None: the (loss, metrics) tuple from ``ppo_loss``.
      """
      if student_logits is not None:
@@ -815,7 +809,7 @@ index 561772cc..0f55453f 100644
      rollout_correction = config.policy_loss.get("rollout_correction", None) or {}
      if rollout_correction.get("score_centering", False) and "sc_correction" not in model_output:
          # an entrypoint that never sets the micro-batch flag would otherwise train plain bypass PG
-@@ -393,8 +640,6 @@ def score_centering_ppo_loss(
+@@ -393,8 +638,6 @@ def score_centering_ppo_loss(
              "score centering is enabled but the logits processor did not run: the trainer must set the "
              "score_centering micro-batch flag (supported by the v1 trainer only)."
          )
