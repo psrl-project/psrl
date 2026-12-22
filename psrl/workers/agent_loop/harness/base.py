@@ -111,6 +111,8 @@ class HarnessConfig:
     callback_base_url: str | None = None
     subagents_enabled: bool = True
     prompt_suffix: str = ""
+    workspace_isolation: str = "none"
+    agent_workspace_root: str = "/workspace/agents"
     compaction: HarnessCompactionConfig = field(default_factory=HarnessCompactionConfig)
     trajectory_format: str = "auto"
 
@@ -126,14 +128,27 @@ class HarnessConfig:
                 f"Unsupported harness trajectory_format {self.trajectory_format!r}, "
                 f"expected one of {SUPPORTED_TRAJECTORY_FORMATS}."
             )
+        if self.workspace_isolation not in ("none", "logical"):
+            raise ValueError(
+                f"Harness workspace_isolation must be 'none' or 'logical', got {self.workspace_isolation!r}."
+            )
+        if not self.agent_workspace_root.startswith("/"):
+            raise ValueError(f"Harness agent_workspace_root must be absolute, got {self.agent_workspace_root!r}.")
 
     def state_dir(self) -> str:
         """Return the framework-owned directory inside the sandbox for logs and staged files."""
         return str(PurePosixPath(self.home_dir) / ".psrl-harness")
 
-    def task_prompt(self, prompt: str) -> str:
-        """Return the task prompt with any configured suffix appended."""
-        return f"{prompt}{self.prompt_suffix}"
+    def task_prompt(self, prompt: str, workdir: str = "") -> str:
+        """Return the task prompt with any configured suffix and workspace isolation rule."""
+        isolation = ""
+        if self.workspace_isolation == "logical":
+            isolation = (
+                f"\n\nWorkspace isolation: the main task root is {workdir!r}. "
+                f"Require every subagent to write only under {self.agent_workspace_root!r}/<agent-id>/ "
+                "and never modify the main task root."
+            )
+        return f"{prompt}{self.prompt_suffix}{isolation}"
 
     def resolved_trajectory_format(self) -> str:
         """Return the concrete trajectory format for episode parsing and scanners."""
@@ -231,6 +246,8 @@ class Harness(ABC):
         """Create harness directories, probe the mounted executable, and write adapter files."""
         exe = executable_path(self.config.runtime_mount, self.config.executable)
         directories = [d for d in (self._log_dir, self.config_dir()) if d]
+        if self.config.workspace_isolation == "logical":
+            directories.append(self.config.agent_workspace_root)
         mkdir = "mkdir -p " + " ".join(shlex.quote(d) for d in directories)
         check = await self.sandbox.exec(f"{mkdir} && test -x {shlex.quote(exe)}", timeout_s=60)
         if check.exit_code != 0:
@@ -297,9 +314,11 @@ class Harness(ABC):
             f"2> {shlex.quote(stderr_path)} < /dev/null"
         )
         command_name = str(argv[0]) if argv else self.config.executable
-        task = asyncio.create_task(
-            self.sandbox.exec(command, cwd=runtime.workdir, env=dict(self.build_env(runtime)), timeout_s=deadline_s)
-        )
+        env = dict(self.build_env(runtime))
+        if self.config.workspace_isolation == "logical":
+            env["PSRL_AGENT_WORKSPACE_ROOT"] = self.config.agent_workspace_root
+            env["PSRL_MAIN_WORKSPACE"] = runtime.workdir
+        task = asyncio.create_task(self.sandbox.exec(command, cwd=runtime.workdir, env=env, timeout_s=deadline_s))
         self._active_exec = task
         try:
             if deadline_s is None:

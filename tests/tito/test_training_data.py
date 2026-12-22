@@ -195,3 +195,62 @@ def test_compact_snapshot_expands_trimmed_boundary():
     }
     expanded = normalize_session_snapshot(compact)
     assert expanded["trajectories"][0]["accumulated_token_ids"] == [1, 2, 10, 20, 30]
+
+
+def test_subagent_selection_contribution_mask_and_validation_capture():
+    from psrl.utils.subagent_training import SubagentTrainingPolicy
+    from psrl.utils.tito.trajectory_selection import select_trainable_trajectories
+
+    main_turn = {**_captured_turn(1, 10), "owner_trajectory_id": 0, "sequence": 2, "capture": "full"}
+    sub_before = {**_captured_turn(1, 20), "owner_trajectory_id": 1, "sequence": 1, "capture": "full"}
+    sub_after = {
+        "prompt_token_count": 2,
+        "output_token_ids": [30],
+        "output_logprobs": [],
+        "owner_trajectory_id": 1,
+        "sequence": 3,
+        "capture": "tokens",
+    }
+    session = {
+        "session_id": "s1",
+        "main_agent_id": "thread-main",
+        "trajectories": [
+            {
+                "trajectory_id": 0,
+                "thread_source": "main",
+                "agent_id": "thread-main",
+                "capture": "full",
+                "accumulated_token_ids": [1, 10],
+                "records": [main_turn],
+            },
+            {
+                "trajectory_id": 1,
+                "thread_source": "subagent",
+                "agent_id": "worker-1",
+                "capture": "full",
+                "accumulated_token_ids": [1, 20, 30],
+                "records": [sub_before, sub_after],
+            },
+        ],
+    }
+    policy = SubagentTrainingPolicy.from_mapping({"mode": "selected", "train_agents": ["worker-*"]})
+    selections = select_trainable_trajectories(session, policy)
+    assert [(s.trajectory["trajectory_id"], s.is_primary) for s in selections] == [(0, True), (1, False)]
+
+    sub_data = build_training_data(
+        selections[1].trajectory["accumulated_token_ids"],
+        selections[1].trajectory["records"],
+        trainable_trajectory_id=1,
+        strict_validation=True,
+    )
+    assert sub_data["response_mask"] == [1, 0]
+    assert sub_data["sampler_distribution"].offsets.tolist() == [0, 1, 1]
+
+    # Validation token-only trajectories keep response_mask=1 on assistant turns without logprobs.
+    val_data = build_training_data(
+        [1, 10],
+        [{"prompt_token_count": 1, "output_token_ids": [10], "output_logprobs": [], "capture": "tokens"}],
+        trainable_trajectory_id=0,
+        require_full_capture=False,
+    )
+    assert val_data["response_mask"] == [1] and val_data["logprobs"] == [0.0]
