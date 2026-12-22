@@ -70,6 +70,22 @@ Dynamic GPU sharing across rollout, generative reward inference, and training,
 with placement-aware planning and coordinated sleep/wake transitions.
 :::
 
+:::{grid-item-card} {octicon}`law;1.5em` Session Loss Aggregation
+:link: session-mean-token-mean
+:link-type: doc
+
+Per-session token-mean loss normalization across multi-trajectory TITO rollouts
+and weighted subagent rows.
+:::
+
+:::{grid-item-card} {octicon}`graph;1.5em` Score Centering
+:link: score_centering
+:link-type: doc
+
+Sampler distribution capture (`topk` and exact `support`) and score-centering
+importance correction for off-policy actor updates.
+:::
+
 ::::
 
 ---
@@ -86,4 +102,7 @@ flexible_rollout
 staleness_control
 kv_cache
 resource_elasticity
+session-mean-token-mean
+sampler_distribution
+score_centering
 ```
