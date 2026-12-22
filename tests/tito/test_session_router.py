@@ -49,6 +49,50 @@ async def mock_chat(request: Request):
     )
 
 
+@mock_smg.post("/v1/responses")
+async def mock_responses(request: Request):
+    body = json.loads(await request.body())
+    captured["responses_body"] = body
+    captured["responses_headers"] = dict(request.headers)
+    return {
+        "id": "resp-1",
+        "object": "response",
+        "status": "completed",
+        "output": [
+            {
+                "id": "msg-1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    {"type": "output_text", "text": "hello"},
+                    {"type": "refusal", "refusal": "nope"},
+                ],
+            }
+        ],
+        "usage": {"input_tokens": 5, "output_tokens": 2},
+    }
+
+
+@mock_smg.post("/v1/messages")
+async def mock_messages(request: Request):
+    body = json.loads(await request.body())
+    captured["messages_body"] = body
+    captured["messages_headers"] = dict(request.headers)
+    return {
+        "id": "msg-anthropic-1",
+        "type": "message",
+        "role": "assistant",
+        "model": body.get("model", "m"),
+        "content": [
+            {"type": "thinking", "thinking": "step 1"},
+            {"type": "text", "text": "done"},
+        ],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 7, "output_tokens": 3},
+    }
+
+
 @mock_smg.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def mock_catchall(path: str, request: Request):
     captured["proxy_path"] = path
@@ -125,15 +169,55 @@ async def test_delete_session(client):
 
 
 @pytest.mark.asyncio
-async def test_chat_completions_preserves_body(client):
-    raw_body = b'{"model":"my-model","messages":[],"logprobs":false,"stream":true}'
+async def test_chat_completions_enforces_tito_contract_and_synthesizes_sse(client):
+    payload = {
+        "model": "my-model",
+        "messages": [],
+        "logprobs": False,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
     resp = await client.post(
         "/sessions/sid-abc/v1/chat/completions",
-        content=raw_body,
+        json=payload,
         headers={"content-type": "application/json"},
     )
     assert resp.status_code == 200
-    assert captured["chat_raw_body"] == raw_body
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    assert captured["chat_body"]["stream"] is False
+    assert captured["chat_body"]["logprobs"] is True
+    assert captured["chat_body"]["top_logprobs"] == 0
+    assert "stream_options" not in captured["chat_body"]
+    assert "data: [DONE]\n\n" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_handles_text_and_refusal(client):
+    resp = await client.post(
+        "/sessions/sid-resp/v1/responses",
+        json={"model": "m", "input": "hi", "stream": True},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    assert captured["responses_body"]["stream"] is False
+    assert "message.output_text.logprobs" in captured["responses_body"]["include"]
+    assert "event: response.output_text.delta" in resp.text
+    assert "event: response.refusal.delta" in resp.text
+    assert "event: response.completed" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_messages_stream_handles_thinking_without_signature(client):
+    resp = await client.post(
+        "/sessions/sid-msg/v1/messages",
+        json={"model": "m", "messages": [], "stream": True},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    assert captured["messages_body"]["stream"] is False
+    assert "thinking_delta" in resp.text
+    assert "signature_delta" not in resp.text
+    assert "event: message_stop" in resp.text
 
 
 @pytest.mark.asyncio

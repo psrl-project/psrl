@@ -50,6 +50,8 @@ class FullBatchStepStrategy(StepStrategy):
             ):
                 t.switch_to_trainer_mode()
 
+        self.maybe_collect_pmr(batch, metrics, timing_raw)
+
         if t.config.trainer.balance_batch:
             batch = t._balance_batch(batch, metrics=metrics)
 
@@ -100,6 +102,10 @@ class FullBatchStepStrategy(StepStrategy):
                 event_type=EventType.OTHER,
             ):
                 batch = t._compute_advantage(batch, metrics=metrics)
+
+        if self.should_skip_low_graded_ratio(batch, metrics):
+            self._run_ckpt_and_validate(batch, metrics, timing_raw, actor_updated=False)
+            return batch
 
         if t.use_critic:
             with marked_timer("update_critic", timing_raw, color="pink"):

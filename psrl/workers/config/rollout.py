@@ -85,7 +85,7 @@ class AgentLoopConfig(_VeRLAgentLoopConfig):
     """Configure PSRL agent loops."""
 
     route_strategy: str = "round_robin"
-    trajectory_timeout: float | None = None
+    trajectory_timeout: float | None = 7200.0
     env: EnvironmentConfig = field(default_factory=EnvironmentConfig)
     data: AgentDataConfig = field(default_factory=AgentDataConfig)
     sandbox: SandboxConfig | None = None

@@ -59,9 +59,23 @@ class FakeManager:
         self._failed_train_group_ids: BoundedIdSet = BoundedIdSet(failed_id_capacity)
         self._failed_val_group_ids: set[int] = set()
         self.rollout_request_tracker: dict = {}
+        self.val_retry_limit = 1
+        self._val_attempts: dict[int, int] = {}
+        self._val_round_prompts: dict[int, dict] = {}
+        self._train_round_prompts: dict[int, dict] = {}
+        self.train_member_retry_limit = 3
+        self._train_member_attempts: dict[int, int] = {}
+        self.capacity_failure_threshold = 4
         self._consecutive_group_failures = 0
+        self._capacity_failure_streak = 0
         self._group_failure_reasons: Counter = Counter()
+        self._coordination_failures: Counter = Counter()
+        self._grading_capacity_faults: set[int] = set()
+        self._shutting_down = False
         self._pipeline_failure: str | None = None
+        self.buffer_wait_log_interval_s = 60.0
+        self.curr_ps_version_tag = 0
+        self.ready_entries_per_buffer = 1
 
         self.train_data_buffers: dict = {}
         self.train_accumulated_buffers: dict = {}
@@ -87,6 +101,7 @@ class FakeManager:
         self.ps_manager_handle.acquire.remote = AsyncMock(return_value=True)
         self.ps_manager_handle.release.remote = AsyncMock(return_value=None)
         self.ps_manager_handle.abort_requests.remote = AsyncMock(return_value=None)
+        self.ps_manager_handle.requeue_request.remote = AsyncMock(return_value=True)
         self.ps_manager_handle.ensure_train_buffer_exists.remote = AsyncMock(return_value=None)
 
         # Refills return nothing by default, which is the broken-invariant case.
@@ -96,14 +111,20 @@ class FakeManager:
         self.dispatched_batches: list = []
 
         self.notify_group_failed = PSRL_AgentLoopManager.notify_group_failed.__get__(self)
+        self._refill_member = PSRL_AgentLoopManager._refill_member.__get__(self)
+        self._forget_group_prompts = PSRL_AgentLoopManager._forget_group_prompts.__get__(self)
         self.set_val_buffer_size = PSRL_AgentLoopManager.set_val_buffer_size.__get__(self)
         self._retry_data = PSRL_AgentLoopManager._retry_data.__get__(self)
         self._record_group_failure = PSRL_AgentLoopManager._record_group_failure.__get__(self)
+        self._record_capacity_failure = PSRL_AgentLoopManager._record_capacity_failure.__get__(self)
+        self._report_coordination_failures = PSRL_AgentLoopManager._report_coordination_failures.__get__(self)
         self._reset_group_failure_streak = PSRL_AgentLoopManager._reset_group_failure_streak.__get__(self)
         self.fail_pipeline = PSRL_AgentLoopManager.fail_pipeline.__get__(self)
         self._refill_failed_group = PSRL_AgentLoopManager._refill_failed_group.__get__(self)
         self._pipeline_error = PSRL_AgentLoopManager._pipeline_error.__get__(self)
         self._raise_if_pipeline_failed = PSRL_AgentLoopManager._raise_if_pipeline_failed.__get__(self)
+        self._await_buffer_future = PSRL_AgentLoopManager._await_buffer_future.__get__(self)
+        self._buffer_wait_progress = PSRL_AgentLoopManager._buffer_wait_progress.__get__(self)
         self.wait_for_training_batch = PSRL_AgentLoopManager.wait_for_training_batch.__get__(self)
         self.wait_for_training_chunk = PSRL_AgentLoopManager.wait_for_training_chunk.__get__(self)
 
@@ -111,9 +132,10 @@ class FakeManager:
         """Stand in for the TQ payload purge, which needs a live TransferQueue."""
         return self.rollout_request_tracker.pop(parent_id, [])
 
-    async def _inner_dispatch_data(self, data, is_validate):
+    async def _inner_dispatch_data(self, data, is_validate, *, retain_prompts: bool = True):
         """Record dispatches instead of sending them to rollout workers."""
         self.dispatched_batches.append(data)
+        return len(data)
 
 
 class TestZeroRefill:

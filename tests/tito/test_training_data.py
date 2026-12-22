@@ -5,6 +5,9 @@ import io
 
 import numpy as np
 import pytest
+import torch
+from psrl.utils.routed_experts import canonicalize_routed_experts
+from psrl.utils.tito.snapshot import FORMAT_COMPACT, normalize_session_snapshot
 from psrl.utils.tito.training_data import build_training_data
 
 pytestmark = pytest.mark.cpu_test
@@ -83,8 +86,8 @@ def test_empty_records():
     assert result["num_turns"] == 0
 
 
-def test_no_logprobs():
-    """Records without logprobs recover token IDs and use neutral logprobs."""
+def test_missing_logprobs_raises():
+    """Records missing logprobs for trainable tokens must fail fast instead of filling zeros."""
     accumulated = [1, 2, 3]
     records = [
         {
@@ -93,11 +96,8 @@ def test_no_logprobs():
             "finish_reason": "stop",
         }
     ]
-    result = build_training_data(accumulated, records)
-    assert result["prompt_ids"] == [1, 2]
-    assert result["response_ids"] == [3]
-    assert result["response_mask"] == [1]
-    assert result["logprobs"] == [0.0]
+    with pytest.raises(ValueError, match="Missing output tokens"):
+        build_training_data(accumulated, records)
 
 
 def test_routed_experts_none_when_absent():
@@ -146,8 +146,24 @@ def test_routed_experts_cross_turn_assembly():
         },
     ]
     re = build_training_data(accumulated, records)["routed_experts"]
-    # 9 tokens assembled, last sampled token has no RE → 8 rows.
-    assert re.shape == (8, num_layers, top_k)
-    assert re.dtype == np.uint8
-    np.testing.assert_array_equal(re[0:5], t1)
-    np.testing.assert_array_equal(re[5:8], t2)
+    # 9 tokens assembled in canonical int16 form: first 8 covered, final sampled token zero-filled.
+    assert re.shape == (9, num_layers, top_k)
+    assert re.dtype == torch.int16
+    np.testing.assert_array_equal(re[0:5].numpy(), t1)
+    np.testing.assert_array_equal(re[5:8].numpy(), t2)
+    assert not bool(re[8].any())
+    # Already-canonical int16 tensors must pass through without a second allocation.
+    assert canonicalize_routed_experts(re, prompt_length=3, response_length=6).data_ptr() == re.data_ptr()
+
+
+def test_compact_snapshot_expands_trimmed_boundary():
+    compact = {
+        "format": FORMAT_COMPACT,
+        "nodes": [
+            {"id": 1, "stored": True, "token_start": 0, "token_ids": [1, 2, 10, 99], "num_tokens": 4},
+            {"id": 2, "stored": True, "token_start": 3, "token_ids": [20, 30], "num_tokens": 5},
+        ],
+        "leaves": [{"trajectory_id": 0, "node_id": 2, "path_node_ids": [1, 2]}],
+    }
+    expanded = normalize_session_snapshot(compact)
+    assert expanded["trajectories"][0]["accumulated_token_ids"] == [1, 2, 10, 20, 30]

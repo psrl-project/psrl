@@ -56,6 +56,14 @@ class FineGrainOverlapStrategy(StepStrategy):
                 "clamps to mini_batch."
             )
 
+        loss_agg_mode = t.config.train_actor_rollout_ref.actor.get("loss_agg_mode", "token-mean")
+        if self.overlap_scope == "pre_step" and loss_agg_mode == "session-mean-token-mean":
+            raise ValueError(
+                "overlap_scope=pre_step is not compatible with actor.loss_agg_mode=session-mean-token-mean: "
+                "pre_step applies chunk-local per-session normalization. "
+                "Use overlap_scope=recompute or set psrl.fine_grain_overlap.granularity=none."
+            )
+
         ray.get(t.agent_loop_manager.set_chunk_size.remote(self.chunk_groups))
         psrl_logger.info(
             "FineGrainOverlapStrategy initialized: granularity=%r chunk_groups=%d overlap_scope=%r.",
@@ -186,7 +194,10 @@ class FineGrainOverlapStrategy(StepStrategy):
 
         full_batch = KVBatchMeta.concat(chunks)
 
+        self.maybe_collect_pmr(full_batch, metrics, timing_raw)
+
         # --- recompute scope: advantage + updates run on the full batch ---
+        skipped_update = False
         if self.overlap_scope == "recompute":
             with marked_timer("adv", timing_raw, color="brown"):
                 with log_dual_events(
@@ -196,29 +207,31 @@ class FineGrainOverlapStrategy(StepStrategy):
                 ):
                     full_batch = t._compute_advantage(full_batch, metrics=metrics)
 
-            if t.use_critic:
-                with marked_timer("update_critic", timing_raw, color="pink"):
-                    with log_dual_events(
-                        "Update critic",
-                        psrl_logger,
-                        event_type=EventType.TRAIN,
-                    ):
-                        full_batch = t._update_critic(full_batch, metrics=metrics)
+            skipped_update = self.should_skip_low_graded_ratio(full_batch, metrics)
+            if not skipped_update:
+                if t.use_critic:
+                    with marked_timer("update_critic", timing_raw, color="pink"):
+                        with log_dual_events(
+                            "Update critic",
+                            psrl_logger,
+                            event_type=EventType.TRAIN,
+                        ):
+                            full_batch = t._update_critic(full_batch, metrics=metrics)
 
-            if t.config.trainer.critic_warmup <= t.global_steps:
-                with marked_timer("update_actor", timing_raw, color="red"):
-                    with log_dual_events(
-                        "Update actor",
-                        psrl_logger,
-                        event_type=EventType.TRAIN,
-                    ):
-                        full_batch = t._update_actor(full_batch, metrics=metrics)
+                if t.config.trainer.critic_warmup <= t.global_steps:
+                    with marked_timer("update_actor", timing_raw, color="red"):
+                        with log_dual_events(
+                            "Update actor",
+                            psrl_logger,
+                            event_type=EventType.TRAIN,
+                        ):
+                            full_batch = t._update_actor(full_batch, metrics=metrics)
 
         self._run_ckpt_and_validate(
             full_batch,
             metrics,
             timing_raw,
-            actor_updated=(t.config.trainer.critic_warmup <= t.global_steps),
+            actor_updated=(not skipped_update and t.config.trainer.critic_warmup <= t.global_steps),
         )
 
         return full_batch

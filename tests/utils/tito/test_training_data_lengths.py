@@ -56,17 +56,13 @@ class TestTitoLengthInvariant:
         )
         assert data["num_turns"] == 2
 
-    def test_missing_logprobs_still_aligns(self):
-        """A turn with no logprobs is recovered from accumulated ids, keeping lengths equal."""
+    def test_missing_logprobs_raises(self):
+        """A turn missing output tokens and logprobs must raise instead of filling zeros."""
         prompt = [1, 2]
         output = [10, 11, 12]
         records = [{"prompt_token_count": len(prompt), "output_logprobs": None, "finish_reason": "stop"}]
-        data = build_training_data(accumulated_token_ids=prompt + output, records=records)
-
-        assert len(data["response_ids"]) == len(data["response_mask"])
-        assert len(data["logprobs"]) == len(data["response_ids"]), (
-            "recovered turns must still emit one logprob per response token"
-        )
+        with pytest.raises(ValueError, match="Missing output tokens"):
+            build_training_data(accumulated_token_ids=prompt + output, records=records)
 
     def test_twenty_five_turns_stays_aligned(self):
         """The real configuration runs 25 turns, where a per-turn drift would compound."""

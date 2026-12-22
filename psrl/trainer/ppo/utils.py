@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from collections import defaultdict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -20,12 +21,42 @@ from verl.trainer.ppo.core_algos import AdvantageEstimator
 
 from psrl.trainer.ppo.resource_pool import PSRL_RayResourcePool, PSRL_SubRayResourcePool
 from psrl.utils.reward_score.token_metrics import build_rm_length_metrics
+from psrl.workers.agent_loop.loops.utils import TerminateReason
 from psrl.workers.elastic.pool_layout import ReplicaPlacement
 
 psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 
 # from verl.trainer.ppo.ray_trainer import compute_response_mask
+
+
+def graded_ratio(terminate_reasons: Sequence[str]) -> float:
+    """Return the share of rows whose reward is a measurement rather than a fault."""
+    total = len(terminate_reasons)
+    if total == 0:
+        return 0.0
+    graded = 0
+    for reason in terminate_reasons:
+        try:
+            parsed = TerminateReason(str(reason))
+        except ValueError:
+            graded += 1
+            continue
+        if not parsed.is_ungraded:
+            graded += 1
+    return graded / total
+
+
+def _compute_staleness_metrics(version_tags: Sequence[int | None], train_version: int) -> dict[str, float]:
+    """Summarise per-sample staleness (`train_version - version_tag`) for one training batch."""
+    valid = [tag for tag in version_tags if isinstance(tag, (int, np.integer)) and tag >= 0]
+    if not valid:
+        return {}
+    staleness = train_version - np.asarray(valid, dtype=np.float32)
+    return {
+        "staleness/max": float(np.max(staleness)),
+        "staleness/avg": float(np.mean(staleness)),
+    }
 
 
 def _compute_termination_metrics(
@@ -231,6 +262,50 @@ class PSRL_DummyWorker(Worker):
         return
 
 
+def _compute_advantage_over_valid_samples(
+    data: DataProto,
+    compute: Callable[[DataProto], DataProto],
+) -> DataProto:
+    """Run a group advantage estimator over unmasked rows only and scatter back."""
+    mask = data.batch["response_mask"]
+    valid = mask.sum(dim=-1) > 0
+    if bool(valid.all()):
+        return compute(data)
+
+    kept = torch.nonzero(valid, as_tuple=False).flatten().tolist()
+    if not kept:
+        data.batch["advantages"] = torch.zeros(mask.shape, dtype=torch.float32, device=mask.device)
+        data.batch["returns"] = torch.zeros(mask.shape, dtype=torch.float32, device=mask.device)
+        return data
+
+    non_tensor = data.non_tensor_batch
+    group_ids = non_tensor.get("parent_id", non_tensor.get("uid"))
+    if group_ids is None:
+        raise ValueError("Restricting the group baseline requires parent_id or uid in non_tensor_batch.")
+    counts: dict = {}
+    for row in kept:
+        counts[group_ids[row]] = counts.get(group_ids[row], 0) + 1
+    starved_groups = {group for group, count in counts.items() if count < 2}
+    starved_rows = [row for row in kept if group_ids[row] in starved_groups]
+
+    measured = compute(data.select_idxs(kept))
+    advantages = measured.batch["advantages"].new_zeros((len(data), *measured.batch["advantages"].shape[1:]))
+    returns = measured.batch["returns"].new_zeros((len(data), *measured.batch["returns"].shape[1:]))
+    advantages[kept] = measured.batch["advantages"]
+    returns[kept] = measured.batch["returns"]
+
+    if starved_rows:
+        advantages[starved_rows] = 0.0
+        returns[starved_rows] = 0.0
+        psrl_logger.warning(
+            f"Group baseline restricted to valid samples: {len(starved_rows)} row(s) in "
+            f"{len(starved_groups)} group(s) had fewer than two measured samples."
+        )
+    data.batch["advantages"] = advantages
+    data.batch["returns"] = returns
+    return data
+
+
 def PSRL_compute_advantage(
     data: DataProto,
     adv_estimator: AdvantageEstimator,
@@ -242,26 +317,40 @@ def PSRL_compute_advantage(
 ) -> DataProto:
     """Compute advantage estimates for policy optimization.
 
-    This function computes advantage estimates using various estimators like GAE, GRPO, REINFORCE++, etc.
-    The advantage estimates are used to guide policy optimization in RL algorithms.
-
-    Args:
-        data (DataProto): The data containing batched model outputs and inputs.
-        adv_estimator (AdvantageEstimator): The advantage estimator to use (e.g., GAE, GRPO, REINFORCE++).
-        gamma (float, optional): Discount factor for future rewards. Defaults to 1.0.
-        lam (float, optional): Lambda parameter for GAE. Defaults to 1.0.
-        num_repeat (int, optional): Number of times to repeat the computation. Defaults to 1.
-        norm_adv_by_std_in_grpo (bool, optional): Whether to normalize advantages by standard deviation in
-            GRPO. Defaults to True.
-        config (dict, optional): Configuration dictionary for algorithm settings. Defaults to None.
-
-    Returns:
-        DataProto: The updated data with computed advantages and returns.
+    When `algorithm.group_baseline_valid_only` is enabled, group-baseline
+    estimators exclude zero-masked rows from the baseline and zero out any
+    group left with fewer than two valid rows.
     """
-    # AGENT(VERL): PSRL uses `parent_id` instead of `uid` to index each GRPO response group and prompt.
-    # Remain compatible with trainers that do not compute a response mask in fit.
     if "response_mask" not in data.batch:
         data.batch["response_mask"] = compute_response_mask(data)
+
+    def _run(subset: DataProto) -> DataProto:
+        return _compute_advantage(
+            subset,
+            adv_estimator=adv_estimator,
+            gamma=gamma,
+            lam=lam,
+            num_repeat=num_repeat,
+            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            config=config,
+        )
+
+    valid_only = bool(config.get("group_baseline_valid_only", False)) if config is not None else False
+    if valid_only and adv_estimator != AdvantageEstimator.GAE:
+        return _compute_advantage_over_valid_samples(data, _run)
+    return _run(data)
+
+
+def _compute_advantage(
+    data: DataProto,
+    adv_estimator: AdvantageEstimator,
+    gamma: float = 1.0,
+    lam: float = 1.0,
+    num_repeat: int = 1,
+    norm_adv_by_std_in_grpo: bool = True,
+    config: AlgoConfig | None = None,
+) -> DataProto:
+    """Compute advantages over every row in `data`."""
     # prepare response group
     if adv_estimator == AdvantageEstimator.GAE:
         # Compute advantages and returns using Generalized Advantage Estimation (GAE)
