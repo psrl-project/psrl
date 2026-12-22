@@ -171,8 +171,6 @@ class SessionAgentLoop(AgentLoopBase):
             "repetition_penalty": float(self.rollout_config.get("repetition_penalty", 1.0)),
             "ignore_eos": self.rollout_config.get("ignore_eos", False),
             "max_tokens": int(self.rollout_config.response_length),
-            "logprobs": True,
-            "top_logprobs": 1,
             "stream": False,
         }
         if request.get("seed") is not None:
@@ -218,12 +216,10 @@ class SessionAgentLoop(AgentLoopBase):
         """Fetch, normalize, and convert every trajectory in a TITO session snapshot."""
         session_data = normalize_session_snapshot(await self.get_session_data(session_id))
         self.session_snapshot = session_data
-        trajectories = session_data.get("trajectories")
-        if not isinstance(trajectories, list):
-            raise RuntimeError(
-                f"TITO session {session_id!r} returned an invalid snapshot: expected a trajectories list."
-            )
-        return [self.build_training_data_from_trajectory(trajectory, session_data) for trajectory in trajectories]
+        return [
+            self.build_training_data_from_trajectory(trajectory, session_data)
+            for trajectory in session_data["trajectories"]
+        ]
 
     async def get_primary_training_data(self, session_id: str) -> dict:
         """Collect the single linear trajectory expected by native session loops."""
@@ -248,6 +244,7 @@ class SessionAgentLoop(AgentLoopBase):
             trajectory.get("accumulated_token_ids", []),
             records,
             max_trim_tokens=session_data.get("max_trim_tokens", 0),
+            strict_validation=self.sampler_capture.strict,
         )
         training_data["trajectory_id"] = trajectory["trajectory_id"]
         header_info = session_data.get("header_info", {})
@@ -277,12 +274,14 @@ class SessionAgentLoop(AgentLoopBase):
 
         trajectory_fields = dict(extra_fields or {})
         trajectory_fields["trajectory_id"] = training_data["trajectory_id"]
+        distribution = training_data.get("sampler_distribution")
         return TokenOutput(
             prompt_ids=prompt_ids,
             response_ids=response_ids,
             response_mask=response_mask,
             response_log_probs=response_log_probs,
             routed_experts=routed_experts,
+            sampler_distribution=distribution.prefix(len(response_ids)) if distribution is not None else None,
             stop_reason=training_data.get("finish_reason"),
             num_turns=training_data["num_turns"],
             rollout_instance_id=training_data.get("rollout_instance_id"),
@@ -302,6 +301,8 @@ class SessionAgentLoop(AgentLoopBase):
         trajectory.response_ids = training_data["response_ids"]
         trajectory.response_mask = training_data["response_mask"]
         trajectory.response_logprobs = training_data["logprobs"]
+        distribution = training_data.get("sampler_distribution")
+        trajectory.sampler_segments = [distribution] if distribution is not None else []
         trajectory.response_length = len(trajectory.response_ids)
         if update_turn_counts:
             trajectory.assistant_turns = training_data["num_turns"]

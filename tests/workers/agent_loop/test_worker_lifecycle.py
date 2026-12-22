@@ -150,6 +150,8 @@ def mlgym_sessions(worker, monkeypatch):
         loop.model_config = SimpleNamespace(path="model")
         loop.session_router_url = worker.session_router_url
         loop.max_turns = 4
+        loop.rollout_budget = 32
+        loop.session_snapshot = None
         loop.rollout_config = SimpleNamespace(response_length=32)
         loop.trajectory_id_strategy = "auto"
         loop.get_session_sampling_params = Mock(return_value={})

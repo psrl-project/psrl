@@ -123,6 +123,10 @@ class RolloutConfig(_VeRLRolloutConfig):
     agent: AgentLoopConfig = field(default_factory=AgentLoopConfig)
     # The SMG router uses this template to render TITO session prompts.
     chat_template: str | None = None
+    sampler_distribution: str = "disabled"
+    sampler_max_tokens: int = 32
+    sampler_strict_validation: bool = False
+    sampler_compact_support: bool = True
     skip_rollout: bool = False
     skip_dump_dir: str = "/tmp/rollout_dump"
     use_psrl_scheduler: bool = True

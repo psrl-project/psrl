@@ -31,6 +31,7 @@ from psrl.utils.rollout.vision_utils import (
     messages_contain_images,
     resolve_message_image_refs,
 )
+from psrl.utils.sampler_distribution import SamplerCapture, SamplerDistribution
 from psrl.workers.agent_loop.context import AgentLoopContext
 from psrl.workers.agent_loop.loops.budget import EpisodeBudgetExpired, run_with_episode_budget
 from psrl.workers.agent_loop.loops.utils import TerminateReason, classify_rollout_exception
@@ -59,6 +60,7 @@ class AgentLoopBase(ABC):
         self.config = context.config
         self.model_config = self.config.gen_actor_rollout_ref.model
         self.rollout_config = self.config.gen_actor_rollout_ref.rollout
+        self.sampler_capture = SamplerCapture.from_rollout_config(self.rollout_config)
         self.rollout_gateway_url = context.rollout_gateway_url.rstrip("/")
         self.timeouts = resolve_from_config(self.config)
 
@@ -309,6 +311,8 @@ class AgentLoopBase(ABC):
         is_sticky_session: bool,
     ) -> "TokenOutput":
         """Call SMG /generate and consume its token-native response."""
+        capture = self.sampler_capture
+        capture_enabled = capture.enabled and not request_input.is_validate
         request_url = f"{self.rollout_gateway_url}/generate"
 
         payload_sampling_params = dict(sampling_params)
@@ -337,6 +341,8 @@ class AgentLoopBase(ABC):
             "stream": False,
             "return_logprob": sampling_params.get("logprobs") is not None,
         }
+        if capture_enabled:
+            payload["sampler_top_logprobs"] = capture.width
 
         # Multimodal payload.
         mm_data = request_input.multi_modal_data or {}
@@ -420,12 +426,17 @@ class AgentLoopBase(ABC):
         if self.rollout_config.enable_rollout_routing_replay:
             routed_experts = self._decode_routed_experts_payload(meta_info.get("routed_experts"))
 
+        sampler_distribution = None
+        if capture_enabled:
+            sampler_distribution = self._decode_sampler_head_payload(meta_info, token_ids, log_probs, capture)
+
         return TokenOutput(
             prompt_ids=prompt_ids,
             response_ids=token_ids,
             response_mask=[1] * len(token_ids),
             response_log_probs=log_probs,
             routed_experts=routed_experts,
+            sampler_distribution=sampler_distribution,
             multi_modal_data=request_input.multi_modal_data,
             mm_processor_kwargs=request_input.mm_processor_kwargs,
             stop_reason=finish_reason,
@@ -595,6 +606,40 @@ class AgentLoopBase(ABC):
 
         raw_bytes = base64.b64decode(routed_experts_b64)
         return np.load(io.BytesIO(raw_bytes)).copy()
+
+    @staticmethod
+    def _decode_sampler_head_payload(
+        meta_info: dict,
+        token_ids: list[int],
+        sampled_log_probs: list[float] | None,
+        capture: SamplerCapture,
+    ) -> SamplerDistribution:
+        """Decode SMG /generate `output_topk_*` metadata into a `SamplerDistribution`."""
+        rows = len(token_ids)
+        if rows == 0:
+            return SamplerDistribution.empty(0)
+        if sampled_log_probs is None or len(sampled_log_probs) != rows:
+            raise ValueError("Sampler capture requires one sampled log probability per generated token.")
+        ids_b64 = meta_info.get("output_topk_token_ids")
+        logps_b64 = meta_info.get("output_topk_log_probs")
+        shape = meta_info.get("output_topk_shape")
+        if ids_b64 is None or logps_b64 is None or shape is None:
+            raise RuntimeError(
+                "SMG /generate was asked for sampler_top_logprobs but returned no meta_info.output_topk_* metadata."
+            )
+        shape = [int(value) for value in shape]
+        if len(shape) != 2 or shape[0] != rows:
+            raise RuntimeError(f"sampler head shape {shape} does not match {rows} generated tokens.")
+        width = shape[1]
+        if width != capture.width:
+            raise RuntimeError(
+                f"Sampler head width {width} does not match requested capture width {capture.width} "
+                "(check vLLM max_logprobs >= sampler_max_tokens, plus one for support mode)."
+            )
+        ids = np.frombuffer(base64.b64decode(ids_b64), dtype="<i4").reshape(rows, width)
+        log_probs = np.frombuffer(base64.b64decode(logps_b64), dtype="<f4").reshape(rows, width)
+        sampled = zip(sampled_log_probs, token_ids, strict=True) if capture.strict else None
+        return SamplerDistribution.from_topk_rows(ids, log_probs, sampled=sampled)
 
     async def _post_generate(
         self,

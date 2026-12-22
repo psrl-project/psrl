@@ -2946,13 +2946,6 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             )
             data["old_log_probs"] = data.pop("rollout_log_probs")
             tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=data)
-
-            policy_loss_config = self.config.train_actor_rollout_ref.actor.policy_loss
-            with open_dict(policy_loss_config):
-                # Pass rollout_correction config to actor for loss computation and metrics
-                policy_loss_config["rollout_correction"] = rollout_corr_config
-                # Always use bypass_mode loss function which handles both loss_types
-                policy_loss_config["loss_mode"] = "bypass_mode"
             return batch
 
         # 1. compute log probs
@@ -3041,10 +3034,13 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             if is_distillation_enabled(self.config.get("distillation"))
             else False
         )
+        rollout_correction = self.config.algorithm.get("rollout_correction", None) or {}
+        score_centering = bool(rollout_correction.get("score_centering", False))
         base_extra_info = {
             "calculate_entropy": calculate_entropy,
             "multi_turn": self.config.gen_actor_rollout_ref.rollout.multi_turn.enable,
             "distillation_use_topk": distillation_use_topk,
+            "score_centering": score_centering,
             "compute_loss": True,
         }
         actor_metrics = self._run_scheduled_update(

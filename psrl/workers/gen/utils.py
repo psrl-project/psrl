@@ -4,6 +4,8 @@ from typing import Any
 import torch
 
 from psrl.utils.routed_experts import canonicalize_routed_experts
+from psrl.utils.sampler_adapter import build_sampler_fields
+from psrl.utils.sampler_distribution import DISABLED_CAPTURE, SamplerCapture, SamplerDistribution
 
 # (worker_id, data_parallel_rank)
 RolloutInstanceId = tuple[str, int]
@@ -70,6 +72,8 @@ class TokenOutput:
     """logprobs of response token ids"""
     routed_experts: Any | None = None
     """routed experts of response token ids"""
+    sampler_distribution: SamplerDistribution | None = None
+    """compact sampler rows aligned with the response"""
     # NOTE(linsh): Pooling models return embedding or classification tensors in
     # `pooling_output`, which remains `None` for generative models.
     pooling_output: Any | None = None
@@ -99,7 +103,7 @@ class TokenOutput:
     extra_fields: dict[str, Any] = field(default_factory=dict)
     """Extra fields for dynamic addition."""
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self, *, sampler_capture: SamplerCapture = DISABLED_CAPTURE) -> dict[str, Any]:
         """Convert the TokenOutput dataclass to a dictionary."""
         output = {
             "prompt_ids": self.prompt_ids,
@@ -154,6 +158,12 @@ class TokenOutput:
         )
         if routed_experts is not None:
             output["routed_experts"] = routed_experts
+
+        output.update(
+            build_sampler_fields(
+                sampler_capture, self.sampler_distribution, self.response_mask, prompt_length=len(self.prompt_ids)
+            )
+        )
 
         reward_score = output.get("reward_score", None)
         if reward_score is not None:

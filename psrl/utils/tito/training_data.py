@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from psrl.utils.routed_experts import validate_routed_experts_array
+from psrl.utils.sampler_distribution import SamplerDistribution
 
 psrl_logger = logging.getLogger(__name__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
@@ -89,6 +90,7 @@ def build_training_data(
     records: list[dict],
     max_trim_tokens: int = 0,
     prompt_ids_override: list[int] | None = None,
+    strict_validation: bool = False,
 ) -> dict:
     """Convert one TITO trajectory into canonical training data.
 
@@ -98,10 +100,11 @@ def build_training_data(
             (or ``output_logprobs`` pairs), and optional ``finish_reason``.
         max_trim_tokens: Maximum number of trailing boundary tokens tolerated on non-last turns.
         prompt_ids_override: Optional initial prompt token ids rendered by the Python/verl path.
+        strict_validation: Check sampler probability mass and sampled log probabilities.
 
     Returns:
         Dict with keys: prompt_ids, response_ids, response_mask, logprobs,
-        routed_experts, num_turns.
+        routed_experts, sampler_distribution, num_turns.
 
     Raises:
         ValueError: If a turn contributed tokens to ``accumulated_token_ids`` but its
@@ -115,6 +118,7 @@ def build_training_data(
             "response_mask": [],
             "logprobs": [],
             "routed_experts": None,
+            "sampler_distribution": None,
             "num_turns": 0,
         }
 
@@ -126,6 +130,8 @@ def build_training_data(
     all_response_ids: list[int] = []
     all_response_mask: list[int] = []
     all_logprobs: list[float] = []
+    capture_distribution = any(record.get("sampler_distribution") is not None for record in records)
+    distribution_segments: list[SamplerDistribution] = []
 
     cursor = first_prompt_len
     total_acc_len = len(accumulated_token_ids)
@@ -139,6 +145,8 @@ def build_training_data(
             all_response_ids.extend(env_ids)
             all_response_mask.extend([0] * len(env_ids))
             all_logprobs.extend([0.0] * len(env_ids))
+            if capture_distribution:
+                distribution_segments.append(SamplerDistribution.empty(len(env_ids)))
 
         raw_lps = record.get("output_logprobs") or []
         raw_ids = record.get("output_token_ids")
@@ -152,6 +160,8 @@ def build_training_data(
                 f"TITO turn {turn_index} token and logprob counts differ: "
                 f"{len(output_ids)} tokens, {len(output_logprobs)} logprobs."
             )
+        if capture_distribution and raw_ids is not None and output_ids != [int(pair[1]) for pair in raw_lps]:
+            raise ValueError(f"TITO turn {turn_index} output token IDs disagree with sampled logprob IDs.")
         is_last = turn_index == len(records) - 1
         if not output_ids and prompt_len < total_acc_len:
             raise ValueError(f"Missing output tokens at TITO turn {turn_index}.")
@@ -187,6 +197,12 @@ def build_training_data(
                 f"{len(output_logprobs)} logprobs for {len(output_ids)} trainable tokens."
             )
         all_logprobs.extend(output_logprobs)
+        if capture_distribution:
+            payload = record.get("sampler_distribution")
+            if payload is None:
+                raise ValueError(f"Missing sampler distribution at TITO turn {turn_index}.")
+            distribution = SamplerDistribution.from_wire(payload, raw_lps, strict=strict_validation)
+            distribution_segments.append(distribution.prefix(len(output_ids)))
 
         cursor = prompt_len + len(output_ids)
 
@@ -220,11 +236,14 @@ def build_training_data(
         f"total_acc_len={total_acc_len} re_tokens={re_tokens}."
     )
 
+    sampler_distribution = SamplerDistribution.concatenate(distribution_segments) if capture_distribution else None
+
     return {
         "prompt_ids": prompt_ids,
         "response_ids": all_response_ids,
         "response_mask": all_response_mask,
         "logprobs": all_logprobs,
         "routed_experts": routed_experts,
+        "sampler_distribution": sampler_distribution,
         "num_turns": len(records),
     }

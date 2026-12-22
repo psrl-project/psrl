@@ -32,6 +32,7 @@ from psrl.utils.common.http_io_thread import init_http_io_thread
 from psrl.utils.common.http_utils import configure_distributed_post, init_http_client
 from psrl.utils.logger import DualOutputHandler, EventType, log_dual_events
 from psrl.utils.rollout.rollout_trace import RolloutTraceConfig, rollout_trace_attr
+from psrl.utils.sampler_distribution import DISABLED_CAPTURE, SamplerCapture
 from psrl.utils.transfer_queue.payload import RESPONSE_ALIGNED_FIELDS
 from psrl.workers.agent_loop.context import AgentLoopContext
 from psrl.workers.agent_loop.loops.utils import (
@@ -94,6 +95,7 @@ class PSRL_AgentLoopWorker:
         self.config = config
         model_config = config.gen_actor_rollout_ref.model
         self.model_config: HFModelConfig = omega_conf_to_dataclass(model_config)
+        self.sampler_capture = SamplerCapture.from_rollout_config(config.gen_actor_rollout_ref.rollout)
         self.overlong_filtering = bool(config.gen_actor_rollout_ref.rollout.agent.get("overlong_filtering", False))
         if self.overlong_filtering:
             psrl_logger.warning("Overlong filtering enabled: budget-truncated trajectories contribute no gradient.")
@@ -506,34 +508,14 @@ class PSRL_AgentLoopWorker:
                         f"Agent loop terminated: request_ids={request_ids!r}, reason={terminate_reason.value!r}."
                     )
 
-            # Put the output into the TransferQueue and notify PSManager + AgentLoopManager.
             if output is not None:
                 with log_dual_events(
-                    "Update request status",
+                    f"Commit requests {request_ids} to TransferQueue",
                     psrl_logger,
                     level=logging.DEBUG,
                     event_type=EventType.OTHER,
                 ):
-                    update_status_success = await self.ps_manager_handle.update_request_status.remote(
-                        request_ids,
-                        PSRL_RequestStatus.COMPLETED,
-                        is_validate=validate,
-                    )
-
-                if update_status_success:
-                    with log_dual_events(
-                        f"Put requests {request_ids} into TransferQueue",
-                        psrl_logger,
-                        level=logging.DEBUG,
-                        event_type=EventType.OTHER,
-                    ):
-                        await self.postprocess_output(output, batch, terminate_reason)
-                else:
-                    psrl_logger.warning(
-                        f"Discarding completed trajectory: request_ids={request_ids!r}, "
-                        f"reason={terminate_reason.value!r}, prompt_index={prompt_index!r}. "
-                        "PSManager already aborted this request."
-                    )
+                    await self.postprocess_output(output, batch, terminate_reason)
 
             # After ALL cleanup is complete (abort_requests + notify_group_failed),
             # re-raise the original error so it propagates to the task callback.
@@ -561,17 +543,33 @@ class PSRL_AgentLoopWorker:
         uid = tu.get(batch, "uid")[0]
         is_validate = tu.get(batch, "validate")[0]
         version_tag = tu.get(batch, "version_tag")[0]
-        partition_id = "val" if tu.get(batch, "validate")[0] else "train"
-        prompt_id = tu.get(batch, "parent_id")[0] if "parent_id" in batch else tu.get(batch, "uid")[0]
+        partition_id = "val" if is_validate else "train"
+        prompt_id = tu.get(batch, "parent_id")[0] if "parent_id" in batch else uid
 
         outputs = output if isinstance(output, list) else [output]
 
-        keys, fields = self._build_output_fields(outputs, batch, uid, prompt_id, version_tag, terminate_reason)
+        capture = DISABLED_CAPTURE if is_validate else self.sampler_capture
+        # Resampling after a support overflow would bias the training distribution.
+        try:
+            keys, fields = self._build_output_fields(
+                outputs, batch, uid, prompt_id, version_tag, capture, terminate_reason
+            )
+            payload = list_of_dict_to_tensordict(fields)
+        except Exception as error:
+            await self.agent_loop_manager.fail_pipeline.remote(f"Cannot assemble rollout {uid!r}: {error!r}.")
+            await self.ps_manager_handle.abort_requests.remote([uid], is_validate=is_validate)
+            raise
+
+        if not await self.ps_manager_handle.update_request_status.remote(
+            [uid], PSRL_RequestStatus.COMPLETED, is_validate=is_validate
+        ):
+            psrl_logger.warning(f"Discarding rollout {uid!r} because PSManager already aborted it.")
+            return
 
         await tq.async_kv_batch_put(
             keys=keys,
             partition_id=partition_id,
-            fields=list_of_dict_to_tensordict(fields),
+            fields=payload,
             tags=[{"status": "success"}] * len(keys),
         )
 
@@ -595,19 +593,15 @@ class PSRL_AgentLoopWorker:
         uid: int,
         prompt_id: int,
         version_tag: int,
+        capture: SamplerCapture,
         terminate_reason: TerminateReason = TerminateReason.FINISHED,
     ) -> tuple[list[str], list[dict]]:
-        """Build output keys and field dicts with tensor operations.
-
-        Designed for ``run_in_executor`` so that CPU-bound torch operations
-        (tensor creation, concatenation, position-ID computation) do not block
-        the asyncio event loop.
-        """
+        """Build aligned training fields before marking the request complete."""
         keys, fields = [], []
         for i, out in enumerate(outputs):
-            prompts = torch.tensor(out.prompt_ids, dtype=torch.int64)
-            responses = torch.tensor(out.response_ids, dtype=torch.int64)
-            input_ids = torch.cat([prompts, responses], dim=0)
+            field = batch[0].to_dict()
+            field.update(out.as_dict(sampler_capture=capture))
+            input_ids = torch.cat([field["prompts"], field["responses"]], dim=0)
             attention_mask = torch.ones_like(input_ids, dtype=torch.int64)
             multi_modal_inputs = self._compute_multi_modal_inputs(out, input_ids)
             position_ids = self._compute_position_ids(
@@ -624,8 +618,6 @@ class PSRL_AgentLoopWorker:
             else:
                 keys.append(str(uid))
 
-            field = batch[0].to_dict()
-            field.update(out.as_dict())
             # do not store raw image/video
             field.pop("multi_modal_data", None)
             field = {k: v for k, v in field.items() if v is not None}

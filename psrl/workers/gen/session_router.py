@@ -17,6 +17,7 @@ from psrl.utils.common.http_utils import (
     request_raw,
 )
 from psrl.utils.rollout.turn_output_writer import TurnOutputWriter
+from psrl.utils.sampler_distribution import DISABLED_CAPTURE, SamplerCapture, configure_capture
 from psrl.workers.gen.session_protocol import (
     anthropic_error_body,
     anthropic_error_response,
@@ -40,7 +41,6 @@ STATUS_ENV = "env"
 
 SESSION_ID_HEADER = "x-smg-tito-session-id"
 TRAJECTORY_ID_HEADER = "x-smg-tito-trajectory-id"
-RESPONSES_LOGPROBS_INCLUDE = "message.output_text.logprobs"
 
 
 @dataclass(slots=True)
@@ -88,6 +88,7 @@ class SessionRouter:
         client_concurrency: int = 1024,
         trajectory_id_strategy: str = "manual",
         turn_output_writer: TurnOutputWriter | None = None,
+        sampler_capture: SamplerCapture = DISABLED_CAPTURE,
     ):
         trajectory_id_strategy = trajectory_id_strategy.lower()
         if trajectory_id_strategy not in TRAJECTORY_ID_STRATEGIES:
@@ -99,6 +100,7 @@ class SessionRouter:
         self.client_concurrency = client_concurrency
         self.trajectory_id_strategy = trajectory_id_strategy
         self.turn_output_writer = turn_output_writer
+        self.sampler_capture = sampler_capture
         self.states: dict[str, SessionState] = {}
         self.states_lock = asyncio.Lock()
         self.setup_routes()
@@ -200,7 +202,7 @@ class SessionRouter:
         upstream_path: str,
         stream_renderer: Callable[..., Response],
     ) -> Response:
-        prepared = await self.prepare_protocol_request(request, protocol)
+        prepared = await self.prepare_protocol_request(request, protocol, sid)
         if isinstance(prepared, Response):
             return prepared
         content, stream = prepared
@@ -221,8 +223,9 @@ class SessionRouter:
         self,
         request: Request,
         protocol: str,
+        sid: str,
     ) -> tuple[bytes, bool] | Response:
-        """Buffer one JSON request, ensure TITO logprob fields, and force a non-streaming turn."""
+        """Buffer one JSON request, apply the sampler capture contract, and force non-streaming."""
         try:
             body = await request.json()
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -234,19 +237,13 @@ class SessionRouter:
         body["stream"] = False
         # vLLM and OpenAI reject `stream_options` whenever `stream` is False.
         body.pop("stream_options", None)
-        if protocol == "chat":
-            body["logprobs"] = True
-            body.setdefault("top_logprobs", 0)
-        elif protocol == "responses":
-            body.setdefault("top_logprobs", 0)
-            include = body.get("include")
-            if include is None:
-                body["include"] = [RESPONSES_LOGPROBS_INCLUDE]
-            elif isinstance(include, list):
-                if RESPONSES_LOGPROBS_INCLUDE not in include:
-                    include.append(RESPONSES_LOGPROBS_INCLUDE)
-            else:
-                return self._protocol_error(protocol, 400, "include must be a list")
+        state = await self._ensure_state(sid)
+        is_validate = state.headers.get("x-is-validate") == "true"
+        capture = DISABLED_CAPTURE if is_validate else self.sampler_capture
+        try:
+            configure_capture(body, capture, protocol=protocol)
+        except (ValueError, TypeError) as error:
+            return self._protocol_error(protocol, 400, str(error))
 
         return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode(), stream
 

@@ -23,6 +23,12 @@ mode: psrl_async
 # logprobs mode for rollout logprobs
 logprobs_mode: raw_logprobs
 
+# Sampler capture for score centering: "disabled", "topk", "support", or "auto" from top_p/top_k.
+sampler_distribution: disabled
+sampler_max_tokens: 32
+sampler_compact_support: true
+sampler_strict_validation: false
+
 # Select the rollout weight loader. Large safetensors models should set `use_shm=True`.
 load_format: dummy
 

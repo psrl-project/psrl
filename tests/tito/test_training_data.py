@@ -58,6 +58,34 @@ def test_two_turns_with_env_tokens():
     assert result["logprobs"] == [-0.5, -0.3, 0.0, 0.0, -0.2, -0.1]
 
 
+def _captured_turn(prompt_length, token):
+    return {
+        "prompt_token_count": prompt_length,
+        "output_token_ids": [token],
+        "output_logprobs": [[0.0, token]],
+        "sampler_distribution": {
+            "offsets": [0, 1],
+            "token_ids": base64.b64encode(np.array([token], dtype="<i4")).decode(),
+            "log_probs": base64.b64encode(np.zeros(1, dtype="<f4")).decode(),
+            "complete": [True],
+        },
+    }
+
+
+def test_sampler_support_skips_environment_tokens():
+    records = [_captured_turn(1, 10), _captured_turn(3, 20)]
+    dist = build_training_data([1, 10, 99, 20], records, strict_validation=True)["sampler_distribution"]
+    assert dist.offsets.tolist() == [0, 1, 1, 2], "The tool token must have an empty support."
+    assert dist.token_ids.tolist() == [10, 20], "Preserve both sampled tokens in order."
+
+
+def test_sampler_rejects_mismatched_training_token():
+    record = _captured_turn(1, 10)
+    record["output_token_ids"] = [11]
+    with pytest.raises(ValueError, match="disagree"):
+        build_training_data([1, 11], [record])
+
+
 def test_trailing_trim():
     """GLM47-style trailing stop token gets trimmed on non-last turn."""
     accumulated = [1, 2, 10, 11, 20, 30, 31]

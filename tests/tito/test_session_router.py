@@ -5,6 +5,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import Response as FastAPIResponse
 from httpx import ASGITransport
+from psrl.utils.sampler_distribution import SamplerCapture
 from psrl.workers.gen.session_router import SessionRouter
 
 pytestmark = pytest.mark.cpu_test
@@ -189,6 +190,22 @@ async def test_chat_completions_enforces_tito_contract_and_synthesizes_sse(clien
     assert captured["chat_body"]["top_logprobs"] == 0
     assert "stream_options" not in captured["chat_body"]
     assert "data: [DONE]\n\n" in resp.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validate", [False, True])
+async def test_sampler_capture_is_scoped_to_training_sessions(client, router, validate):
+    router.sampler_capture = SamplerCapture(mode="support", budget=4)
+    session = await client.post("/sessions", headers={"x-is-validate": str(validate).lower()})
+    sid = session.json()["session_id"]
+    response = await client.post(
+        f"/sessions/{sid}/v1/chat/completions",
+        json={"model": "m", "messages": [], "temperature": 0 if validate else 1, "top_logprobs": 3},
+    )
+    assert response.status_code == 200, "Validation must accept greedy sampling."
+    body = captured["chat_body"]
+    assert body["top_logprobs"] == 3, "Do not overwrite the public request."
+    assert body.get("sampler_top_logprobs") == (None if validate else 5), "Capture only training sessions."
 
 
 @pytest.mark.asyncio

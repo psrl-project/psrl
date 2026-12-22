@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 from psrl.utils.rollout.gateway_multimodal import GatewayMultimodalPayloadBuilder
+from psrl.utils.sampler_distribution import SamplerCapture
 from psrl.workers.agent_loop.loops.generate_agent_loop import GenerateAgentLoop
 from psrl.workers.gen.utils import TokenInput
 
@@ -10,6 +11,7 @@ pytestmark = pytest.mark.cpu_test
 
 def _bare_loop():
     loop = GenerateAgentLoop.__new__(GenerateAgentLoop)
+    loop.sampler_capture = SamplerCapture()
     loop.rollout_gateway_url = "http://gateway"
     loop.model_config = SimpleNamespace(path="model")
     loop.rollout_config = SimpleNamespace(

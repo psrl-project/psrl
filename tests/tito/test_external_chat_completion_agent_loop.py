@@ -21,6 +21,8 @@ class ExampleSessionAgentLoop(SessionAgentLoop):
 async def test_session_agent_loop_owns_external_agent_lifecycle():
     loop = ExampleSessionAgentLoop.__new__(ExampleSessionAgentLoop)
     loop.inference_orchestrator = None
+    loop.rollout_budget = 16
+    loop.session_snapshot = None
     loop.rollout_config = SimpleNamespace(response_length=16)
     loop.session_router_url = "http://session-router"
     loop.trajectory_id_strategy = "manual"
@@ -71,6 +73,8 @@ async def test_session_agent_loop_owns_external_agent_lifecycle():
 async def test_auto_session_agent_loop_returns_all_resolved_trajectories():
     loop = ExampleSessionAgentLoop.__new__(ExampleSessionAgentLoop)
     loop.inference_orchestrator = None
+    loop.rollout_budget = 16
+    loop.session_snapshot = None
     loop.rollout_config = SimpleNamespace(response_length=16)
     loop.session_router_url = "http://session-router"
     loop.trajectory_id_strategy = "auto"
