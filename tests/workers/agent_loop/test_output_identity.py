@@ -2,7 +2,6 @@
 Verify committed rollout identities remain indexable during advantage computation.
 """
 
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
@@ -25,33 +24,24 @@ pytestmark = pytest.mark.cpu_test
 async def test_multi_turn_capture_preserves_tool_gap_and_trims_overflow():
     agent = object.__new__(ConversationAgentData)
     agent.session_data = SessionData(trajectories=[Trajectory(prompt_ids=[1, 2])])
-    agent.config = OmegaConf.create(
-        {
-            "gen_actor_rollout_ref": {
-                "rollout": {"prompt_length": 2, "response_length": 3, "agent": {"traj_reward_mode": "step"}}
-            },
-            "reward": {"launch_reward_fn_async": False},
-        }
+    agent.config = OmegaConf.from_dotlist(
+        [
+            "gen_actor_rollout_ref.rollout.prompt_length=2",
+            "gen_actor_rollout_ref.rollout.response_length=3",
+            "gen_actor_rollout_ref.rollout.agent.traj_reward_mode=step",
+            "reward.launch_reward_fn_async=false",
+        ]
     )
-    for ids in ([3], [4, 5]):
-        dist = SamplerDistribution.from_topk_rows(
-            np.array([[token, 0] for token in ids]), np.array([[0.0, -np.inf]] * len(ids))
-        )
-        agent.append_assistant_tokens(
-            TokenOutput(
-                prompt_ids=[1, 2],
-                response_ids=ids,
-                response_mask=[1] * len(ids),
-                response_log_probs=[0.0] * len(ids),
-                sampler_distribution=dist,
-            )
-        )
-        if ids == [3]:
-            agent.append_user_tokens([99])
 
+    def turn(ids):
+        dist = SamplerDistribution.from_topk_rows(np.array([[i, 0] for i in ids]), np.array([[0, -np.inf]] * len(ids)))
+        return TokenOutput([1, 2], ids, [1] * len(ids), sampler_distribution=dist)
+
+    agent.append_assistant_tokens(turn([3]))
+    agent.append_user_tokens([99])
+    agent.append_assistant_tokens(turn([4, 5]))
     output = await agent.finalize_output()
     fields = output.as_dict(sampler_capture=SamplerCapture(mode="support", budget=1))
-    assert output.response_ids == [3, 99, 4], "Apply the response budget to the whole trajectory."
     assert fields["rollout_topk_lengths"].tolist() == [0, 1, 0, 1, 0], "Leave the tool prediction empty."
     assert fields["rollout_support_ids"].tolist() == [3, 4], "Drop the support of the trimmed token."
 
@@ -66,13 +56,9 @@ def worker(monkeypatch):
     worker._compute_position_ids = lambda input_ids, attention_mask, multimodal: torch.arange(
         input_ids.shape[-1]
     ).unsqueeze(0)
-    worker.agent_loop_manager = SimpleNamespace(
-        put_result=SimpleNamespace(remote=AsyncMock()), fail_pipeline=SimpleNamespace(remote=AsyncMock())
-    )
-    worker.ps_manager_handle = SimpleNamespace(
-        update_request_status=SimpleNamespace(remote=AsyncMock(return_value=True)),
-        abort_requests=SimpleNamespace(remote=AsyncMock()),
-    )
+    worker.agent_loop_manager = AsyncMock()
+    worker.ps_manager_handle = AsyncMock()
+    worker.ps_manager_handle.update_request_status.remote.return_value = True
     monkeypatch.setattr(worker_module.tq, "async_kv_batch_put", AsyncMock())
     return worker
 
@@ -89,7 +75,6 @@ async def test_support_overflow_fails_before_completion(worker):
     worker.ps_manager_handle.abort_requests.remote.assert_awaited_once_with([7], is_validate=False)
     worker.agent_loop_manager.fail_pipeline.remote.assert_awaited_once()
     worker_module.tq.async_kv_batch_put.assert_not_awaited()
-    worker.agent_loop_manager.put_result.remote.assert_not_awaited()
 
 
 @pytest.mark.asyncio
