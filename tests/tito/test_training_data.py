@@ -254,3 +254,53 @@ def test_subagent_selection_contribution_mask_and_validation_capture():
         require_full_capture=False,
     )
     assert val_data["response_mask"] == [1] and val_data["logprobs"] == [0.0]
+
+    # Pre- and post-compaction segments of the same agent are both kept and trained,
+    # with only the latest main leaf marked session_primary.
+    compacted = {
+        "session_id": "s2",
+        "main_agent_id": "thread-main",
+        "trajectories": [
+            {
+                "trajectory_id": 0,
+                "thread_source": "main",
+                "agent_id": "thread-main",
+                "capture": "full",
+                "accumulated_token_ids": [1, 10],
+                "records": [{**_captured_turn(1, 10), "owner_trajectory_id": 0, "sequence": 1, "capture": "full"}],
+            },
+            {
+                "trajectory_id": 1,
+                "thread_source": "subagent",
+                "agent_id": "worker-1",
+                "capture": "full",
+                "accumulated_token_ids": [1, 20],
+                "records": [{**_captured_turn(1, 20), "owner_trajectory_id": 1, "sequence": 2, "capture": "full"}],
+            },
+            {
+                "trajectory_id": 2,
+                "thread_source": "compaction",
+                "agent_id": "worker-1",
+                "capture": "full",
+                "accumulated_token_ids": [1, 21],
+                "records": [{**_captured_turn(1, 21), "owner_trajectory_id": 2, "sequence": 3, "capture": "full"}],
+            },
+            {
+                "trajectory_id": 3,
+                "thread_source": "compaction",
+                "agent_id": "thread-main",
+                "capture": "full",
+                "accumulated_token_ids": [1, 11],
+                "records": [{**_captured_turn(1, 11), "owner_trajectory_id": 3, "sequence": 4, "capture": "full"}],
+            },
+        ],
+    }
+    main_only = select_trainable_trajectories(compacted, SubagentTrainingPolicy())
+    assert [(s.trajectory["trajectory_id"], s.is_primary) for s in main_only] == [(0, False), (3, True)]
+    all_rows = select_trainable_trajectories(compacted, SubagentTrainingPolicy.from_mapping({"mode": "all"}))
+    assert [(s.trajectory["trajectory_id"], s.is_primary) for s in all_rows] == [
+        (0, False),
+        (1, False),
+        (2, False),
+        (3, True),
+    ]

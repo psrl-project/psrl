@@ -38,33 +38,11 @@ def _owned_records(trajectory: dict) -> list[dict]:
     ]
 
 
-def _live_trajectories(trajectories: list[dict], main_agent_id: str) -> list[dict]:
-    """Keep the latest leaf for each identified main or subagent."""
-    latest: dict[tuple[str, str], dict] = {}
-    for trajectory in trajectories:
-        agent_id = trajectory.get("agent_id")
-        eff_role = effective_agent_role(trajectory.get("thread_source"), agent_id, main_agent_id)
-        if eff_role == "main":
-            key = ("main", main_agent_id if agent_id in (None, "", "main", main_agent_id) else str(agent_id))
-        elif eff_role == "subagent" and agent_id:
-            key = ("subagent", str(agent_id))
-        else:
-            continue
-        current = latest.get(key)
-        if current is None or trajectory["trajectory_id"] > current["trajectory_id"]:
-            latest[key] = trajectory
-    live_ids = {trajectory["trajectory_id"] for trajectory in latest.values()}
+def _main_trajectories(trajectories: list[dict], main_agent_id: str) -> list[dict]:
     return [
         trajectory
         for trajectory in trajectories
-        if trajectory["trajectory_id"] in live_ids
-        or effective_agent_role(trajectory.get("thread_source"), trajectory.get("agent_id"), main_agent_id)
-        == "auxiliary"
-        or (
-            effective_agent_role(trajectory.get("thread_source"), trajectory.get("agent_id"), main_agent_id)
-            == "subagent"
-            and not trajectory.get("agent_id")
-        )
+        if effective_agent_role(trajectory.get("thread_source"), trajectory.get("agent_id"), main_agent_id) == "main"
     ]
 
 
@@ -85,21 +63,15 @@ def annotate_session_contribution(
         session_data["main_close_sequence"] = None
         return None
 
-    if primary is None:
-        primary = max(
-            (
-                t
-                for t in _live_trajectories(trajectories, main_agent_id)
-                if effective_agent_role(t.get("thread_source"), t.get("agent_id"), main_agent_id) == "main"
-            ),
-            key=lambda t: t["trajectory_id"],
-            default=None,
-        )
-    sequences = (
-        [int(record["sequence"]) for record in _owned_records(primary) if record.get("sequence") is not None]
-        if primary is not None
-        else []
-    )
+    main_rows = _main_trajectories(trajectories, main_agent_id)
+    if primary is not None and primary not in main_rows:
+        main_rows.append(primary)
+    sequences = [
+        int(record["sequence"])
+        for trajectory in main_rows
+        for record in _owned_records(trajectory)
+        if record.get("sequence") is not None
+    ]
     boundary = max(sequences) if sequences else None
     session_data["main_close_sequence"] = boundary
 
@@ -123,7 +95,7 @@ def select_trainable_trajectories(
     *,
     validate: bool = False,
 ) -> list[TrajectorySelection]:
-    """Return trainable trajectories ordered by trajectory id, marking one session primary."""
+    """Return all trainable trajectories ordered by trajectory id, marking the latest main leaf primary."""
     trajectories = session_data.get("trajectories")
     if not isinstance(trajectories, list):
         raise ValueError("TITO session snapshot has no trajectories list.")
@@ -146,23 +118,15 @@ def select_trainable_trajectories(
             for index, trajectory in enumerate(trajectories)
         ]
 
+    ordered = sorted(trajectories, key=lambda t: t["trajectory_id"])
     main_agent_id = str(session_data.get("main_agent_id") or "main")
-    live_trajectories = _live_trajectories(trajectories, main_agent_id)
-    primary = max(
-        (
-            t
-            for t in live_trajectories
-            if effective_agent_role(t.get("thread_source"), t.get("agent_id"), main_agent_id) == "main"
-        ),
-        key=lambda t: t["trajectory_id"],
-        default=None,
-    )
+    primary = max(_main_trajectories(ordered, main_agent_id), key=lambda t: t["trajectory_id"], default=None)
     if primary is None:
         raise ValueError(f"TITO session {session_data.get('session_id')!r} has no main trajectory.")
     annotate_session_contribution(session_data, main_agent_id, primary)
 
     selections: list[TrajectorySelection] = []
-    for trajectory in live_trajectories:
+    for trajectory in ordered:
         role = str(trajectory.get("thread_source") or "main").strip().lower()
         agent_id = trajectory.get("agent_id")
         capture = str(trajectory.get("capture") or CAPTURE_FULL).strip().lower()
