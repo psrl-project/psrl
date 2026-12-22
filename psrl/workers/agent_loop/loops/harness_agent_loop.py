@@ -166,6 +166,10 @@ class HarnessAgentLoop(SessionAgentLoop):
             )
         self.compaction_budget = self.harness_config.compaction.resolve(context_window)
 
+    def should_mount_runtime(self) -> bool:
+        """Whether `run()` should bind the host runtime tree into the sandbox."""
+        return self._harness_cls.needs_runtime_mount
+
     async def run(
         self,
         request: dict,
@@ -190,7 +194,7 @@ class HarnessAgentLoop(SessionAgentLoop):
         try:
             task = await self.prepare_harness_task(request)
             spec = replace(task.sandbox_spec, lifetime_s=self.timeouts.sandbox_lifetime_s)
-            if self._harness_cls.needs_runtime_mount:
+            if self.should_mount_runtime():
                 mount = runtime_mount(self.harness_config.kind, self.harness_config.runtime_mount)
                 spec = replace(spec, mounts=(*spec.mounts, mount))
             task = replace(task, sandbox_spec=spec)
