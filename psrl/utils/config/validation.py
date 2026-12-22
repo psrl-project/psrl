@@ -524,6 +524,14 @@ def validate_config(
                 "Set overlap_scope=recompute or granularity=none."
             )
 
+        min_graded_ratio = float(config.algorithm.get("min_graded_ratio", 0.0) or 0.0)
+        if overlap_scope == "pre_step" and min_graded_ratio > 0:
+            raise ValueError(
+                "psrl.fine_grain_overlap.overlap_scope=pre_step is not compatible with "
+                "algorithm.min_graded_ratio > 0: pre_step updates chunks before the full batch's "
+                "graded ratio is known. Set overlap_scope=recompute or granularity=none."
+            )
+
         if granularity == "micro_batch" and overlap_scope == "pre_step":
             if actor_strategy == "megatron":
                 raise ValueError(

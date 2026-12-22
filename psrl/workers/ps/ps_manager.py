@@ -587,11 +587,26 @@ class PSManager(RequestStatusTracker):
         return len(reserved_entry_ids), abort_request_ids
 
     @_state_locked
+    def requeue_request(self, request_id: int, *, is_validate: bool = False) -> bool:
+        """
+        Atomically abort one active request and re-register it as PENDING for retry.
+
+        Returns False when the request was already externally aborted or removed,
+        so callers do not resurrect a version-aborted or purged slot.
+        """
+        if request_id in self._abort_request_ids or request_id not in self._request_id_to_status:
+            return False
+        self.abort_requests([request_id], abort_group=False, blocking=False, is_validate=is_validate)
+        self.readmit_requests([request_id], is_validate=is_validate)
+        return True
+
+    @_state_locked
     def abort_requests(
         self,
         request_ids: list[int] | int,
         abort_group: bool = True,
         blocking: bool = False,
+        is_validate: bool = False,
     ):
         """Abort specific rollout requests.
         This method will abort the specified requests and update the staleness inventory accordingly.
@@ -601,68 +616,70 @@ class PSManager(RequestStatusTracker):
             abort_group (bool, optional): Whether to abort the entire group of requests
                 if the group will not satisfy sampling requirements after abortion. Defaults to True.
             blocking (bool, optional): Whether to block until the abortion is complete. Defaults to False.
+            is_validate (bool, optional): Whether the requests belong to the validation inventory.
         """
         if not isinstance(request_ids, list):
             request_ids = [request_ids]
+
+        rollout_n = self.val_rollout_n if is_validate else self.rollout_n
+        alg_rollout_n = self.val_rollout_n if is_validate else self.alg_rollout_n
+        staleness_inventory = self.val_staleness_inventory if is_validate else self.staleness_inventory
 
         request_ids = set(request_ids)
         abort_request_ids = request_ids
         prompt_id_to_abort_request_idxs = {}
         for request_id in request_ids:
-            prompt_id = request_id // self.rollout_n
+            prompt_id = request_id // rollout_n
             if prompt_id not in prompt_id_to_abort_request_idxs:
                 prompt_id_to_abort_request_idxs[prompt_id] = []
-            prompt_id_to_abort_request_idxs[prompt_id].append(request_id % self.rollout_n)
+            prompt_id_to_abort_request_idxs[prompt_id].append(request_id % rollout_n)
         clear_entries = []
         for prompt_id, abort_request_idxs in prompt_id_to_abort_request_idxs.items():
-            if prompt_id not in self.staleness_inventory.data_tracker:
+            if prompt_id not in staleness_inventory.data_tracker:
                 # A group can fail before reservation. Keep its IDs aborted so late status updates are rejected.
                 psrl_logger.warning(
                     f"Prompt ID: {prompt_id}. Its group did not complete before reservation. "
                     f"Skipping inventory cleanup for UIDs: "
-                    f"{[prompt_id * self.rollout_n + idx for idx in abort_request_idxs]}."
+                    f"{[prompt_id * rollout_n + idx for idx in abort_request_idxs]}."
                 )
                 continue
-            assert prompt_id in self.staleness_inventory.data_tracker, (
-                f"Prompt ID: {prompt_id}. An existing data tracker mapping is required."
-            )
-            buffer_id, entry_id = self.staleness_inventory.data_tracker[prompt_id]
-            entry_info = self.staleness_inventory.buffers[buffer_id].entries[entry_id].entry_info
+            buffer_id, entry_id = staleness_inventory.data_tracker[prompt_id]
+            entry_info = staleness_inventory.buffers[buffer_id].entries[entry_id].entry_info
             all_requests_of_entry = entry_info.get_all_request_relative_ids()
             rest_requests_of_entry = set(all_requests_of_entry) - set(abort_request_idxs)
-            if abort_group and len(rest_requests_of_entry) < self.alg_rollout_n:
-                # rest_requests_of_entry holds per-prompt relative idxs. Map them
-                # to global request ids before merging into the abort set.
-                abort_request_ids = abort_request_ids.union(
-                    {prompt_id * self.rollout_n + idx for idx in rest_requests_of_entry}
-                )
+            if not rest_requests_of_entry or (abort_group and len(rest_requests_of_entry) < alg_rollout_n):
+                if abort_group and rest_requests_of_entry:
+                    # `rest_requests_of_entry` holds per-prompt relative idxs. Map them
+                    # to global request ids before merging into the abort set.
+                    abort_request_ids = abort_request_ids.union(
+                        {prompt_id * rollout_n + idx for idx in rest_requests_of_entry}
+                    )
                 clear_entries.append(entry_info.prompt_id)
-                psrl_logger.info(f"Abort entire entry: (buffer {buffer_id}, entry {entry_id}) for prompt {prompt_id}")
+                psrl_logger.info(f"Abort entire entry: (buffer {buffer_id}, entry {entry_id}) for prompt {prompt_id}.")
             else:
-                update_idxs = []
-                assert isinstance(entry_info.request_idx, list), "entry_info.request_idx should be a list."
-                for i, request_idx in enumerate(entry_info.request_idx):
-                    if request_idx not in abort_request_idxs:
-                        update_idxs.append(i)
+                request_idxs = (
+                    entry_info.request_idx if isinstance(entry_info.request_idx, list) else [entry_info.request_idx]
+                )
+                update_idxs = [
+                    i for i, request_idx in enumerate(request_idxs) if request_idx not in abort_request_idxs
+                ]
                 if isinstance(entry_info.rollout_instance_id, list):
                     entry_info.rollout_instance_id = [entry_info.rollout_instance_id[i] for i in update_idxs]
                 if isinstance(entry_info.model_version, list):
                     entry_info.model_version = [entry_info.model_version[i] for i in update_idxs]
-                if isinstance(entry_info.n_trajectory, list) and len(entry_info.n_trajectory) == len(
-                    entry_info.request_idx
-                ):
+                if isinstance(entry_info.n_trajectory, list) and len(entry_info.n_trajectory) == len(request_idxs):
                     entry_info.n_trajectory = [entry_info.n_trajectory[i] for i in update_idxs]
+                new_request_idxs = [request_idxs[i] for i in update_idxs]
                 psrl_logger.info(
                     f"Aborted requests from buffer {buffer_id}, entry {entry_id}, prompt {prompt_id}. "
-                    f"Old request indices: {entry_info.request_idx}. "
-                    f"New request indices: {[entry_info.request_idx[i] for i in update_idxs]}."
+                    f"Old request indices: {request_idxs}. New request indices: {new_request_idxs}."
                 )
-                entry_info.request_idx = [entry_info.request_idx[i] for i in update_idxs]
-                self.staleness_inventory.buffers[buffer_id].entries[entry_id].entry_info = entry_info
+                entry_info.request_idx = new_request_idxs
+                staleness_inventory.buffers[buffer_id].entries[entry_id].entry_info = entry_info
 
-        self.staleness_inventory.clear_reserved_entries(clear_entries)
-        self._abort_requests(list(abort_request_ids), blocking)
-        psrl_logger.debug(f"Abort requests done: {abort_request_ids=}, {clear_entries=}")
+        staleness_inventory.clear_reserved_entries(clear_entries)
+        self._abort_requests(list(abort_request_ids), blocking, is_validate=is_validate)
+        psrl_logger.debug(f"Abort requests done: {abort_request_ids=}, {clear_entries=}.")
 
     @_state_locked
     def check_aborted_model_versions(self, model_versions: int | list[int]) -> bool | list[bool]:

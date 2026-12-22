@@ -157,3 +157,8 @@ class TestMultiRequestIndependence:
         tracker.add_request([10, 11, 12])
         for rid in [10, 11, 12]:
             assert tracker.get_request_status(rid) == [PSRL_RequestStatus.PENDING]
+
+    def test_abort_version_ignores_unassigned_pending_requests(self, tracker):
+        tracker.add_request(request_id=[0, 1], model_version=[0, -1])
+        assert tracker.get_requests_of_abort_version(0) == {0}
+        assert tracker._running_min_version == 1

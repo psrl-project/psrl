@@ -32,7 +32,7 @@ from psrl.utils.rollout.vision_utils import (
     resolve_message_image_refs,
 )
 from psrl.workers.agent_loop.context import AgentLoopContext
-from psrl.workers.agent_loop.loops.budget import EpisodeBudget, EpisodeBudgetExpired
+from psrl.workers.agent_loop.loops.budget import EpisodeBudgetExpired, run_with_episode_budget
 from psrl.workers.agent_loop.loops.utils import TerminateReason, classify_rollout_exception
 from psrl.workers.agent_loop.timeouts import resolve_from_config
 from psrl.workers.elastic.sleep_wake_orchestrator import inference_lease
@@ -46,8 +46,6 @@ psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 
 class AgentLoopBase(ABC):
     """Base class for one rollout episode."""
-
-    episode_starts_after_provisioning = False
 
     def __init__(
         self,
@@ -81,7 +79,6 @@ class AgentLoopBase(ABC):
         self.prompt_length = self.rollout_config.prompt_length
         self.rollout_budget = rollout_token_budget(self.rollout_config)
         self.output_in_tq = False
-        self.episode_budget = EpisodeBudget(None, starts_after_provisioning=self.episode_starts_after_provisioning)
         self.last_error: BaseException | None = None
         self.last_error_traceback = ""
         gateway_config = self.config.psrl.rollout_gateway
@@ -724,23 +721,16 @@ class AgentLoopBase(ABC):
                 else:
                     psrl_logger.exception(f"Unsupported value: type={type(v)!r}, key={k!r}.")
 
-            self.episode_budget = EpisodeBudget(
-                self.timeouts.trajectory_timeout_s,
-                starts_after_provisioning=self.episode_starts_after_provisioning,
-            )
-            run_task = asyncio.create_task(self.run(prompt))
             try:
-                output, terminate_reason = await self.episode_budget.wait_for(run_task)
+                output, terminate_reason = await run_with_episode_budget(
+                    self.run(prompt),
+                    self.timeouts.trajectory_timeout_s,
+                )
             except EpisodeBudgetExpired as expired:
-                run_task.cancel()
-                await asyncio.gather(run_task, return_exceptions=True)
                 self._record_error(expired)
                 psrl_logger.error(
-                    "Episode budget expired in agent_loop.run for request %s after %ss of episode time "
-                    "(%.0fs spent before start).",
-                    request_ids,
-                    self.episode_budget.total_s,
-                    self.episode_budget.wait_s(),
+                    f"Episode budget expired in agent_loop.run for request {request_ids!r} "
+                    f"after {self.timeouts.trajectory_timeout_s}s."
                 )
                 return None, TerminateReason.TRAJECTORY_TIMEOUT
             if output is not None:
@@ -757,13 +747,11 @@ class AgentLoopBase(ABC):
                             f"Agent loop run for request {request_ids} "
                             f"terminated with error: {terminate_reason.value}."
                         ) from self.last_error
+                    detail = self.last_error_traceback or "<no underlying exception was captured>"
                     psrl_logger.error(
-                        "Agent loop run for request %s terminated with "
-                        "error: %s (raise_on_error=False, returning for retry/abort).\n"
-                        "Underlying failure:\n%s",
-                        request_ids,
-                        terminate_reason.value,
-                        self.last_error_traceback or "<no underlying exception was captured>",
+                        f"Agent loop run for request {request_ids!r} terminated with "
+                        f"error: {terminate_reason.value!r} (raise_on_error=False, returning for retry/abort).\n"
+                        f"Underlying failure:\n{detail}"
                     )
                 return None, terminate_reason
             elif not raise_on_error:
@@ -772,17 +760,15 @@ class AgentLoopBase(ABC):
                 raise RuntimeError("Agent loop run did not return a valid TokenOutput output.")
         except RequestAbortedByGatewayError as e:
             psrl_logger.info(
-                "Request %s aborted by PS Manager because the gateway returned request_aborted. "
-                "Ending data flow without retry.",
-                e.request_id or "N/A",
+                f"Request {e.request_id or 'N/A'} aborted by PS Manager because the gateway returned "
+                "request_aborted. Ending data flow without retry."
             )
             return None, TerminateReason.ABORTED
         except asyncio.TimeoutError as exc:
             self._record_error(exc)
             psrl_logger.error(
-                "Downstream timeout in agent_loop.run for request %s.\nUnderlying failure:\n%s",
-                request_ids,
-                self.last_error_traceback,
+                f"Downstream timeout in agent_loop.run for request {request_ids!r}.\n"
+                f"Underlying failure:\n{self.last_error_traceback}"
             )
             return None, TerminateReason.DOWNSTREAM_TIMEOUT
         except Exception as exc:
@@ -790,17 +776,14 @@ class AgentLoopBase(ABC):
             classified = classify_rollout_exception(exc)
             if classified is not None:
                 psrl_logger.error(
-                    "Coordination fault (%s) in agent_loop.run for request %s.\nUnderlying failure:\n%s",
-                    classified.value,
-                    request_ids,
-                    self.last_error_traceback,
+                    f"Coordination fault ({classified.value!r}) in agent_loop.run for request {request_ids!r}.\n"
+                    f"Underlying failure:\n{self.last_error_traceback}"
                 )
                 return None, classified
             if not raise_on_error:
                 psrl_logger.error(
-                    "Exception in agent_loop.run for request %s.\nUnderlying failure:\n%s",
-                    request_ids,
-                    self.last_error_traceback,
+                    f"Exception in agent_loop.run for request {request_ids!r}.\n"
+                    f"Underlying failure:\n{self.last_error_traceback}",
                     exc_info=True,
                 )
                 return None, TerminateReason.ROLLOUT_ERROR
@@ -810,10 +793,6 @@ class AgentLoopBase(ABC):
         """Keep the original failure for worker and manager diagnostics."""
         self.last_error = exc
         self.last_error_traceback = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-
-    def arm_episode_budget(self) -> None:
-        """Start the episode clock once resource provisioning has completed."""
-        self.episode_budget.arm()
 
     def _attach_loop_timing(self, output: "TokenOutput | list[TokenOutput]") -> None:
         """Stamp the per-trajectory wall-clock timing onto each output.

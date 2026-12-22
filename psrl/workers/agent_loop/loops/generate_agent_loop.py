@@ -28,12 +28,15 @@ class GenerateAgentLoop(AgentLoopBase):
             # Indicate that the request is aborted
             return None, TerminateReason.UNKNOWN
 
-        output.response_ids = output.response_ids[: self.response_length]
-        output.response_mask = output.response_mask[: self.response_length]
+        response_budget = max(0, self.rollout_budget - len(output.prompt_ids))
+        output.response_ids = output.response_ids[:response_budget]
+        output.response_mask = output.response_mask[:response_budget]
         if output.response_log_probs is not None:
-            output.response_log_probs = output.response_log_probs[: self.response_length]
+            output.response_log_probs = output.response_log_probs[:response_budget]
         if output.routed_experts is not None:
-            output.routed_experts = output.routed_experts[: len(output.prompt_ids) + self.response_length]
+            output.routed_experts = (
+                output.routed_experts[: len(output.prompt_ids) + response_budget] if output.response_ids else None
+            )
         output.num_turns = 2
 
         kwargs = {

@@ -153,12 +153,18 @@ def sequences_from_batch(data) -> tuple[list[np.ndarray], list[int] | None]:
     seqs = unbind(data["input_ids"])
 
     group_ids: list[int] | None = None
-    if data.get("parent_id") is not None:
-        parent = data["parent_id"]
-        if hasattr(parent, "tolist"):
-            group_ids = [int(x) for x in parent.tolist()]
+    raw_parent = None
+    if isinstance(data, dict):
+        raw_parent = data.get("parent_id")
+    elif "parent_id" in data.keys():
+        from verl.utils import tensordict_utils as tu
+
+        raw_parent = tu.get(data, "parent_id")
+    if raw_parent is not None:
+        if hasattr(raw_parent, "tolist"):
+            group_ids = [int(x) for x in raw_parent.tolist()]
         else:
-            group_ids = [int(x) for x in parent]
+            group_ids = [int(x) for x in raw_parent]
         if len(group_ids) != len(seqs):
             group_ids = None
 

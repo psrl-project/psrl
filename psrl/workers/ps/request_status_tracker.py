@@ -331,10 +331,7 @@ class RequestStatusTracker:
             self._request_id_to_status[req_id] = status[i]
             self._status_to_request_ids[status[i]].add(req_id)
 
-    def is_request_aborted(self, request_id: int) -> bool:
-        """Return whether `request_id` is currently marked aborted without consuming it."""
-        return request_id in self._abort_request_ids
-
+    @_state_locked
     def readmit_requests(self, request_ids: list[int] | int, *, is_validate: bool = False) -> None:
         """Clear abort records and re-register request IDs as PENDING for a fresh attempt."""
         if not isinstance(request_ids, list):
@@ -396,7 +393,7 @@ class RequestStatusTracker:
             raise KeyError(f"Request ID {request_id} not found in request infos.")
         self._request_infos[request_id].n_trajectory = n_trajectory
 
-    def _abort_requests(self, request_ids: list[int] | int, blocking: bool = False):
+    def _abort_requests(self, request_ids: list[int] | int, blocking: bool = False, is_validate: bool = False):
         """
         Mark requests for abortion.
         If the request is in the COMPLETED status, simply delete it from the status tracker.
@@ -473,7 +470,7 @@ class RequestStatusTracker:
         if abort_payload_keys:
             clear_payload(
                 keys=abort_payload_keys,
-                partition_id="train",
+                partition_id="val" if is_validate else "train",
                 state=PayloadState.DROPPED,
             )
 
@@ -672,7 +669,9 @@ class RequestStatusTracker:
                 continue
             if info.model_version == version:
                 abort_request_ids.add(req_id)
-            elif lowest_still_running is None or info.model_version < lowest_still_running:
+            elif info.model_version >= 0 and (
+                lowest_still_running is None or info.model_version < lowest_still_running
+            ):
                 lowest_still_running = info.model_version
         if lowest_still_running is None or lowest_still_running > version:
             self._running_min_version = max(self._running_min_version, version + 1)

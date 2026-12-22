@@ -31,7 +31,7 @@ def validate_routed_experts_array(routed_experts: Any) -> np.ndarray:
         raise ValueError(f"routed_experts dimensions must be positive, got shape {array.shape!r}.")
     if array.dtype not in _WIRE_DTYPES:
         raise ValueError(f"routed_experts must use uint8 or uint16 on the wire, got dtype {array.dtype!r}.")
-    if array.size and int(array.max()) > _MAX_EXPERT_ID:
+    if array.dtype == np.uint16 and array.size and int(array.max()) > _MAX_EXPERT_ID:
         raise ValueError(
             "routed_experts holds an expert id that veRL's signed int16 replay tensor cannot represent, "
             f"got max={int(array.max())} and limit={_MAX_EXPERT_ID}."
@@ -86,26 +86,44 @@ def canonicalize_routed_experts(
         if tensor.dtype not in (torch.uint8, torch.int16, torch.int32, torch.int64):
             raise ValueError(f"routed_experts must contain integer expert ids, got dtype {tensor.dtype!r}.")
         if tensor.numel():
-            min_expert_id, max_expert_id = torch.aminmax(tensor)
-            if min_expert_id.item() < 0 or max_expert_id.item() > _MAX_EXPERT_ID:
-                raise ValueError(
-                    "routed_experts expert ids must fit veRL's non-negative int16 replay representation, "
-                    f"got range [{min_expert_id.item()}, {max_expert_id.item()}]."
-                )
+            if tensor.dtype == torch.int16:
+                min_expert_id = tensor.min().item()
+                if min_expert_id < 0:
+                    raise ValueError(
+                        "routed_experts expert ids must fit veRL's non-negative int16 replay representation, "
+                        f"got min={min_expert_id}."
+                    )
+            elif tensor.dtype != torch.uint8:
+                min_expert_id, max_expert_id = torch.aminmax(tensor)
+                if min_expert_id.item() < 0 or max_expert_id.item() > _MAX_EXPERT_ID:
+                    raise ValueError(
+                        "routed_experts expert ids must fit veRL's non-negative int16 replay representation, "
+                        f"got range [{min_expert_id.item()}, {max_expert_id.item()}]."
+                    )
         rows = tensor.shape[0]
+        if rows not in (sequence_length - 1, sequence_length):
+            raise ValueError(
+                "routed_experts must cover every forwarded prompt and response position, "
+                f"got {rows} rows for sequence length {sequence_length}."
+            )
+        if tensor.dtype == torch.int16 and rows == sequence_length and tensor.is_contiguous():
+            if not bool(tensor[-1].any()):
+                return tensor
+            canonical = tensor.clone()
+            canonical[-1].zero_()
+            return canonical
         compact = tensor
     else:
         array = validate_routed_experts_array(routed_experts)
         rows = array.shape[0]
+        if rows not in (sequence_length - 1, sequence_length):
+            raise ValueError(
+                "routed_experts must cover every forwarded prompt and response position, "
+                f"got {rows} rows for sequence length {sequence_length}."
+            )
         if not array.flags.writeable:
             array = array.copy()
         compact = torch.from_numpy(array)
-
-    if rows not in (sequence_length - 1, sequence_length):
-        raise ValueError(
-            "routed_experts must cover every forwarded prompt and response position, "
-            f"got {rows} rows for sequence length {sequence_length}."
-        )
 
     canonical = torch.zeros(
         (sequence_length, compact.shape[1], compact.shape[2]),

@@ -113,7 +113,7 @@ def normalize_session_snapshot(session_data: dict) -> dict:
     if snapshot_format == FORMAT_COMPACT:
         return _expand_compact(session_data)
     if snapshot_format != FORMAT_EXPANDED:
-        raise ValueError(f"Unsupported TITO snapshot format {snapshot_format!r}; expected one of {SUPPORTED_FORMATS}.")
+        raise ValueError(f"Unsupported TITO snapshot format {snapshot_format!r}. Expected one of {SUPPORTED_FORMATS}.")
     expanded = dict(session_data)
     expanded["format"] = FORMAT_EXPANDED
     if not isinstance(expanded.get("trajectories"), list):

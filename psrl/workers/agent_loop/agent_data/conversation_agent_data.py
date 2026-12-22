@@ -209,13 +209,10 @@ class ConversationAgentData(AgentData[ConversationType, object]):
 
         self.update_trajectory_state_from_output(output)
         response_ids = list(output.response_ids)
-        routed_experts = output.routed_experts
-        if routed_experts is not None and hasattr(routed_experts, "tolist"):
-            routed_experts = routed_experts.tolist()
         self.append_assistant_tokens(
             response_ids,
             logprobs=output.response_log_probs,
-            routed_experts=routed_experts,
+            routed_experts=output.routed_experts,
         )
 
         assistant_content = self.tokenizer.decode(response_ids, skip_special_tokens=True)

@@ -11,9 +11,12 @@ import os
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
+import transfer_queue as tq
+from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.checkpoint_manager import should_save_ckpt_esi
 from verl.utils.debug import marked_timer
 
+from psrl.trainer.ppo.utils import graded_ratio
 from psrl.utils.logger import EventType, log_dual_events
 
 if TYPE_CHECKING:
@@ -66,6 +69,32 @@ class StepStrategy(ABC):
             return
         with marked_timer("pmr", timing_raw, color="magenta"):
             self.trainer.collect_prefix_match_rate(batch, metrics)
+
+    def should_skip_low_graded_ratio(self, batch, metrics: dict) -> bool:
+        """Return True when the batch's graded ratio falls below `algorithm.min_graded_ratio`."""
+        t = self.trainer
+        min_graded_ratio = float(t.config.algorithm.get("min_graded_ratio", 0.0) or 0.0)
+        if min_graded_ratio <= 0:
+            return False
+        real_keys = [key for key, tag in zip(batch.keys, batch.tags) if not tag.get("is_padding", False)]
+        if not real_keys:
+            return False
+        reason_data = tq.kv_batch_get(
+            keys=real_keys,
+            partition_id=batch.partition_id,
+            select_fields=["terminate_reason"],
+        )
+        reasons = [str(value) for value in tu.get(reason_data, "terminate_reason")]
+        ratio = graded_ratio(reasons)
+        metrics["episode/graded_ratio"] = ratio
+        if ratio < min_graded_ratio:
+            metrics["episode/skipped_low_graded_ratio"] = 1.0
+            psrl_logger.warning(
+                f"Skipping the actor update at step {t.global_steps}: graded ratio {ratio:.3f} "
+                f"is below the {min_graded_ratio:.3f} gate."
+            )
+            return True
+        return False
 
     def _run_ckpt_and_validate(
         self,

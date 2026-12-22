@@ -197,6 +197,7 @@ class FineGrainOverlapStrategy(StepStrategy):
         self.maybe_collect_pmr(full_batch, metrics, timing_raw)
 
         # --- recompute scope: advantage + updates run on the full batch ---
+        skipped_update = False
         if self.overlap_scope == "recompute":
             with marked_timer("adv", timing_raw, color="brown"):
                 with log_dual_events(
@@ -206,29 +207,31 @@ class FineGrainOverlapStrategy(StepStrategy):
                 ):
                     full_batch = t._compute_advantage(full_batch, metrics=metrics)
 
-            if t.use_critic:
-                with marked_timer("update_critic", timing_raw, color="pink"):
-                    with log_dual_events(
-                        "Update critic",
-                        psrl_logger,
-                        event_type=EventType.TRAIN,
-                    ):
-                        full_batch = t._update_critic(full_batch, metrics=metrics)
+            skipped_update = self.should_skip_low_graded_ratio(full_batch, metrics)
+            if not skipped_update:
+                if t.use_critic:
+                    with marked_timer("update_critic", timing_raw, color="pink"):
+                        with log_dual_events(
+                            "Update critic",
+                            psrl_logger,
+                            event_type=EventType.TRAIN,
+                        ):
+                            full_batch = t._update_critic(full_batch, metrics=metrics)
 
-            if t.config.trainer.critic_warmup <= t.global_steps:
-                with marked_timer("update_actor", timing_raw, color="red"):
-                    with log_dual_events(
-                        "Update actor",
-                        psrl_logger,
-                        event_type=EventType.TRAIN,
-                    ):
-                        full_batch = t._update_actor(full_batch, metrics=metrics)
+                if t.config.trainer.critic_warmup <= t.global_steps:
+                    with marked_timer("update_actor", timing_raw, color="red"):
+                        with log_dual_events(
+                            "Update actor",
+                            psrl_logger,
+                            event_type=EventType.TRAIN,
+                        ):
+                            full_batch = t._update_actor(full_batch, metrics=metrics)
 
         self._run_ckpt_and_validate(
             full_batch,
             metrics,
             timing_raw,
-            actor_updated=(t.config.trainer.critic_warmup <= t.global_steps),
+            actor_updated=(not skipped_update and t.config.trainer.critic_warmup <= t.global_steps),
         )
 
         return full_batch

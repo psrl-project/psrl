@@ -84,7 +84,7 @@ def _root_cause(failure_summary: str | None, terminate_reason) -> str:
     if body:
         return body
     reason = terminate_reason.value if terminate_reason is not None else "<unset>"
-    return f"<the worker captured no underlying exception; terminate_reason={reason}>"
+    return f"<the worker captured no underlying exception, terminate_reason={reason}>"
 
 
 class PSRL_AgentLoopManager:
@@ -226,10 +226,10 @@ class PSRL_AgentLoopManager:
         # Per-round validation retry state (keeps the evaluation set fixed across transient faults).
         self.val_retry_limit = max(1, int(self.config.psrl.agentic_rl.get("val_retry_limit", 1)))
         self._val_attempts: dict[int, int] = {}
-        self._val_round_prompts: dict[int, TensorDict] = {}
+        self._val_round_prompts: dict[int, dict[int, TensorDict]] = {}
 
         # Live training prompt rows and per-child retry counts for in-place member refill.
-        self._train_round_prompts: dict[int, TensorDict] = {}
+        self._train_round_prompts: dict[int, dict[int, TensorDict]] = {}
         self.train_member_retry_limit = max(1, int(self.config.psrl.agentic_rl.get("train_member_retry_limit", 3)))
         self._train_member_attempts: dict[int, int] = {}
 
@@ -582,7 +582,7 @@ class PSRL_AgentLoopManager:
         """Account one failed training group against the run's breakers."""
         reason = terminate_reason.value if terminate_reason is not None else TerminateReason.UNKNOWN.value
         if self._shutting_down:
-            psrl_logger.info("Group failure during shutdown ignored for the refill breaker: reason=%s.", reason)
+            psrl_logger.info(f"Group failure during shutdown ignored for the refill breaker: reason={reason!r}.")
             return
         if terminate_reason is TerminateReason.SANDBOX_CAPACITY_TIMEOUT:
             self._coordination_failures[reason] += 1
@@ -803,17 +803,15 @@ class PSRL_AgentLoopManager:
         return add_buffer
 
     def _retain_group_prompts(self, batch: TensorDict, *, is_validate: bool) -> None:
-        """Retain per-parent prompt rows so failed members can be re-dispatched in place."""
+        """Retain per-parent prompt rows keyed by UID so failed members can be re-dispatched in place."""
         if is_validate and self.val_retry_limit <= 1:
             return
         rollout_n = self.val_rollout_n if is_validate else self.rollout_n
-        parent_ids = tu.get(batch, "parent_id") if rollout_n > 1 else tu.get(batch, "uid")
-        rows_by_parent: dict[int, list[int]] = {}
-        for row, parent_id in enumerate(parent_ids):
-            rows_by_parent.setdefault(int(parent_id), []).append(row)
+        uids = tu.get(batch, "uid")
+        parent_ids = tu.get(batch, "parent_id") if rollout_n > 1 else uids
         target = self._val_round_prompts if is_validate else self._train_round_prompts
-        for parent_id, rows in rows_by_parent.items():
-            target[parent_id] = batch[rows]
+        for row, (uid, parent_id) in enumerate(zip(uids, parent_ids)):
+            target.setdefault(int(parent_id), {})[int(uid)] = batch[row : row + 1]
 
     def _forget_group_prompts(self, parent_id: int, *, is_validate: bool) -> None:
         """Release retained prompt rows and retry counts once a group finishes or is replaced."""
@@ -821,9 +819,13 @@ class PSRL_AgentLoopManager:
             self._val_round_prompts.pop(parent_id, None)
             self._val_attempts.pop(parent_id, None)
         else:
-            self._train_round_prompts.pop(parent_id, None)
-            for uid in range(parent_id * self.rollout_n, (parent_id + 1) * self.rollout_n):
-                self._train_member_attempts.pop(uid, None)
+            group = self._train_round_prompts.pop(parent_id, None)
+            if group is not None:
+                for uid in group:
+                    self._train_member_attempts.pop(uid, None)
+            else:
+                for uid in range(parent_id * self.rollout_n, (parent_id + 1) * self.rollout_n):
+                    self._train_member_attempts.pop(uid, None)
 
     async def _refill_member(
         self,
@@ -838,13 +840,9 @@ class PSRL_AgentLoopManager:
         if terminate_reason is not None and not (terminate_reason.is_coordination_fault or terminate_reason.is_error):
             return False
 
-        if not await self.ps_manager_handle.is_request_aborted.remote(failed_uid):
-            return True
-
         group = (self._val_round_prompts if is_validate else self._train_round_prompts).get(parent_id)
-        rollout_n = self.val_rollout_n if is_validate else self.rollout_n
-        index = failed_uid - parent_id * rollout_n
-        if group is None or not (0 <= index < group.shape[0]):
+        prompt = group.get(failed_uid) if group is not None else None
+        if prompt is None:
             return False
         if is_validate:
             attempts = self._val_attempts.get(parent_id, 1)
@@ -855,8 +853,12 @@ class PSRL_AgentLoopManager:
             if attempts > retry_limit:
                 return False
 
-        prompt = group[index : index + 1]
-        await self.ps_manager_handle.readmit_requests.remote([failed_uid], is_validate=is_validate)
+        # Atomically check ownership, clear the failed attempt, and re-register as PENDING.
+        requeued = await self.ps_manager_handle.requeue_request.remote(failed_uid, is_validate=is_validate)
+        if not requeued:
+            return True
+
+        prompt = prompt.clone()
         tu.assign_non_tensor_stack(prompt, "version_tag", [self.curr_ps_version_tag if is_validate else -1])
         if await self._inner_dispatch_data(prompt, is_validate=is_validate, retain_prompts=False) != 1:
             return False
@@ -865,17 +867,12 @@ class PSRL_AgentLoopManager:
             self._val_attempts[parent_id] = attempts + 1
         else:
             self._train_member_attempts[failed_uid] = attempts
-            self._request_counter += 1
+        reason_text = terminate_reason.value if terminate_reason is not None else TerminateReason.UNKNOWN.value
+        attempt_display = attempts + 1 if is_validate else attempts
         psrl_logger.warning(
-            "notify_group_failed: refilled member uid=%s parent_id=%s attempt=%d/%d "
-            "(reason=%s, validate=%s), siblings left running.\n%s",
-            failed_uid,
-            parent_id,
-            attempts + 1 if is_validate else attempts,
-            retry_limit,
-            terminate_reason.value if terminate_reason is not None else TerminateReason.UNKNOWN.value,
-            is_validate,
-            _root_cause(failure_summary, terminate_reason)[:2000],
+            f"notify_group_failed: refilled member uid={failed_uid} parent_id={parent_id} "
+            f"attempt={attempt_display}/{retry_limit} (reason={reason_text!r}, validate={is_validate}), "
+            f"siblings left running.\n{_root_cause(failure_summary, terminate_reason)[:2000]}"
         )
         return True
 
@@ -889,43 +886,38 @@ class PSRL_AgentLoopManager:
     ):
         """Recover a rollout group after one child fails without producing data."""
         async with AsyncBusyPollingRayLock(self.ps_manager_handle):
+            failed_group_ids = self._failed_val_group_ids if is_validate else self._failed_train_group_ids
+            if parent_id in failed_group_ids:
+                psrl_logger.debug(
+                    f"Duplicate group failure: parent_id={parent_id}, is_validate={is_validate}, "
+                    f"failed_uid={failed_uid}. Skipping."
+                )
+                return
+
             rollout_n = self.val_rollout_n if is_validate else self.rollout_n
             if await self._refill_member(parent_id, failed_uid, is_validate, terminate_reason, failure_summary):
                 return
 
-            failed_group_ids = self._failed_val_group_ids if is_validate else self._failed_train_group_ids
-            if parent_id in failed_group_ids:
-                psrl_logger.debug(
-                    "Duplicate group failure: parent_id=%s, is_validate=%s, failed_uid=%s. Skipping.",
-                    parent_id,
-                    is_validate,
-                    failed_uid,
-                )
-                return
             failed_group_ids.add(parent_id)
             self._grading_capacity_faults.discard(parent_id)
 
+            reason_text = terminate_reason.value if terminate_reason is not None else "<unset>"
             psrl_logger.error(
-                "notify_group_failed: root cause for parent_id=%s failed_uid=%s (terminate_reason=%s):\n%s",
-                parent_id,
-                failed_uid,
-                terminate_reason.value if terminate_reason is not None else "<unset>",
-                _root_cause(failure_summary, terminate_reason),
+                f"notify_group_failed: root cause for parent_id={parent_id} failed_uid={failed_uid} "
+                f"(terminate_reason={reason_text!r}):\n{_root_cause(failure_summary, terminate_reason)}"
             )
 
             all_child_uids = [parent_id * rollout_n + i for i in range(rollout_n)]
             if not is_validate:
                 self._forget_group_prompts(parent_id, is_validate=False)
-            sibling_uids = [uid for uid in all_child_uids if uid != failed_uid]
-            abort_uids = all_child_uids if not is_validate else sibling_uids
-            if abort_uids:
+            if all_child_uids:
                 psrl_logger.warning(
-                    "notify_group_failed: aborting %d child uids=%s for parent_id=%s while replacing group.",
-                    len(abort_uids),
-                    abort_uids,
-                    parent_id,
+                    f"notify_group_failed: aborting {len(all_child_uids)} child uids={all_child_uids!r} "
+                    f"for parent_id={parent_id} while replacing group."
                 )
-                await self.ps_manager_handle.abort_requests.remote(abort_uids, blocking=False)
+                await self.ps_manager_handle.abort_requests.remote(
+                    all_child_uids, blocking=False, is_validate=is_validate
+                )
 
             await self._purge_tracker_group(parent_id, rollout_n, is_validate)
 
@@ -933,16 +925,14 @@ class PSRL_AgentLoopManager:
                 self._forget_group_prompts(parent_id, is_validate=True)
                 if self.val_buffer_size is None or self.val_buffer_size <= 0:
                     psrl_logger.warning(
-                        "notify_group_failed: val_buffer_size=%s, cannot shrink for parent_id=%s.",
-                        self.val_buffer_size,
-                        parent_id,
+                        f"notify_group_failed: val_buffer_size={self.val_buffer_size!r}, "
+                        f"cannot shrink for parent_id={parent_id}."
                     )
                     return
                 self.val_buffer_size -= 1
                 psrl_logger.warning(
-                    "notify_group_failed: val_buffer_size decremented to %d for parent_id=%s.",
-                    self.val_buffer_size,
-                    parent_id,
+                    f"notify_group_failed: val_buffer_size decremented to {self.val_buffer_size} "
+                    f"for parent_id={parent_id}."
                 )
                 for buffer_id, accumulated_size in list(self.val_accumulated_buffer_size.items()):
                     if accumulated_size == self.val_buffer_size and buffer_id not in self.val_data_buffers:
@@ -963,11 +953,8 @@ class PSRL_AgentLoopManager:
                     context="notify_group_failed (train)",
                 )
                 psrl_logger.info(
-                    "notify_group_failed (train): dispatched %d fresh replacement request(s) for parent_id=%s "
-                    "(consecutive failures=%d).",
-                    dispatched,
-                    parent_id,
-                    self._consecutive_group_failures,
+                    f"notify_group_failed (train): dispatched {dispatched} fresh replacement request(s) "
+                    f"for parent_id={parent_id} (consecutive failures={self._consecutive_group_failures})."
                 )
 
     def _get_expected_ps_version(self):

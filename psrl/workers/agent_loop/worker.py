@@ -32,7 +32,7 @@ from psrl.utils.common.http_io_thread import init_http_io_thread
 from psrl.utils.common.http_utils import configure_distributed_post, init_http_client
 from psrl.utils.logger import DualOutputHandler, EventType, log_dual_events
 from psrl.utils.rollout.rollout_trace import RolloutTraceConfig, rollout_trace_attr
-from psrl.utils.transfer_queue.payload import RESPONSE_ALIGNED_FIELDS, assert_response_aligned_lengths
+from psrl.utils.transfer_queue.payload import RESPONSE_ALIGNED_FIELDS
 from psrl.workers.agent_loop.context import AgentLoopContext
 from psrl.workers.agent_loop.loops.utils import (
     DictConfigWrap,
@@ -471,26 +471,15 @@ class PSRL_AgentLoopWorker:
                     )
                     output = None
 
-                # Abort only this failed child before notifying the manager so an in-place
-                # member refill keeps both the child id and the group's buffer reservation.
-                if output is None and terminate_reason != TerminateReason.ABORTED:
-                    psrl_logger.warning(
-                        f"Aborting failed generation: request_ids={request_ids!r}, reason={terminate_reason.value!r}."
-                    )
-                    await self.ps_manager_handle.abort_requests.remote(request_ids, abort_group=False)
-
-                # Only the manager can refill the failed member or purge the partial group.
+                # Delegate recoverable failures to the manager so member requeue vs
+                # whole-group abort runs atomically under the PSManager lock.
                 if terminate_reason.needs_manager_retry():
                     failed_uid = tu.get(batch, "uid")[0]
                     parent_id = tu.get(batch, "parent_id")[0] if "parent_id" in batch else failed_uid
                     if self.config.psrl.agentic_rl.get("manager_retry_on_error", True):
                         psrl_logger.warning(
-                            "Group slot lost for uid=%s parent_id=%s "
-                            "(terminate_reason=%s, validate=%s), notifying manager.",
-                            failed_uid,
-                            parent_id,
-                            terminate_reason.value,
-                            validate,
+                            f"Group slot lost for uid={failed_uid} parent_id={parent_id} "
+                            f"(terminate_reason={terminate_reason.value!r}, validate={validate}), notifying manager."
                         )
                         await self.agent_loop_manager.notify_group_failed.remote(
                             parent_id=parent_id,
@@ -500,11 +489,18 @@ class PSRL_AgentLoopWorker:
                             failure_summary=(getattr(agent_loop, "last_error_traceback", "") or "").strip() or None,
                         )
                     else:
+                        if output is None:
+                            await self.ps_manager_handle.abort_requests.remote(request_ids, is_validate=validate)
                         raise RuntimeError(
                             f"Agent loop for uid={request_ids} failed with terminate_reason={terminate_reason.value} "
                             f"after {retry_limit} attempt(s). "
                             "Set psrl.agentic_rl.manager_retry_on_error=True to recover."
                         )
+                elif output is None and terminate_reason != TerminateReason.ABORTED:
+                    psrl_logger.warning(
+                        f"Aborting failed generation: request_ids={request_ids!r}, reason={terminate_reason.value!r}."
+                    )
+                    await self.ps_manager_handle.abort_requests.remote(request_ids, is_validate=validate)
                 else:
                     psrl_logger.debug(
                         f"Agent loop terminated: request_ids={request_ids!r}, reason={terminate_reason.value!r}."
@@ -534,11 +530,9 @@ class PSRL_AgentLoopWorker:
                         await self.postprocess_output(output, batch, terminate_reason)
                 else:
                     psrl_logger.warning(
-                        "Discarding completed trajectory: request_ids=%s, reason=%s, prompt_index=%s. "
-                        "PSManager already aborted this request.",
-                        request_ids,
-                        terminate_reason.value,
-                        prompt_index,
+                        f"Discarding completed trajectory: request_ids={request_ids!r}, "
+                        f"reason={terminate_reason.value!r}, prompt_index={prompt_index!r}. "
+                        "PSManager already aborted this request."
                     )
 
             # After ALL cleanup is complete (abort_requests + notify_group_failed),
@@ -644,10 +638,14 @@ class PSRL_AgentLoopWorker:
             field["multi_modal_inputs"] = multi_modal_inputs
             field["images_seqlens"] = images_seqlens
             prompt_len, response_len = field["prompts"].size(0), field["responses"].size(0)
-            assert_response_aligned_lengths(
-                {"responses": field["responses"], **{n: field[n] for n in RESPONSE_ALIGNED_FIELDS if n in field}},
-                stage=f"assemble uid={uid} trajectory={i}/{len(outputs)} prompt_len={prompt_len}",
-            )
+            for name in RESPONSE_ALIGNED_FIELDS:
+                value = field.get(name)
+                if isinstance(value, torch.Tensor) and value.dim() == 1 and value.numel() != response_len:
+                    raise AssertionError(
+                        f"[length-contract] stage=assemble uid={uid} trajectory={i}/{len(outputs)} "
+                        f"prompt_len={prompt_len}: field {name!r} has {value.numel()} tokens "
+                        f"but responses has {response_len}."
+                    )
             field["seq_len"] = prompt_len + response_len
             field["prompt_len"] = prompt_len
             field["response_len"] = response_len
@@ -674,20 +672,19 @@ class PSRL_AgentLoopWorker:
         audios = multi_modal_data.get("audios")
         # Collapse consecutive vision placeholder tokens before decode so decoded text
         # matches the chat template that produced this sequence.
+        flat_ids = input_ids.reshape(-1)
         image_token_id = get_processor_token_id(self.processor, "image")
         video_token_id = get_processor_token_id(self.processor, "video")
-        collapse_ids = {token_id for token_id in (image_token_id, video_token_id) if token_id is not None}
-        if collapse_ids:
-            collapsed_ids: list[int] = []
-            previous_id = None
-            for token_id in input_ids.reshape(-1).tolist():
-                if token_id in collapse_ids and token_id == previous_id:
-                    continue
-                collapsed_ids.append(token_id)
-                previous_id = token_id
-            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
+        collapse_ids = [token_id for token_id in (image_token_id, video_token_id) if token_id is not None]
+        if collapse_ids and flat_ids.numel() > 1 and (images or videos):
+            is_placeholder = flat_ids == collapse_ids[0]
+            for token_id in collapse_ids[1:]:
+                is_placeholder |= flat_ids == token_id
+            keep = torch.ones_like(is_placeholder)
+            keep[1:] = ~(is_placeholder[1:] & (flat_ids[1:] == flat_ids[:-1]))
+            current_text = self.tokenizer.decode(flat_ids[keep], skip_special_tokens=True)
         else:
-            current_text = self.tokenizer.decode(input_ids.squeeze(0), skip_special_tokens=True)
+            current_text = self.tokenizer.decode(flat_ids, skip_special_tokens=True)
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,

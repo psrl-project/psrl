@@ -75,6 +75,12 @@ def _assemble_routed_experts(
             )
         canonical[start:end] = array.astype(np.int16, copy=False)
         covered[start:end] = True
+    if sequence_length > 1 and not bool(covered[: sequence_length - 1].all()):
+        missing = int((~covered[: sequence_length - 1]).sum())
+        raise ValueError(
+            f"routed_experts segments leave {missing} uncovered position(s) "
+            f"in canonical sequence of length {sequence_length}."
+        )
     return torch.from_numpy(canonical)
 
 
@@ -169,10 +175,8 @@ def build_training_data(
             output_ids = output_ids[:matched]
             output_logprobs = output_logprobs[:matched]
             psrl_logger.debug(
-                "[TITO turn %d] trimmed %d trailing boundary tokens, remaining output_len=%d",
-                turn_index,
-                trim_count,
-                len(output_ids),
+                f"[TITO turn {turn_index}] Trimmed {trim_count} trailing boundary tokens, "
+                f"remaining output_len={len(output_ids)}."
             )
 
         all_response_ids.extend(output_ids)
@@ -192,7 +196,13 @@ def build_training_data(
             f"cursor={cursor}, accumulated_length={total_acc_len}."
         )
 
-    routed_experts = _assemble_routed_experts(records, len(prompt_ids), len(all_response_ids))
+    has_routed_experts = any(record.get("routed_experts") is not None for record in records)
+    if has_routed_experts and len(prompt_ids) != first_prompt_len:
+        raise ValueError(
+            "prompt_ids_override length must match TITO first_prompt_len when routed_experts are present, "
+            f"got override={len(prompt_ids)} and first_prompt_len={first_prompt_len}."
+        )
+    routed_experts = _assemble_routed_experts(records, first_prompt_len, len(all_response_ids))
 
     if not (len(all_response_ids) == len(all_response_mask) == len(all_logprobs)):
         raise AssertionError(
@@ -202,17 +212,12 @@ def build_training_data(
             "mismatch means one append site diverged from the others."
         )
 
+    re_tokens = None if routed_experts is None else routed_experts.shape[0]
     psrl_logger.debug(
-        "[TITO build_training_data] prompt_len=%d tito_prompt_len=%d response_len=%d "
-        "mask_sum=%d logprobs_len=%d num_turns=%d total_acc_len=%d re_tokens=%s",
-        len(prompt_ids),
-        first_prompt_len,
-        len(all_response_ids),
-        sum(all_response_mask),
-        len(all_logprobs),
-        len(records),
-        total_acc_len,
-        None if routed_experts is None else routed_experts.shape[0],
+        f"[TITO build_training_data] prompt_len={len(prompt_ids)} tito_prompt_len={first_prompt_len} "
+        f"response_len={len(all_response_ids)} mask_sum={sum(all_response_mask)} "
+        f"logprobs_len={len(all_logprobs)} num_turns={len(records)} "
+        f"total_acc_len={total_acc_len} re_tokens={re_tokens}."
     )
 
     return {

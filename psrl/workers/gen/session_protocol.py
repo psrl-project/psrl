@@ -99,9 +99,18 @@ def anthropic_stream_response(
     headers: Mapping[str, str],
 ) -> StreamingResponse:
     """Render a completed native Anthropic Message as protocol-valid SSE."""
+    usage = message.get("usage")
+    content = message.get("content")
+    if not isinstance(usage, Mapping) or not isinstance(content, list):
+        raise ValueError("Anthropic message response must contain usage mapping and content list.")
+
+    # Validate content blocks upfront so malformed upstream payloads fail with HTTP 502
+    # before SSE headers are sent.
+    for block in content:
+        if not isinstance(block, Mapping) or block.get("type") not in {"thinking", "text", "tool_use"}:
+            raise ValueError(f"Unsupported Anthropic content block: {block!r}.")
 
     async def events() -> AsyncIterator[bytes]:
-        usage = message["usage"]
         yield encode_sse_event(
             "message_start",
             {
@@ -111,21 +120,21 @@ def anthropic_stream_response(
                     "content": [],
                     "stop_reason": None,
                     "usage": {
-                        "input_tokens": usage["input_tokens"],
+                        "input_tokens": usage.get("input_tokens", 0),
                         "output_tokens": 0,
                     },
                 },
             },
         )
-        for index, block in enumerate(message["content"]):
+        for index, block in enumerate(content):
             block_type = block["type"]
             if block_type == "thinking":
                 start = {"type": "thinking", "thinking": "", "signature": ""}
-                delta = {"type": "thinking_delta", "thinking": block["thinking"]}
+                delta = {"type": "thinking_delta", "thinking": block.get("thinking", "")}
             elif block_type == "text":
                 start = {"type": "text", "text": ""}
-                delta = {"type": "text_delta", "text": block["text"]}
-            elif block_type == "tool_use":
+                delta = {"type": "text_delta", "text": block.get("text", "")}
+            else:
                 start = {
                     "type": "tool_use",
                     "id": block["id"],
@@ -135,13 +144,11 @@ def anthropic_stream_response(
                 delta = {
                     "type": "input_json_delta",
                     "partial_json": json.dumps(
-                        block["input"],
+                        block.get("input", {}),
                         ensure_ascii=False,
                         separators=(",", ":"),
                     ),
                 }
-            else:
-                raise ValueError(f"unsupported Anthropic content block: {block_type}")
 
             yield encode_sse_event(
                 "content_block_start",
@@ -159,7 +166,7 @@ def anthropic_stream_response(
                     "delta": delta,
                 },
             )
-            if block_type == "thinking":
+            if block_type == "thinking" and block.get("signature") is not None:
                 yield encode_sse_event(
                     "content_block_delta",
                     {
@@ -181,10 +188,10 @@ def anthropic_stream_response(
             {
                 "type": "message_delta",
                 "delta": {
-                    "stop_reason": message["stop_reason"],
-                    "stop_sequence": message["stop_sequence"],
+                    "stop_reason": message.get("stop_reason"),
+                    "stop_sequence": message.get("stop_sequence"),
                 },
-                "usage": {"output_tokens": usage["output_tokens"]},
+                "usage": {"output_tokens": usage.get("output_tokens", 0)},
             },
         )
         yield encode_sse_event("message_stop", {"type": "message_stop"})
@@ -198,8 +205,13 @@ def openai_stream_response(
     headers: Mapping[str, str],
 ) -> StreamingResponse:
     """Render a completed Chat Completion as Chat Completions SSE."""
-    choice = response["choices"][0]
-    message = choice["message"]
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+        raise ValueError("Chat completion response must contain at least one choice.")
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, Mapping):
+        raise ValueError("Chat completion choice must contain a message mapping.")
 
     def chunk(
         delta: dict[str, Any],
@@ -207,13 +219,13 @@ def openai_stream_response(
         usage: Any = None,
     ) -> bytes:
         payload: dict[str, Any] = {
-            "id": response["id"],
+            "id": response.get("id", ""),
             "object": "chat.completion.chunk",
-            "created": response["created"],
-            "model": response["model"],
+            "created": response.get("created", 0),
+            "model": response.get("model", ""),
             "choices": [
                 {
-                    "index": choice["index"],
+                    "index": choice.get("index", 0),
                     "delta": delta,
                     "finish_reason": finish_reason,
                 }
@@ -238,7 +250,7 @@ def openai_stream_response(
                     ]
                 }
             )
-        yield chunk({}, choice["finish_reason"], response.get("usage"))
+        yield chunk({}, choice.get("finish_reason"), response.get("usage"))
         yield b"data: [DONE]\n\n"
 
     return build_streaming_response(events(), headers)
@@ -250,6 +262,9 @@ def responses_stream_response(
     headers: Mapping[str, str],
 ) -> StreamingResponse:
     """Render a completed native Responses object as protocol-valid SSE."""
+    output_items = completed.get("output")
+    if not isinstance(output_items, list):
+        raise ValueError("Responses payload must contain an output list.")
 
     async def events() -> AsyncIterator[bytes]:
         sequence = 0
@@ -275,7 +290,7 @@ def responses_stream_response(
         yield response_event("response.created", response=in_progress)
         yield response_event("response.in_progress", response=in_progress)
 
-        for output_index, final_item in enumerate(completed["output"]):
+        for output_index, final_item in enumerate(output_items):
             item_type = final_item["type"]
             if item_type == "message":
                 item = {**final_item, "status": "in_progress", "content": []}
@@ -284,32 +299,58 @@ def responses_stream_response(
                     output_index=output_index,
                     item=item,
                 )
-                for content_index, final_part in enumerate(final_item["content"]):
-                    part = {**final_part, "text": ""}
-                    yield response_event(
-                        "response.content_part.added",
-                        item_id=item["id"],
-                        output_index=output_index,
-                        content_index=content_index,
-                        part=part,
-                    )
-                    text = final_part["text"]
-                    yield response_event(
-                        "response.output_text.delta",
-                        item_id=item["id"],
-                        output_index=output_index,
-                        content_index=content_index,
-                        delta=text,
-                        logprobs=[],
-                    )
-                    yield response_event(
-                        "response.output_text.done",
-                        item_id=item["id"],
-                        output_index=output_index,
-                        content_index=content_index,
-                        text=text,
-                        logprobs=[],
-                    )
+                for content_index, final_part in enumerate(final_item.get("content", [])):
+                    part_type = final_part.get("type")
+                    if part_type == "refusal":
+                        part = {**final_part, "refusal": ""}
+                        yield response_event(
+                            "response.content_part.added",
+                            item_id=item["id"],
+                            output_index=output_index,
+                            content_index=content_index,
+                            part=part,
+                        )
+                        refusal = final_part.get("refusal", "")
+                        yield response_event(
+                            "response.refusal.delta",
+                            item_id=item["id"],
+                            output_index=output_index,
+                            content_index=content_index,
+                            delta=refusal,
+                        )
+                        yield response_event(
+                            "response.refusal.done",
+                            item_id=item["id"],
+                            output_index=output_index,
+                            content_index=content_index,
+                            refusal=refusal,
+                        )
+                    else:
+                        part = {**final_part, "text": ""}
+                        yield response_event(
+                            "response.content_part.added",
+                            item_id=item["id"],
+                            output_index=output_index,
+                            content_index=content_index,
+                            part=part,
+                        )
+                        text = final_part.get("text", "")
+                        yield response_event(
+                            "response.output_text.delta",
+                            item_id=item["id"],
+                            output_index=output_index,
+                            content_index=content_index,
+                            delta=text,
+                            logprobs=[],
+                        )
+                        yield response_event(
+                            "response.output_text.done",
+                            item_id=item["id"],
+                            output_index=output_index,
+                            content_index=content_index,
+                            text=text,
+                            logprobs=[],
+                        )
                     yield response_event(
                         "response.content_part.done",
                         item_id=item["id"],
@@ -333,14 +374,14 @@ def responses_stream_response(
                     "response.function_call_arguments.delta",
                     item_id=item["id"],
                     output_index=output_index,
-                    delta=final_item["arguments"],
+                    delta=final_item.get("arguments", ""),
                 )
                 yield response_event(
                     "response.function_call_arguments.done",
                     item_id=item["id"],
                     output_index=output_index,
-                    arguments=final_item["arguments"],
-                    name=final_item["name"],
+                    arguments=final_item.get("arguments", ""),
+                    name=final_item.get("name", ""),
                 )
                 yield response_event(
                     "response.output_item.done",
@@ -359,14 +400,14 @@ def responses_stream_response(
                     item_id=item["id"],
                     call_id=final_item["call_id"],
                     output_index=output_index,
-                    delta=final_item["input"],
+                    delta=final_item.get("input", ""),
                 )
                 yield response_event(
                     "response.custom_tool_call_input.done",
                     item_id=item["id"],
                     call_id=final_item["call_id"],
                     output_index=output_index,
-                    input=final_item["input"],
+                    input=final_item.get("input", ""),
                 )
                 yield response_event(
                     "response.output_item.done",

@@ -17,7 +17,7 @@ from psrl.utils.common.http_utils import (
     request_raw,
 )
 from psrl.utils.rollout.turn_output_writer import TurnOutputWriter
-from psrl.workers.gen.harness.protocol import (
+from psrl.workers.gen.session_protocol import (
     anthropic_error_body,
     anthropic_error_response,
     anthropic_stream_response,
@@ -211,7 +211,10 @@ class SessionRouter:
         if stream:
             if response_body is None:
                 return self._protocol_error(protocol, 502, f"backend returned an invalid {protocol} response")
-            return stream_renderer(response_body, headers=result.headers)
+            try:
+                return stream_renderer(response_body, headers=result.headers)
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                return self._protocol_error(protocol, 502, f"backend returned a malformed {protocol} response: {exc}")
         return self.build_response(result)
 
     async def prepare_protocol_request(
@@ -229,6 +232,8 @@ class SessionRouter:
 
         stream = body.get("stream") is True
         body["stream"] = False
+        # vLLM and OpenAI reject `stream_options` whenever `stream` is False.
+        body.pop("stream_options", None)
         if protocol == "chat":
             body["logprobs"] = True
             body.setdefault("top_logprobs", 0)
@@ -521,7 +526,7 @@ class SessionRouter:
                 max_retries=1,
             )
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            psrl_logger.warning("SessionRouter upstream transport error for %s %s: %s.", method, path, exc)
+            psrl_logger.warning(f"SessionRouter upstream transport error for {method} {path}: {exc}.")
             body = json.dumps({"error": f"backend transport error: {type(exc).__name__}: {exc}"}).encode()
             return HttpResponse(status=502, body=body, headers={"content-type": "application/json"})
 

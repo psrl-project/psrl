@@ -273,7 +273,7 @@ class SessionAgentLoop(AgentLoopBase):
         response_log_probs = logprobs[:response_budget] if logprobs else None
         routed_experts = training_data["routed_experts"]
         if routed_experts is not None:
-            routed_experts = routed_experts[: len(prompt_ids) + response_budget]
+            routed_experts = routed_experts[: len(prompt_ids) + response_budget] if response_ids else None
 
         trajectory_fields = dict(extra_fields or {})
         trajectory_fields["trajectory_id"] = training_data["trajectory_id"]
@@ -320,4 +320,4 @@ class SessionAgentLoop(AgentLoopBase):
         for turn, record in enumerate(records):
             for mismatch in record.get("mismatch_report", []):
                 # Re-tokenization comparator is a debug diagnostic. Warn without aborting.
-                psrl_logger.warning("TITO token mismatch at turn %d: %r", turn, mismatch)
+                psrl_logger.warning(f"TITO token mismatch at turn {turn}: {mismatch!r}.")

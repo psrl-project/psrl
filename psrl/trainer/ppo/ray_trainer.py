@@ -26,7 +26,7 @@ from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
 from verl.single_controller.ray.base import create_colocated_worker_cls_fused
 from verl.trainer.distillation.losses import is_distillation_enabled
 from verl.trainer.ppo import core_algos
-from verl.trainer.ppo.core_algos import AdvantageEstimator
+from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
     compute_throughout_metrics,
@@ -73,7 +73,7 @@ from psrl.trainer.ppo.node_placement import (
     get_node_ids_from_resource_pool,
     get_resource_pool_for_wg_name,
 )
-from psrl.trainer.ppo.session_loss import agg_session_loss, compute_session_loss_weights
+from psrl.trainer.ppo.session_loss import compute_session_loss_weights
 from psrl.trainer.ppo.utils import (
     PSRL_Role,
     ResourcePoolManager,
@@ -2923,8 +2923,11 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         """Compute and log prefix-tree compression metrics of the current global batch under `pmr/*`."""
         from psrl.utils.metrics.prefix_match_rate import compute_pmr_metrics, sequences_from_batch
 
+        real_keys = [key for key, tag in zip(batch.keys, batch.tags) if not tag.get("is_padding", False)]
+        if not real_keys:
+            return
         data = tq.kv_batch_get(
-            keys=batch.keys,
+            keys=real_keys,
             partition_id=batch.partition_id,
             select_fields=["input_ids", "parent_id"],
         )
@@ -3005,7 +3008,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         session_loss_weights = (
             compute_session_loss_weights(data.batch["response_mask"], uids) if use_session_mean else None
         )
-        entropy_agg = agg_session_loss(
+        entropy_agg = agg_loss(
             loss_mat=data.batch["entropy"],
             loss_mask=data.batch["response_mask"],
             loss_agg_mode=actor_config.loss_agg_mode,
