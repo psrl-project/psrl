@@ -86,6 +86,8 @@ class AgentLoopConfig(_VeRLAgentLoopConfig):
 
     route_strategy: str = "round_robin"
     trajectory_timeout: float | None = 7200.0
+    trajectory_timeout_action: str = "discard"
+    grading_timeout: float | None = None
     env: EnvironmentConfig = field(default_factory=EnvironmentConfig)
     data: AgentDataConfig = field(default_factory=AgentDataConfig)
     sandbox: SandboxConfig | None = None

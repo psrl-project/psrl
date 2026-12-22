@@ -11,6 +11,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from psrl.utils.common.http_utils import (
+    SESSION_TURN_ACCOUNTING_KEY,
+    SESSION_TURN_BUDGET_ERROR_CODE,
+    SESSION_TURN_BUDGET_HEADER,
     HttpResponse,
     create_aiohttp_client,
     filter_http_headers,
@@ -61,6 +64,8 @@ class SessionState:
     marked_for_hang: bool = False
     continue_event: asyncio.Event = field(default_factory=asyncio.Event)
     pin_once_instance: tuple[str, str] | None = None
+    max_turns: int | None = None
+    main_turns: int = 0
 
     def __post_init__(self) -> None:
         if self.inflight == 0:
@@ -79,6 +84,10 @@ class SessionState:
 
     def advance_trajectory_turn(self, trajectory_id: int) -> None:
         self.trajectory_turns[trajectory_id] = self.trajectory_turns.get(trajectory_id, 0) + 1
+
+    @property
+    def turn_budget_exhausted(self) -> bool:
+        return self.max_turns is not None and self.main_turns >= self.max_turns
 
 
 class SessionRouter:
@@ -134,6 +143,13 @@ class SessionRouter:
             state = await self._ensure_state(session_id)
             async with state.lock:
                 state.headers = self.session_headers(request.headers, session_id)
+                raw_budget = request.headers.get(SESSION_TURN_BUDGET_HEADER)
+                if raw_budget is not None:
+                    try:
+                        parsed_budget = int(str(raw_budget).strip())
+                        state.max_turns = parsed_budget if parsed_budget > 0 else None
+                    except ValueError:
+                        psrl_logger.warning(f"Ignoring unreadable {SESSION_TURN_BUDGET_HEADER}: {raw_budget!r}.")
         return self.build_response(result)
 
     async def get_session(self, sid: str, request: Request) -> Response:
@@ -149,6 +165,24 @@ class SessionRouter:
                     result.headers["x-base-worker-id"] = state.base_worker_id
                 if state.target_dp_rank is not None:
                     result.headers["x-target-dp-rank"] = state.target_dp_rank
+                # Only parse/re-encode multi-MB snapshots when a session declared a turn budget.
+                if result.status < 400 and state.max_turns is not None:
+                    try:
+                        body = result.json()
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        body = None
+                    if isinstance(body, dict):
+                        body[SESSION_TURN_ACCOUNTING_KEY] = {
+                            "max_turns": state.max_turns,
+                            "main_turns": state.main_turns,
+                            "exhausted": state.turn_budget_exhausted,
+                        }
+                        headers = {k: v for k, v in result.headers.items() if k.lower() != "content-length"}
+                        result = HttpResponse(
+                            status=result.status,
+                            body=json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode(),
+                            headers=headers,
+                        )
         return self.build_response(result)
 
     async def delete_session(self, sid: str) -> Response:
@@ -260,6 +294,35 @@ class SessionRouter:
         trajectory_id = (
             int(request.headers.get(TRAJECTORY_ID_HEADER, "0")) if self.trajectory_id_strategy == "manual" else None
         )
+
+        async with state.lock:
+            if state.closing:
+                return HttpResponse(
+                    status=409,
+                    body=b'{"error":"session is closing"}',
+                    headers={"content-type": "application/json"},
+                ), None
+            if state.turn_budget_exhausted:
+                refusal_body = json.dumps(
+                    {
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": SESSION_TURN_BUDGET_ERROR_CODE,
+                            "message": (
+                                f"Session turn budget exhausted ({state.main_turns}/{state.max_turns}): "
+                                f"{SESSION_TURN_BUDGET_ERROR_CODE}."
+                            ),
+                        }
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode()
+                return HttpResponse(
+                    status=400,
+                    body=refusal_body,
+                    headers={"content-type": "application/json", "x-psrl-error-code": SESSION_TURN_BUDGET_ERROR_CODE},
+                ), None
+            state.main_turns += 1
 
         # Wait outside the lock so the coordinator can resume a hung session.
         while True:

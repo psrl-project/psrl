@@ -48,6 +48,8 @@ psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 class AgentLoopBase(ABC):
     """Base class for one rollout episode."""
 
+    episode_budget_enforced_by_loop = False
+
     def __init__(
         self,
         context: AgentLoopContext,
@@ -767,10 +769,13 @@ class AgentLoopBase(ABC):
                     psrl_logger.exception(f"Unsupported value: type={type(v)!r}, key={k!r}.")
 
             try:
-                output, terminate_reason = await run_with_episode_budget(
-                    self.run(prompt),
-                    self.timeouts.trajectory_timeout_s,
-                )
+                if self.episode_budget_enforced_by_loop:
+                    output, terminate_reason = await self.run(prompt)
+                else:
+                    output, terminate_reason = await run_with_episode_budget(
+                        self.run(prompt),
+                        self.timeouts.trajectory_timeout_s,
+                    )
             except EpisodeBudgetExpired as expired:
                 self._record_error(expired)
                 psrl_logger.error(

@@ -392,3 +392,15 @@ async def test_control_continue_without_instance_does_not_pin(client, router):
 
     await client.post("/sessions/sid-nopin/v1/chat/completions", json=payload)
     assert "x-force-pin-once" not in captured["chat_headers"]
+
+
+@pytest.mark.asyncio
+async def test_session_turn_budget_enforced(client):
+    await client.post("/sessions", headers={"x-psrl-max-turns": "1"})
+    ok = await client.post("/sessions/test-sid-123/v1/responses", json={"model": "m", "input": "hi"})
+    assert ok.status_code == 200
+    refused = await client.post("/sessions/test-sid-123/v1/responses", json={"model": "m", "input": "hi"})
+    assert refused.status_code == 400
+    assert refused.json()["error"]["code"] == "session_turn_budget_exhausted"
+    view = (await client.get("/sessions/test-sid-123")).json()
+    assert view["psrl_turn_accounting"] == {"max_turns": 1, "main_turns": 1, "exhausted": True}
