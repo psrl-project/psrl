@@ -1,15 +1,25 @@
 import asyncio
 import concurrent.futures
+import contextlib
 import logging
 import os
-import re
+import threading
+import time
 from dataclasses import asdict
 
 from examples.mini_swe.config import MiniSWEAgentRuntimeConfig, build_runtime_config
-from examples.mini_swe.runner import run_agent
+from examples.mini_swe.runner import (
+    build_grader_sandbox_factory,
+    build_grader_spec,
+    build_sandbox_spec,
+    grade_patch,
+    run_agent,
+)
 
 from psrl.environments import Environment
-from psrl.utils.concurrency import SlotManager
+from psrl.sandbox.config import build_sandbox_factory
+from psrl.sandbox.sync import SyncSandboxHandle
+from psrl.sandbox.types import SandboxCapacityError
 from psrl.workers.agent_loop.agent_data import AgentData, MiniSWEAgentData
 from psrl.workers.agent_loop.context import AgentLoopContext
 from psrl.workers.agent_loop.loops.session_agent_loop import SessionAgentLoop
@@ -19,23 +29,15 @@ from psrl.workers.gen.utils import TokenOutput
 psrl_logger = logging.getLogger(__name__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 
-_DEFAULT_EPISODE_TIMEOUT_SECS = 7200.0
 _RUNNER_THREAD_POOL = concurrent.futures.ThreadPoolExecutor(
     max_workers=int(os.getenv("MINI_SWE_RUNNER_THREADS", "128")),
     thread_name_prefix="mini-swe-runner",
 )
 
 
-def _parse_timeout_secs(value: str) -> float:
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([hms]?)", str(value).strip().lower())
-    if match is None:
-        return _DEFAULT_EPISODE_TIMEOUT_SECS
-    return float(match.group(1)) * {"h": 3600.0, "m": 60.0, "s": 1.0, "": 1.0}[match.group(2)]
-
-
 @register("mini_swe_agent")
 class MiniSWEAgentLoopV1(SessionAgentLoop):
-    """Dispatch mini-SWE-agent as a black box and collect its TITO trajectory."""
+    """Dispatch mini-SWE-agent as a black box on a `SandboxHandle` and collect its TITO trajectory."""
 
     def __init__(
         self,
@@ -50,6 +52,13 @@ class MiniSWEAgentLoopV1(SessionAgentLoop):
             raise ValueError("mini-SWE-agent v1 requires rollout.multi_turn.enable=True.")
         if context.config.gen_actor_rollout_ref.rollout.agent.traj_reward_mode != "traj":
             raise ValueError("mini-SWE-agent v1 supports only agent.traj_reward_mode=traj.")
+        sandbox_cfg = context.config.gen_actor_rollout_ref.rollout.agent.sandbox
+        self.create_sandbox = build_sandbox_factory(sandbox_cfg)
+        grader_rc = self.runtime_config.sandbox_config.grader_environment.get("resource_class")
+        self.create_grader_sandbox = build_grader_sandbox_factory(
+            sandbox_cfg,
+            str(grader_rc) if grader_rc else None,
+        )
 
     async def _run_agent(
         self,
@@ -70,11 +79,53 @@ class MiniSWEAgentLoopV1(SessionAgentLoop):
             "trajectory_id_strategy": self.trajectory_id_strategy,
             "actor_id": os.getenv("PSRL_ACTOR_ID", ""),
         }
-        timeout = _parse_timeout_secs(runtime_config.sandbox_config.environment.container_timeout) + 1200.0
-        return await asyncio.wait_for(
-            asyncio.get_running_loop().run_in_executor(_RUNNER_THREAD_POOL, run_agent, payload),
-            timeout=timeout,
-        )
+        rollout_spec = build_sandbox_spec(payload, lifetime_s=self.timeouts.sandbox_lifetime_s)
+        cancel_event = threading.Event()
+        handle = await self.create_sandbox(rollout_spec)
+        try:
+            async with SyncSandboxHandle(handle) as sync_handle:
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(
+                    _RUNNER_THREAD_POOL,
+                    lambda: run_agent(payload, sync_handle, cancel_event=cancel_event),
+                )
+        except BaseException:
+            cancel_event.set()
+            raise
+        finally:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(handle.terminate())
+
+        patch = result.get("submission", "") or ""
+        grader_spec = build_grader_spec(payload, lifetime_s=self.timeouts.sandbox_lifetime_s)
+        grader_result = None
+        if patch and grader_spec is not None:
+            grade_start = time.perf_counter()
+            grader_handle = None
+            try:
+                grader_handle = await self.create_grader_sandbox(grader_spec)
+                async with SyncSandboxHandle(grader_handle) as sync_grader:
+                    coro = asyncio.to_thread(
+                        grade_patch,
+                        payload,
+                        patch,
+                        sync_grader,
+                        grading_timeout_s=self.timeouts.grading_timeout_s,
+                    )
+                    grader_result = (
+                        await coro
+                        if self.timeouts.grading_timeout_s is None
+                        else await asyncio.wait_for(coro, timeout=self.timeouts.grading_timeout_s)
+                    )
+            except (SandboxCapacityError, TimeoutError):
+                result["verifier_error"] = True
+            finally:
+                if grader_handle is not None:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.shield(grader_handle.terminate())
+            result["timing"]["grading_s"] = time.perf_counter() - grade_start
+        result["grader_result"] = grader_result
+        return result
 
     async def run(
         self,
@@ -99,17 +150,8 @@ class MiniSWEAgentLoopV1(SessionAgentLoop):
         agent_data.init_trajectory(request)
 
         session_id: str | None = None
-        run_slot: tuple[int, int] | None = None
         try:
             runtime_config = observation["runtime_config"]
-            parallelism = runtime_config.sandbox_config.max_parallel_tasks_per_worker
-            if parallelism > 0:
-                namespace = os.path.join(
-                    str(self.config.trainer.project_name),
-                    str(self.config.trainer.experiment_name),
-                )
-                run_slot = await SlotManager.acquire(parallelism, namespace, prefix="psrl_mini_swe_agent_slots")
-
             session_id = await self.create_session(request)
             try:
                 async with self.generation_lease(bool(request.get("validate", False))):
@@ -134,7 +176,9 @@ class MiniSWEAgentLoopV1(SessionAgentLoop):
                 agent_data.set_grader_result(result["grader_result"])
 
             terminate_reason = TerminateReason.FINISHED
-            if context_exceeded or len(training_data["response_ids"]) >= int(self.rollout_config.response_length):
+            if result.get("verifier_error"):
+                terminate_reason = TerminateReason.VERIFIER_ERROR
+            elif context_exceeded or len(training_data["response_ids"]) >= int(self.rollout_config.response_length):
                 terminate_reason = TerminateReason.MAX_RESPONSE_LENGTH_EXCEEDED
             elif training_data["num_turns"] >= self.max_turns:
                 terminate_reason = TerminateReason.MAX_TURNS_EXCEEDED
@@ -144,6 +188,5 @@ class MiniSWEAgentLoopV1(SessionAgentLoop):
             try:
                 await env.close()
             finally:
-                SlotManager.release(run_slot)
                 if session_id is not None:
                     await self.delete_session(session_id)

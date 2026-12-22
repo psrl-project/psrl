@@ -12,7 +12,7 @@ import pytest
 from examples.mini_swe.config import build_runtime_config
 from examples.mini_swe.prepare.prepare_simple_data import generate_simple_test_data
 from examples.mini_swe.reward import compute_score
-from examples.mini_swe.runner import _build_environment_config, _grade_patch
+from examples.mini_swe.runner import build_sandbox_spec, grade_patch, resolve_container_config
 from omegaconf import OmegaConf
 from psrl.environments.mini_swe_env import MiniSWEEnvironment
 
@@ -41,12 +41,13 @@ async def test_simple_parquet_reaches_patch_reward_without_benchmark_grader(
 
     observation, _ = await environment.reset(task)
     payload = {"runtime_config": asdict(observation["runtime_config"]), "observation": observation}
-    sandbox = _build_environment_config(payload)
+    sandbox = resolve_container_config(payload)
+    spec = build_sandbox_spec(payload)
 
     assert observation["problem_statement"] == task["prompt"][0]["content"], "The task text must reach the runner."
     assert sandbox["cwd"] == f"/{repo_name}", "Simple episodes must use the prepared repository."
-    assert sandbox["image"] == "python:3.11-slim", "Simple episodes must retain the configured image."
-    assert _grade_patch(payload, expected_patch) is None, "Simple patches must be scored by the reward function."
+    assert spec.workdir == f"/{repo_name}" and spec.image == "python:3.11-slim"
+    assert grade_patch(payload, expected_patch) is None, "Simple patches must be scored by the reward function."
     reward = compute_score(
         task["data_source"],
         solution_str="",
@@ -62,7 +63,13 @@ def _benchmark_task(data_source):
         "extra_info": {
             "problem_statement": "Fix the failing test.",
             "swe_grader": "swebench_fresh_container",
-            "swe_problem": {"instance_id": "example__repo-1", "FAIL_TO_PASS": ["test_fix"]},
+            "swe_problem": {
+                "instance_id": "example__repo-1",
+                "repo": "example/repo",
+                "FAIL_TO_PASS": ["test_fix"],
+                "eval_script": "pytest",
+                "log_parser": "parse_log_pytest",
+            },
             "swe_problem_image": "example/swe:latest",
             "swe_restore_tests": data_source == "swe_smith_py",
             "sandbox_overrides": {"environment": {"image": "example/swe:latest", "cwd": "/testbed"}},
@@ -76,20 +83,18 @@ async def test_benchmark_keeps_fresh_container_grading(environment, monkeypatch,
     from examples.mini_swe import swebench_grader
 
     task = _benchmark_task(data_source)
-    if data_source == "swe_gym":
-        task["extra_info"]["swe_problem"]["eval_script"] = "pytest"
     grader_result = {"resolved": True}
     grade = Mock(return_value=grader_result)
     monkeypatch.setattr(swebench_grader, "grade_fresh_container", grade)
 
     observation, _ = await environment.reset(task)
     payload = {"runtime_config": asdict(observation["runtime_config"]), "observation": observation}
-    sandbox = _build_environment_config(payload)
+    sandbox = resolve_container_config(payload)
 
     assert sandbox["image"] == task["extra_info"]["swe_problem_image"], "Benchmark image overrides must survive."
     assert sandbox["cwd"] == "/testbed", "Benchmark episodes must use the image's testbed."
-    assert _grade_patch(payload, "a patch") is grader_result, "Benchmark patches must reach the harness."
-    expected_kind = {"swebench_verified": "verified", "swe_smith_py": "smith", "swe_gym": "gym"}[data_source]
+    assert grade_patch(payload, "a patch") is grader_result, "Benchmark patches must reach the harness."
+    expected_kind = "smith" if data_source == "swe_smith_py" else "verified"
     assert grade.call_args.args[:4] == (
         task["extra_info"]["swe_problem"],
         "a patch",

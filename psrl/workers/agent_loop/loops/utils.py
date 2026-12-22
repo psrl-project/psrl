@@ -13,6 +13,7 @@ _BUILTIN_AGENT_LOOP_MODULES = {
     "multi_turn_agent": "psrl.workers.agent_loop.loops.multi_turn_agent_loop",
     "multi_turn_completion_agent": "psrl.workers.agent_loop.loops.multi_turn_completion_agent_loop",
     "mini_swe_agent": "psrl.workers.agent_loop.loops.mini_swe_agent_loop_v1",
+    "mini_swe_harness": "psrl.workers.agent_loop.loops.mini_swe_harness_agent_loop",
     "mlgym_agent": "psrl.workers.agent_loop.loops.mlgym_agent_loop",
 }
 
