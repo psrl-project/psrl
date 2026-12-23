@@ -27,7 +27,7 @@ from vllm_patches.interfaces import supports_weight_layout
 
 from psrl.utils.common.nixl_metadata import ClientInfoUpdates
 from psrl.utils.common.nixl_names import NIXL_META_SERVER_NAME
-from psrl.utils.common.worker_naming import gen_client_name
+from psrl.utils.common.worker_naming import gen_client_instance, gen_client_name
 from psrl.utils.converter import create_parameter_mapping
 from psrl.utils.converter.param_sync import ParamSyncPlan
 from psrl.utils.converter.vllm_converter import convert_vllm_inplace
@@ -795,6 +795,7 @@ class vLLMWorkerExtension:
         nixl_config: DictConfig,
         replica_idx: int,
         logging_path: str | None = None,
+        pairwise_descriptors: bool = True,
     ):
         # NIXL attributes
         self.unified_state_dict = None
@@ -802,6 +803,7 @@ class vLLMWorkerExtension:
         self.local_sharding_dict = None
         self.param_sync_plan = ParamSyncPlan()
         self.psrl_instance_id = int(replica_idx)
+        self.pulled_version: set[int] = set()
         # Initialize the NIXL client
         self.nixl_storage_client = NIXLStorageClient(
             client_name=gen_client_name(replica_idx, self.get_instance_local_rank()),
@@ -812,6 +814,7 @@ class vLLMWorkerExtension:
             replica_idx=replica_idx,
             worker_index=self.get_instance_local_rank(),
             logging_path=logging_path,
+            pairwise_descriptors=pairwise_descriptors,
         )
         psrl_logger.info(f"NIXL client initialized on port {self.nixl_storage_client.client_port}.")
 
@@ -1080,6 +1083,97 @@ class vLLMWorkerExtension:
             "raw_fingerprint": raw_fingerprint,
             "final_fingerprint": final_fingerprint,
         }
+
+    def nixl_direct_pull_model_core(
+        self,
+        epoch: int,
+        participant_instances: list[int] | None = None,
+        version_holders: frozenset[str] | None = None,
+        target_version: int = -1,
+        pull_epoch: int | None = None,
+        model_version: int = -1,
+        fingerprint_options: dict | None = None,
+    ):
+        """Pull latest weights through the NIXL pull engine for direct supply."""
+        from psrl.utils.nixl.pull_engine import ChunkUnavailable, PullPreempted, PullVerdict, TornPull
+
+        self.pull_times = getattr(self, "pull_times", 0) + 1
+        participants = None
+        if participant_instances is not None:
+            allowed = set(participant_instances)
+            plan = self.nixl_storage_client.comm_plan
+            members = plan.peer_group_members(self.nixl_storage_client.client_name) if plan is not None else set()
+            participants = {name for name in members if gen_client_instance(name) in allowed}
+            participants.add(self.nixl_storage_client.client_name)
+        try:
+            report = self.nixl_storage_client.pull_engine().pull(
+                epoch,
+                participants,
+                version_holders=version_holders,
+                target_version=target_version,
+                pull_epoch=pull_epoch,
+                on_preempt_ack=self.nixl_storage_client.send_pull_preempt_ack,
+            )
+        except ChunkUnavailable as unavailable:
+            psrl_logger.warning(
+                f"{self.nixl_storage_client.client_name}: pull {self.pull_times} skipped: {unavailable}."
+            )
+            if unavailable.dead:
+                self.nixl_storage_client.pull_engine().mark_unavailable(unavailable.dead)
+            self.pulled_version = set()
+            return PullVerdict(landed=False, versions=frozenset(), reason="unavailable")
+        except TornPull as torn:
+            psrl_logger.warning(f"{self.nixl_storage_client.client_name}: pull {self.pull_times} torn: {torn}.")
+            self.pulled_version = set()
+            return PullVerdict(landed=False, versions=frozenset(), reason="torn")
+        except PullPreempted as preempted:
+            psrl_logger.warning(
+                f"{self.nixl_storage_client.client_name}: pull {self.pull_times} could not be "
+                f"repaired after preemption: {preempted}."
+            )
+            self.pulled_version = set()
+            return PullVerdict(landed=False, versions=frozenset(), reason="preempted")
+        if report.failed_sources:
+            self.nixl_storage_client.pull_engine().mark_unavailable(report.failed_sources)
+        self.cuda_synchronize()
+        raw_fingerprint = self._capture_weight_fingerprint(
+            stage="rollout_after_raw_pull",
+            model_version=model_version,
+            options=fingerprint_options,
+        )
+        self.param_sync_plan.after_pull(self.unified_state_dict)
+        self.cuda_synchronize()
+        final_fingerprint = self._capture_weight_fingerprint(
+            stage="rollout_after_param_sync",
+            model_version=model_version,
+            options=fingerprint_options,
+        )
+        self.pulled_version = set(report.versions)
+        if len(report.versions) > 1:
+            psrl_logger.warning(
+                f"{self.nixl_storage_client.client_name}: pull {self.pull_times} assembled shards from "
+                f"versions {sorted(report.versions)}."
+            )
+            return PullVerdict(landed=False, versions=frozenset(report.versions), reason="torn")
+        psrl_logger.info(
+            f"{self.nixl_storage_client.client_name}: pull {self.pull_times} (epoch {epoch}) took "
+            f"{report.seconds:.3f}s."
+        )
+        verdict = PullVerdict(landed=True, versions=frozenset(report.versions), repaired=report.repaired)
+        verdict_payload = {
+            "landed": verdict.landed,
+            "versions": verdict.versions,
+            "reason": verdict.reason,
+            "repaired": verdict.repaired,
+            "model_version": model_version,
+            "raw_fingerprint": raw_fingerprint,
+            "final_fingerprint": final_fingerprint,
+        }
+        return verdict_payload
+
+    def pulled_version_set(self) -> set[int]:
+        """Return versions the last pull read."""
+        return set(getattr(self, "pulled_version", set()))
 
     def get_total_kv_cache_tokens(self) -> int:
         """Total KV-cache token capacity of this instance, post-allocation.

@@ -1,13 +1,56 @@
-# NIXL config for `nixl_cpu` weight synchronization
+# NIXL configuration for PS and direct-supply weight synchronization
 
-# Server IP address
+# Meta server host and port
 server_ip: ${psrl.ps_manager_ip}
-
-# Server port
 server_port: 23456
 
-# Pinned temp memory slots num for non-contiguous transfer
+# Pinned temp memory slots for non-contiguous transfers
 max_pinned_temp_memory_slots: 16
 
 # Enable TMS management for NIXL temp buffers
 enable_tms_for_temp_buffers: ${psrl.tms.enable_nixl}
+
+# Seconds each NIXL handshake phase waits for clients (covers vLLM startup)
+handshake_timeout_s: 1800
+
+# Collapse duplicate same-node upstream reads into one designate read plus NVLink peer reads
+peer_diffusion: True
+
+# Rollout-side staging pool size in bytes (split into two alternating slots)
+pull_staging_bytes: 268435456
+
+# Seconds a follower waits for its peer designate before falling back to upstream
+peer_timeout_s: 120
+
+# Number of upstream waves per pull to overlap NIC reads with NVLink peer reads
+pull_waves: 4
+
+# Seconds a wave's reads may run before re-reading from another DP replica
+read_timeout_s: 300
+
+# MiB a train rank may spend on contiguous copies of shards rollouts cut finer (null = unbounded)
+publish_copy_budget_mb: null
+
+# Resolved by config validation under direct supply when train and rollout dtypes differ
+publish_train_dtype: null
+publish_rollout_dtype: null
+
+# CUDA registration granularity: auto (allocator segments unless expandable) or off (per allocation)
+segment_registration: auto
+
+# Optimistic write gate protecting one-sided direct reads from in-place optimizer writes (auto | true | false)
+await_write_gate: auto
+preempt_ack_timeout_ms: 100
+preempt_repull_timeout_s: 600
+fanout_ack_timeout_ms: 10000
+max_pull_attempts: 3
+
+# Merge contiguous shards of a key into one NIXL request per (op, target, key)
+merge_contiguous_xfer: true
+
+# Cache prepared descriptor lists across weight syncs
+enable_prepared_dlist: true
+
+# Capture and log per-transfer NIXL telemetry (requires NIXL_TELEMETRY_ENABLE=true)
+capture_telemetry: false
+enable_nixl_telemetry: false

@@ -1,3 +1,4 @@
+import bisect
 import logging
 import os
 import pickle
@@ -17,8 +18,10 @@ from psrl.utils.common.nixl_metadata import ClientInfoUpdates
 from psrl.utils.common.patch_utils import apply_tms_patch
 from psrl.utils.logger import DualOutputHandler, get_worker_info, log_tensor
 from psrl.utils.nixl.comm_plan import NIXLCommPlan
+from psrl.utils.nixl.device_ipc import RegionMapper, device_uuid, export_region
 from psrl.utils.nixl.fingerprint import fingerprint_tensor_mapping, tensor_mapping_signature
 from psrl.utils.nixl.meta_buffer import MetaBuffer
+from psrl.utils.nixl.moe_grouping import GroupedShards, entry_is_empty, local_shards_of
 from psrl.utils.nixl.network_topology import get_local_gpu_id, get_local_ip
 from psrl.utils.nixl.nixl_spec import (
     NIXLClientInfo,
@@ -26,6 +29,24 @@ from psrl.utils.nixl.nixl_spec import (
     NIXLSharding,
     NIXLShardMetaInfo,
     NIXLTensorInfo,
+)
+from psrl.utils.nixl.notifications import (
+    ChunkCompletionPublisher,
+    ChunkCompletionWaiter,
+    NotifKind,
+    conn_info_only,
+    decode,
+    encode,
+    encode_leave_ack,
+    revoke_descriptors,
+)
+from psrl.utils.nixl.read_geometry import (
+    STRIDED_ROW_BUDGET,
+    StridedLayout,
+    contiguous_strides,
+    describe_shard,
+    run_count,
+    strided_is_cheaper_than_staging,
 )
 
 if TYPE_CHECKING:
@@ -39,27 +60,55 @@ else:
 psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "INFO"))
 
+# Used only to log an estimated descriptor-submit cost.
+STRIDED_US_PER_DESCRIPTOR = 3
+
 
 # Utility function to combine tag, shard_idx, src_client, target_client, key
+def _expandable_segments_enabled() -> bool:
+    """Whether the caching allocator reserves VA on demand instead of mapping it whole.
+
+    An expandable segment's pages appear and disappear as blocks are allocated and
+    freed, so a page-locking registration of the whole range would pin memory that the
+    allocator may later unmap. Segment-granularity registration is disabled there.
+    """
+    for var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        conf = os.environ.get(var, "")
+        for part in conf.split(","):
+            if part.strip().replace(" ", "") == "expandable_segments:True":
+                return True
+    return False
+
+
 def make_xfer_tag(
     tag: str,
     src_client: str,
-    target_client: str,
+    target_client: str | None,
     key: str,
     shard_idx: tuple[int, ...] | None = None,
 ) -> bytes:
     """
     Combine tag, shard_idx, src_client, target_client, and key into a unique bytes object as message identifier.
-    Uses pickle to ensure uniqueness and handle various data types safely.
-    """
-    # Create a tuple containing all components to ensure uniqueness
-    if not shard_idx:
-        components = (tag, src_client, target_client, key)
-    else:
-        components = (tag, src_client, target_client, key, shard_idx)
 
-    # Use pickle to serialize the tuple, ensuring unique representation
-    return pickle.dumps(components)
+    Encodes as UTF-8 with a NUL separator rather than pickling. NUL cannot appear in
+    client names, keys, or decimal shard indices, so the join is injective. The
+    single-element shard tuple gets a dedicated f-string path because that is the
+    overwhelmingly common case (one shard index per descriptor) and it avoids both
+    the list build and ``map(str, ...)``.
+
+    Measured over 140k descriptors (MoE scale): pickle 55ms, this 20ms. The gain is
+    real but modest -- the dominant per-descriptor cost at that scale is NIXL's own
+    descriptor handling, not tag construction.
+
+    `target_client` is optional because `wait()` accepts it that way. None and the
+    empty string must not collide, hence the explicit sentinel.
+    """
+    tgt = "\1" if target_client is None else target_client
+    if not shard_idx:
+        return f"{tag}\0{src_client}\0{tgt}\0{key}".encode()
+    if len(shard_idx) == 1:
+        return f"{tag}\0{src_client}\0{tgt}\0{key}\0{shard_idx[0]}".encode()
+    return "\0".join((tag, src_client, tgt, key, ",".join(map(str, shard_idx)))).encode()
 
 
 class NIXLStorageClient:
@@ -76,6 +125,8 @@ class NIXLStorageClient:
         client_group_id: int = -1,  # -1 is the default client group
         logging_path: str | None = None,
         enable_prog_thread: bool = True,
+        pairwise_descriptors: bool = True,
+        segment_registration: bool | None = None,
     ):
         self.client_name = client_name
         self.server_name = server_name
@@ -84,17 +135,21 @@ class NIXLStorageClient:
         # self.device = torch.device("cuda:0" if use_gpu else "cpu")
         self.device = torch.device(f"cuda:{torch.cuda.current_device()}" if use_gpu else "cpu")
         self.client_type = client_type
+        # Pairwise `client_read` and `client_write` need serialized remote descriptors.
+        # Direct supply derives them on the reader, so this serialization can be skipped.
+        self._pairwise_descriptors = bool(pairwise_descriptors)
         self.server_ip = nixl_config.server_ip
         self.server_port = nixl_config.server_port
-        self.metadata_server_info_timeout_s = float(nixl_config.get("metadata_server_info_timeout_s", 1200.0))
-        if self.metadata_server_info_timeout_s <= 0:
-            raise ValueError("nixl.metadata_server_info_timeout_s must be positive")
         self.max_pinned_temp_memory_slots = (
             nixl_config.max_pinned_temp_memory_slots
         )  # None means no pinned temp memory
         self.client_group_id = client_group_id
         self.enable_tms_for_temp_buffers = nixl_config.enable_tms_for_temp_buffers and use_gpu
 
+        self.merge_contiguous_xfer = bool(nixl_config.get("merge_contiguous_xfer", True))
+        self.enable_prepared_dlist = bool(nixl_config.get("enable_prepared_dlist", False))
+        self.capture_telemetry = bool(nixl_config.get("capture_telemetry", False))
+        self.enable_nixl_telemetry = bool(nixl_config.get("enable_nixl_telemetry", False))
         if self.enable_tms_for_temp_buffers:
             if torch_memory_saver is None:
                 raise ImportError("torch_memory_saver is required when nixl_config.enable_tms_for_temp_buffers=True")
@@ -109,13 +164,25 @@ class NIXLStorageClient:
             worker_ip = get_worker_info()[0]
             port_scanner = get_port_scanner(worker_ip)
             self.client_port = ray.get(port_scanner.find_free_port.remote())
-            self.agent = nixl_agent(self.client_name, nixl_agent_config(enable_prog_thread, True, self.client_port))
+            self.agent = nixl_agent(
+                self.client_name,
+                nixl_agent_config(
+                    enable_prog_thread=enable_prog_thread,
+                    enable_listen_thread=True,
+                    listen_port=self.client_port,
+                    capture_telemetry=self.capture_telemetry,
+                ),
+            )
         else:
             self.agent = binded_agent
 
         self.local_client_info: NIXLClientInfo | None = None
         self.xfer_handles: dict[bytes, Any] = {}  # xfer_tag -> handle
         self._is_connected = False
+
+        # Prepared descriptor-list cache for the opt-in prepared-transfer path.
+        # Cache key -> `(prepared_dlist_handle, shard_indices_in_dlist_order)`.
+        self._prepared_dlists: dict[tuple, tuple] = {}
 
         # Original tensor mapping for contiguous tensors
         self._original_tensor_mapping: dict[
@@ -148,26 +215,87 @@ class NIXLStorageClient:
 
         # Registry for all local registrations (desc_bytes -> desc object)
         self._registered_descs: dict[bytes, Any] = {}
+        # Source side contiguous copies as `(key, local_pos) -> (view, copy)`, refreshed at every publish.
+        self._publish_copies: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self.publish_copy_bytes = 0
+        # Train dtype to rollout dtype. Shards of a cast dtype are published as copies in the rollout dtype.
+        self._publish_casts: dict[torch.dtype, torch.dtype] = {}
+        # Bytes that copies of merely fragmented shards may take. Readers span read the rest. None is unbounded.
+        budget_mb = getattr(nixl_config, "publish_copy_budget_mb", None)
+        self._publish_copy_budget = None if budget_mb is None else int(budget_mb) << 20
+        # Built on first pull. Its prepared handles embed addresses, so registration changes drop it.
+        self._pull_engine = None
+        self._pull_staging_bytes = int(getattr(nixl_config, "pull_staging_bytes", 256 << 20))
+        self._peer_timeout_s = float(getattr(nixl_config, "peer_timeout_s", 120.0))
+        self._pull_waves = int(getattr(nixl_config, "pull_waves", 4))
+        self._read_timeout_s = float(getattr(nixl_config, "read_timeout_s", 300.0))
+
+        # Match the meta server handshake budget so clients do not wait after the server gives up.
+        self._handshake_timeout = float(getattr(nixl_config, "handshake_timeout_s", 1800.0))
 
         # mem_type -> [(base_addr, nbytes, device_id, mem_type)] tuples for storage registration
         self._mtype_to_reg_region_lists: dict[str, list[tuple[int, int, int, str]]] = {}
+        self._ipc_regions: dict[int, tuple[object, int]] = {}
+        #: Why the first few readable allocations could not be exported, for the report.
+        self._ipc_export_errors: list[str] = []
+        self._region_mapper: RegionMapper | None = None
         self._reg_regions: set[tuple[int, int, int, str]] = set()
+        #: Whether this registration pass handed regions to NIXL.
+        #: False after a topology skip. A later NIXL read then registers on demand.
+        self._rdma_registered = True
+
+        # Register allocator segments once unless expandable segments are enabled.
+        # Callers that know the allocator mode pass `segment_registration` in.
+        if segment_registration is None:
+            segment_mode = getattr(nixl_config, "segment_registration", "auto")
+            if isinstance(segment_mode, str) and segment_mode == "auto":
+                segment_mode = not _expandable_segments_enabled()
+            segment_registration = bool(segment_mode)
+        self._segment_registration = bool(segment_registration) and use_gpu
+        #: (base, size) of every caching-allocator segment, refreshed per registration.
+        self._segment_extents: list[tuple[int, int]] = []
+        #: Every distinct tensor allocation seen, for the registration report.
+        self._storage_bases: set[int] = set()
 
         # Mapping from (key, shard_idx) to registered desc slice info
         self.contig_desc_slice_map: dict[tuple[str, tuple[int, ...]], tuple[int, int, int, str]] = {}
+        # Shards that are non-contiguous but regularly strided (item A2): addressed
+        # in place via an Nx5 descriptor instead of being staged through a copy.
+        self.strided_desc_slice_map: dict[tuple[str, tuple[int, ...]], tuple[StridedLayout, str]] = {}
         self.temp_desc_slice_map: dict[tuple[str, tuple[int, ...]], tuple[int, int, int, str]] = {}
-
-        # Optimization: merge multiple contiguous transfers into one
-        self._cached_xfer_descs = []  # [("READ", local_desc, remote_desc, target_agent, tag, target_client)]
 
         # Meta data
         self._target_client_connected: dict[str, bool] = {}  # target_client -> connected
+        #: Targets whose full descriptor metadata (rkeys) this agent has loaded.
+        self._full_meta_loaded: set[str] = set()
         self._unified_sharding_dict: dict[str, NIXLSharding] | None = None  # key -> sharding
         self._unified_sharding_dict_fetched = False
         self._all_client_infos: dict[str, NIXLClientInfo] = {}  # name -> ClientInfo
         self._all_client_infos_fetched = False
         self._comm_plan: NIXLCommPlan | None = None  # Communication plan
         self._all_temp_mappings: dict[str, dict[tuple[str, int], bytes]] = {}  # client_name -> temp_desc_mapping
+        #: Canonical shard-metadata instances, so equal descriptions are one object on
+        #: the wire rather than N copies. See `_intern_shard_meta`.
+        self._shard_meta_interner: dict[tuple, NIXLShardMetaInfo] = {}
+        #: Per-chunk completion signalling, built lazily by `chunk_completion_channel`.
+        self._chunk_channel: tuple[ChunkCompletionPublisher, ChunkCompletionWaiter] | None = None
+        #: Notifications drained by one subsystem that belong to another. Held rather
+        #: than dropped -- the stream is shared -- and re-offered by `_drain_notifs`.
+        self._foreign_notifs: dict[str, list[bytes]] = {}
+        #: Clients this one has been told to forget, newest last.
+        #: A pull that fails on a revoked source should name that source.
+        self._revoked_clients: list[str] = []
+        #: Other clients sharing this NIXL agent, set by `NIXLMultiStorageClients`.
+        #: Agent-level revocation must clear every sibling cache.
+        self._agent_siblings: list[NIXLStorageClient] = []
+        #: Microseconds spent in each phase of `client_read`'s per-shard loop.
+        #: The counters show which call inside the loop holds the time.
+        self._read_phase_us: dict[str, float] = {
+            "deserialize": 0.0,
+            "align": 0.0,
+            "initialize": 0.0,
+            "transfer": 0.0,
+        }
 
         # logging
         if logging_path is not None:
@@ -187,6 +315,29 @@ class NIXLStorageClient:
         self._pinned_memory = None
         self._temp_pinned_idx_mapping = {}
         self.temp_desc_slice_map = {}
+        self.strided_desc_slice_map = {}
+
+    def _intern_shard_meta(self, meta: NIXLShardMetaInfo) -> NIXLShardMetaInfo:
+        """Return a canonical instance for metadata equal to ``meta``.
+
+        Pickle memoises by object identity, not by equality, so N equal-but-distinct
+        metadata objects cost N copies on the wire. Returning a shared instance collapses
+        them to one back-reference each -- the difference between a 2.5x and a 10.7x
+        handshake reduction on a 128-expert model.
+
+        The cache key is every field, so any genuine difference still yields a distinct
+        object. What is deliberately *not* in the metadata is the address: that lives in
+        the descriptor, which is why experts of one projection can share this at all.
+        """
+        cache_key = (
+            meta.dtype,
+            str(meta.device),
+            tuple(meta.shape),
+            meta.stride,
+            meta.is_contiguous,
+            meta.is_strided_expressible,
+        )
+        return self._shard_meta_interner.setdefault(cache_key, meta)
 
     def _get_local_original_tensor(self, key: str, shard_idx: tuple[int, ...]) -> torch.Tensor | None:
         """Get original tensor mapping for non-contiguous shard"""
@@ -195,6 +346,261 @@ class NIXLStorageClient:
     def _get_local_temp_tensor(self, key: str, shard_idx: tuple[int, ...]) -> torch.Tensor | None:
         """Get temporary tensor mapping for non-contiguous shard"""
         return self._temp_tensor_mapping.get((key, shard_idx))
+
+    def set_publish_cast(self, train_dtype: torch.dtype, rollout_dtype: torch.dtype) -> None:
+        """
+        Publish shards held in `train_dtype` as copies in `rollout_dtype`. Call before registration.
+
+        Only the train dtype is cast, so tensors a model keeps in another precision, such as a
+        float32 router bias in a bfloat16 model, are published as they are.
+        """
+        assert self.client_type is NIXLClientType.PUSH_SIDE, "Only a train client publishes casts."
+        if train_dtype != rollout_dtype:
+            self._publish_casts[train_dtype] = rollout_dtype
+
+    def region_mapper(self) -> RegionMapper:
+        """Regions imported from sources this process can reach without a NIC (3.7.2.1, 3.7.4)."""
+        if self._region_mapper is None:
+            self._region_mapper = RegionMapper(self.device)
+        return self._region_mapper
+
+    def pull_engine(self):
+        """The rollout pull engine for this client, built against the current registrations."""
+        if self._pull_engine is None:
+            from psrl.utils.nixl.pull_engine import NIXLPullEngine
+
+            self._pull_engine = NIXLPullEngine(
+                self,
+                self._pull_staging_bytes,
+                self._peer_timeout_s,
+                self._pull_waves,
+                self._read_timeout_s,
+            )
+        return self._pull_engine
+
+    def _drop_pull_engine(self) -> None:
+        if self._pull_engine is not None:
+            self._pull_engine.release()
+            self._pull_engine = None
+
+    def agent_name_of(self, client: str) -> str:
+        """NIXL agent name that serves `client`, loading its metadata on first use."""
+        self._ensure_client_info_fetched(client)
+        name = self._all_client_infos[client].agent_name
+        assert name, f"{client} did not publish its NIXL agent name."
+        return name
+
+    @property
+    def comm_plan(self) -> NIXLCommPlan | None:
+        return self._comm_plan
+
+    @property
+    def all_client_infos(self) -> dict[str, NIXLClientInfo]:
+        return self._all_client_infos
+
+    def chunk_completion_channel(self) -> tuple[ChunkCompletionPublisher, ChunkCompletionWaiter]:
+        """Build the per-chunk signalling pair bound to this client's NIXL agent (item D1).
+
+        Both ends are created together because a client is usually both: a designate for
+        one set of keys and a follower for another. Handing out one without the other
+        invites a caller to publish without ever absorbing, which strands its own peers.
+
+        Foreign payloads are pushed back into the agent's own pending list rather than
+        dropped. The notification stream is shared with the handshake, and this channel
+        runs *after* the handshake but concurrently with other clients still finishing
+        theirs -- so a drain here can legitimately pick up another subsystem's message.
+        """
+        if self._chunk_channel is None:
+            publisher = ChunkCompletionPublisher(
+                sender_name=self.client_name,
+                send=self._send_chunk_notif,
+            )
+            waiter = ChunkCompletionWaiter(
+                drain=self._drain_notifs,
+                stash_foreign=self._stash_foreign_notif,
+            )
+            self._chunk_channel = (publisher, waiter)
+        return self._chunk_channel
+
+    def _send_chunk_notif(self, follower: str, payload: bytes) -> None:
+        """Send a chunk signal, ensuring the follower's metadata is loaded first.
+
+        A follower this client never *reads* from has never been through
+        `_ensure_client_info_fetched`, so `send_notif` would fail on an unknown agent.
+        Diffusion makes that the normal case: the designate notifies downhill while the
+        bytes flow the other way, so the notification direction has peers the data
+        direction does not.
+        """
+        self._ensure_client_info_fetched(follower)
+        self.agent.send_notif(follower, payload)
+
+    def _stash_foreign_notif(self, agent_name: str, payload: bytes) -> None:
+        """Hold a drained payload that belongs to another subsystem."""
+        self._foreign_notifs.setdefault(agent_name, []).append(payload)
+
+    def take_foreign_notifs(self) -> dict[str, list[bytes]]:
+        """Hand back notifications the chunk channel drained but does not own.
+
+        Exposed rather than internal because the subsystem that wants them is whichever
+        handshake waiter is running. Returning them here lets that code merge them into
+        its own loop instead of losing them to a drain it did not make.
+        """
+        taken, self._foreign_notifs = self._foreign_notifs, {}
+        return taken
+
+    def _drain_notifs(self) -> dict[str, list[bytes]]:
+        """Every pending notification: new ones plus whatever a previous drain stashed.
+
+        `get_new_notifs` is destructive, so a subsystem that drains and discards what it
+        does not recognise destroys another's mail. Stashing was already in place for the
+        chunk channel, but nothing ever re-offered the stash -- `take_foreign_notifs` had
+        no callers, so a stashed payload was merely lost later rather than sooner. Making
+        every drain go through here closes that: whoever polls next sees it.
+
+        This matters for leaves specifically. A MEMBER_LEAVE can land while a client sits
+        in any other waiter, and dropping it would leave that client holding descriptors
+        of a member whose memory is about to be freed -- the exact failure the message
+        exists to prevent.
+        """
+        merged = self.take_foreign_notifs()
+        for agent_name, payloads in self.agent.get_new_notifs().items():
+            merged.setdefault(agent_name, []).extend(payloads)
+        return merged
+
+    def drain_pull_preempt(self, client_name: str) -> dict | None:
+        """Return a pending write-gate preemption for ``client_name``, if one arrived.
+
+        The pull engine polls this from its wait loops. Everything that is not ours is
+        pushed back into the foreign stash rather than dropped: `get_new_notifs` is
+        destructive, and handshake or membership mail may land while a pull is running.
+        A preemption already stashed by the chunk waiter is re-offered through
+        `take_foreign_notifs`, so ordering between the two drains does not matter.
+        """
+        found: dict | None = None
+
+        def _consume(agent_name: str, raw: bytes) -> bool:
+            nonlocal found
+            notif = decode(raw)
+            if notif is not None and notif.kind is NotifKind.PULL_PREEMPT:
+                entry = notif.entries.get(client_name)
+                if entry is not None:
+                    found = entry
+                    return True
+            return False
+
+        for agent_name, payloads in self.agent.get_new_notifs().items():
+            for raw in payloads:
+                if not _consume(agent_name, raw):
+                    self._stash_foreign_notif(agent_name, raw)
+        for agent_name, payloads in self.take_foreign_notifs().items():
+            for raw in payloads:
+                if not _consume(agent_name, raw):
+                    self._stash_foreign_notif(agent_name, raw)
+        if found is not None:
+            psrl_logger.info(
+                f"{client_name}: preempted for the write at epoch {found.get('epoch')}. "
+                f"{len(found.get('holders', ()))} same-node holder(s) available for repair."
+            )
+        return found
+
+    def send_pull_preempt_ack(self, epoch: int) -> None:
+        """Acknowledge a write-gate preemption over the notification channel.
+
+        A notification rather than a Ray call: the writer is a `PSManager` method that is
+        itself waiting for these acknowledgements, so a queued actor call would deadlock
+        behind it.
+        """
+        self.agent.send_notif(
+            self.server_name,
+            encode(NotifKind.PULL_PREEMPT_ACK, {self.client_name: {"epoch": int(epoch)}}),
+        )
+
+    def handle_membership_notif(self, agent_name: str, raw: bytes) -> bool:
+        """Consume ``raw`` if it is a membership message. True when it was ours.
+
+        Offered by every drain loop so that a leave is acted on wherever it arrives,
+        rather than only in whichever loop happens to be the membership one. Returning a
+        bool instead of raising on a foreign payload keeps the caller's fallback (stash
+        it) a normal path.
+        """
+        notif = decode(raw)
+        if notif is None or notif.kind is not NotifKind.MEMBER_LEAVE:
+            return False
+        for leaver, payload in notif.entries.items():
+            self._revoke_member(leaver, str(payload.get("agent", "")), ack_to=agent_name)
+        return True
+
+    def _revoke_member(self, leaver: str, leaver_agent: str, ack_to: str) -> None:
+        """Forget ``leaver``'s descriptors and confirm it (E4 shrink, step three).
+
+        The eviction is agent-level in NIXL, so this also drops the cached connection
+        flag and the pull engine: both hold state derived from descriptors that are
+        about to stop existing, and a pull engine rebuilt from stale handles would fail
+        at post time with a NOT_FOUND that reads like a network fault.
+
+        The ack is sent even when there was nothing to forget. "This agent holds no
+        descriptors of the leaver" is the state the shrink is waiting for, and treating
+        silence as the answer for that case would stall every shrink involving a member
+        some peers never read from -- which, under a comm plan, is most of them.
+        """
+        agent_name = leaver_agent or getattr(self._all_client_infos.get(leaver), "agent_name", "")
+        # Read whether this peer was held from our cache. NIXL eviction reports nothing.
+        # Clear the cache before eviction so a raise cannot leave the two disagreeing.
+        #
+        # `remove_remote_agent` is agent-level, so every sibling on this agent must forget the peer.
+        held = False
+        for client in self._agent_siblings or (self,):
+            held = client._target_client_connected.pop(leaver, False) or held
+            client._drop_pull_engine()
+        if agent_name:
+            revoke_descriptors(self.agent, agent_name)
+        self._revoked_clients.append(leaver)
+        psrl_logger.info(
+            f"{self.client_name}: revoked descriptors of departing member {leaver} "
+            f"(agent {agent_name or 'unknown'}, was_loaded={held})"
+        )
+        try:
+            self.agent.send_notif(ack_to, encode_leave_ack(leaver, held))
+        except Exception as e:
+            # The server re-sends on timeout, so a lost ack costs a retry.
+            # Raising here would fail the reader after the useful work is done.
+            psrl_logger.warning(f"{self.client_name}: could not ack revocation of {leaver}: {e}")
+
+    def absorb_membership_notifs(self) -> int:
+        """Drain once, acting on membership messages. Returns how many were consumed.
+
+        The entry point a client needs because every other drain is inside a waiter,
+        and a leave does not arrive during a wait -- it arrives while the client is
+        working. Cheap enough to call on a step boundary: one `get_new_notifs`, and
+        nothing else unless a message is actually there.
+
+        Payloads belonging to other subsystems are stashed, not dropped, so calling
+        this never costs another consumer its mail.
+        """
+        consumed = 0
+        for agent_name, payloads in self._drain_notifs().items():
+            for payload in payloads:
+                if self.handle_membership_notif(agent_name, payload):
+                    consumed += 1
+                else:
+                    self._stash_foreign_notif(agent_name, payload)
+        return consumed
+
+    @property
+    def revoked_clients(self) -> list[str]:
+        """Members this client has been told to forget, in order."""
+        return list(self._revoked_clients)
+
+    def read_phase_us(self) -> dict[str, float]:
+        """Microseconds spent per phase inside `client_read`, and reset the counters.
+
+        Reset on read so a caller can attribute one pull round rather than a running
+        total across rounds, which would hide a per-round regression behind warm-up.
+        """
+        taken = dict(self._read_phase_us)
+        for name in self._read_phase_us:
+            self._read_phase_us[name] = 0.0
+        return taken
 
     def _get_temp_desc_bytes(self, client_name: str, key: str, shard_idx: tuple[int, ...]) -> bytes | None:
         """Get temporary descriptor for non-contiguous shard"""
@@ -240,26 +646,112 @@ class NIXLStorageClient:
         self._registered_descs[desc_bytes] = desc
         return desc_bytes
 
-    def _record_region_registration(self, tensor: torch.Tensor) -> tuple[int, int, int, str]:
-        """Record the base storage registration entry for a tensor view.
+    def _allocator_segment_report(self) -> str:
+        """How many CUDA allocator segments cover the registered regions, best effort.
 
-        Returns a storage key tuple of (base_addr, nbytes, device_id, mem_type).
+        NIXL registration costs one MR per allocation. If many tensors come from a few
+        allocator segments, registering each segment once is the zero-copy way to cut
+        that count. `memory_snapshot` does not see CuMem-pool mappings (sleep mode), so
+        a base outside every reported segment is called out rather than miscounted.
+        """
+        if self.device.type != "cuda":
+            return "allocator segments: n/a (non-CUDA)"
+        if self._segment_registration:
+            return f"allocator segments: {len(self._segment_extents)} hold {len(self._storage_bases)} allocation(s)"
+        try:
+            snapshot = torch.cuda.memory_snapshot()
+        except Exception as exc:  # pragma: no cover
+            return f"allocator segments: unavailable ({exc!r})"
+        segments = [(b["address"], b["total_size"]) for b in snapshot if b.get("total_size")]
+        bases = [region[0] for reg_list in self._mtype_to_reg_region_lists.values() for region in reg_list]
+
+        def segment_of(addr: int) -> int | None:
+            for base, size in segments:
+                if base <= addr < base + size:
+                    return base
+            return None
+
+        found = {segment_of(base) for base in bases}
+        outside = None in found
+        found.discard(None)
+        matched = len(bases) - (1 if outside else 0)
+        detail = " plus at least one region outside the caching allocator (CuMem pool)" if outside else ""
+        return f"allocator segments: {len(found)} cover {matched} region(s){detail}"
+
+    def _refresh_segment_extents(self) -> None:
+        """Snapshot the caching allocator's segments for this registration round.
+
+        A segment is a cudaMalloc allocation the allocator carves tensors out of. Its
+        address range is fully mapped (unlike an expandable segment, whose pages are
+        mapped on demand), so one NIXL region can cover every tensor in it.
+        """
+        self._segment_extents = []
+        if not self._segment_registration:
+            return
+        try:
+            snapshot = torch.cuda.memory_snapshot()
+        except Exception as exc:  # pragma: no cover
+            psrl_logger.warning(
+                f"{self.client_name}: memory_snapshot unavailable ({exc!r}). Registering each allocation."
+            )
+            self._segment_registration = False
+            return
+        extents: list[tuple[int, int]] = []
+        for segment in snapshot:
+            base = int(segment.get("address", 0) or 0)
+            size = int(segment.get("total_size", 0) or 0)
+            if base <= 0 or size <= 0:
+                continue
+            if str(segment.get("segment_type", "")).startswith("expandable"):
+                # Expandable segments map pages on demand, so register each allocation.
+                psrl_logger.warning(f"{self.client_name}: expandable segments detected. Registering each allocation.")
+                self._segment_registration = False
+                return
+            extents.append((base, size))
+        extents.sort()
+        self._segment_extents = extents
+
+    def _registration_extent(self, base: int, nbytes: int) -> tuple[int, int]:
+        """The extent to register for an allocation: its containing segment, or itself."""
+        extents = self._segment_extents
+        if not extents:
+            return base, nbytes
+        index = bisect.bisect_right(extents, (base, float("inf"))) - 1
+        if index >= 0:
+            segment_base, segment_size = extents[index]
+            if segment_base <= base and base + nbytes <= segment_base + segment_size:
+                return segment_base, segment_size
+        return base, nbytes
+
+    def _record_region_registration(self, tensor: torch.Tensor) -> tuple[int, int, int, str]:
+        """Record the registration covering a tensor view.
+
+        Returns the **allocation** key ``(base_addr, nbytes, device_id, mem_type)``:
+        `read_bases` and IPC handles are per allocation and must keep pointing at the
+        tensor's own storage. The extent actually handed to NIXL may be larger -- the
+        whole allocator segment -- and is deduplicated separately.
         """
         storage = tensor.untyped_storage()
         base_addr = storage.data_ptr()
         nbytes = storage.nbytes()
         device_id = tensor.get_device() if tensor.is_cuda else 0
         mem_type = "cuda" if tensor.is_cuda else "cpu"
-        storage_region = (base_addr, nbytes, device_id, mem_type)
-        if storage_region not in self._reg_regions:
-            self._reg_regions.add(storage_region)
-            self._mtype_to_reg_region_lists.setdefault(mem_type, []).append((base_addr, nbytes, device_id, ""))
-        return storage_region
+        self._storage_bases.add(base_addr)
 
-    def _build_xfer_desc_bytes(self, addr: int, length: int, device_id: int, mem_type: str) -> bytes:
-        """Build serialized xfer descriptors for a contiguous slice."""
-        xfer_descs = self.agent.get_xfer_descs([(addr, length, device_id)], mem_type=mem_type)
-        return self.agent.get_serialized_descs(xfer_descs)
+        reg_base, reg_nbytes = self._registration_extent(base_addr, nbytes)
+        region = (reg_base, reg_nbytes, device_id, mem_type)
+        if region not in self._reg_regions:
+            self._reg_regions.add(region)
+            self._mtype_to_reg_region_lists.setdefault(mem_type, []).append((reg_base, reg_nbytes, device_id, ""))
+        # Export one IPC handle per allocation so same-node readers can copy.
+        # An allocation that cannot be shared falls back to NIXL.
+        if mem_type == "cuda" and base_addr not in self._ipc_regions:
+            handle, error = export_region(tensor)
+            if handle is not None:
+                self._ipc_regions[base_addr] = (handle, nbytes)
+            elif len(self._ipc_export_errors) < 3:
+                self._ipc_export_errors.append(error)
+        return base_addr, nbytes, device_id, mem_type
 
     def _deserialize_to_xfer_descs(self, desc_bytes: bytes):
         """Deserialize desc bytes and ensure xfer descriptors are returned."""
@@ -268,11 +760,47 @@ class NIXLStorageClient:
             return descs.trim()
         return descs
 
-    def _ensure_xfer_descs(self, descs):
-        """Normalize reg/xfer descriptors to xfer list."""
-        if isinstance(descs, nixlBind.nixlRegDList):
-            return descs.trim()
-        return descs
+    def _align_desc_counts(self, local_desc, remote_desc):
+        """Split whichever side has one descriptor so both sides have the same count.
+
+        NIXL pairs transfer descriptors element-wise, so a strided shard -- which
+        expands to one descriptor per row (item A2) -- cannot be paired against a single
+        contiguous descriptor on the other side. The transfer is rejected with
+        NIXL_ERR_INVALID_PARAM rather than being split automatically.
+
+        The contiguous side is cut into the same number of equal, consecutive pieces.
+        That is exactly the layout the strided rows land in, because the rows carry
+        equal `row_bytes` and the receiver's buffer is dense: row i of the source
+        corresponds to bytes [i*row_bytes, (i+1)*row_bytes) of the destination.
+
+        Returns the pair unchanged when the counts already agree, so the contiguous
+        path keeps its single-descriptor fast case.
+        """
+        n_local, n_remote = local_desc.descCount(), remote_desc.descCount()
+        if n_local == n_remote:
+            return local_desc, remote_desc
+
+        if n_local == 1:
+            single, count, other = local_desc, n_remote, "local"
+        elif n_remote == 1:
+            single, count, other = remote_desc, n_local, "remote"
+        else:
+            raise RuntimeError(
+                f"{self.client_name}: cannot pair {n_local} local descriptors with "
+                f"{n_remote} remote ones; neither side is a single contiguous descriptor"
+            )
+
+        addr, length, dev_id = single[0]
+        if length % count != 0:
+            raise RuntimeError(
+                f"{self.client_name}: contiguous {other} descriptor of {length} bytes does "
+                f"not divide into {count} equal rows, so it cannot be paired with a "
+                "strided descriptor"
+            )
+        row = length // count
+        rows = [(addr + i * row, row, dev_id) for i in range(count)]
+        split = nixlBind.nixlXferDList(single.getType(), rows)
+        return (split, remote_desc) if n_local == 1 else (local_desc, split)
 
     def _deregister_all_descs(self):
         """Deregister all cached descriptors in one pass."""
@@ -293,47 +821,52 @@ class NIXLStorageClient:
         descs = nixlBind.nixlRegDList(self.agent.nixl_mems[mem_type], dlist)
         return self.agent.register_memory(descs)
 
+    def ensure_rdma_registered(self) -> None:
+        """
+        Pay the registration a topology-based skip deferred, if a NIXL read now needs it.
+
+        The pull engine calls this before preparing a transfer. It exists so a source that
+        cannot be exported degrades into the NIXL path instead of failing the pull.
+        """
+        if self._rdma_registered:
+            return
+        _t0 = time.time()
+        for mem_type, reg_list in self._mtype_to_reg_region_lists.items():
+            if not reg_list:
+                continue
+            reg_descs = self._register_memory(mem_type, reg_list)
+            self._track_registered_desc(reg_descs)
+        self._rdma_registered = True
+        psrl_logger.warning(
+            f"{self.client_name}: deferred RDMA registration ran because a read fell back to NIXL "
+            f"({time.time() - _t0:.3f}s). A source could not be served by IPC/peer copy."
+        )
+
     # NOTE(lhy): High level registration amortizes the expensive low level NIXL API
     # while preserving complete tensor coverage.
-    def _ensure_all_tensor_registered_low_level(self):
-        """Check if all tensors are registered."""
-        for (key, shard_idx), slice_info in self.contig_desc_slice_map.items():
-            slice_addr, slice_len, device_id, mem_type = slice_info
-            desc = nixlBind.nixlRegDList(self.agent.nixl_mems[mem_type], [(slice_addr, slice_len, device_id, "")])
-            try:
-                query_info = self.agent.query_memory(desc, "UCX")
-            except Exception as e:
-                raise RuntimeError(
-                    f"{self.client_name}: tensor {key} shard {shard_idx} is a contiguous tensor "
-                    f"but not registered: {e}"
-                ) from e
-            if query_info is None:
-                raise RuntimeError(
-                    f"{self.client_name}: tensor {key} shard {shard_idx} is a contiguous tensor but not registered"
-                )
-            else:
-                psrl_logger.info(
-                    f"{self.client_name}: tensor {key} shard {shard_idx} is a contiguous tensor and registered, "
-                    f"query info: {query_info}"
-                )
-        for (key, shard_idx), slice_info in self.temp_desc_slice_map.items():
-            slice_addr, slice_len, device_id, mem_type = slice_info
-            desc = nixlBind.nixlRegDList(self.agent.nixl_mems[mem_type], [(slice_addr, slice_len, device_id, "")])
-            try:
-                query_info = self.agent.query_memory(desc, "UCX")
-            except Exception as e:
-                raise RuntimeError(
-                    f"{self.client_name}: tensor {key} shard {shard_idx} is a temp tensor but not registered: {e}"
-                ) from e
-            if query_info is None:
-                raise RuntimeError(
-                    f"{self.client_name}: tensor {key} shard {shard_idx} is a temp tensor but not registered"
-                )
-            else:
-                psrl_logger.info(
-                    f"{self.client_name}: tensor {key} shard {shard_idx} is a temp tensor and registered, "
-                    f"query info: {query_info}"
-                )
+    def _serialize_strided_descs(self, tensor_infos, shard_pos_cache) -> int:
+        """Serialize strided shards into `desc_bytes_list`, returning how many were written.
+
+        A strided shard is written as the Nx3 rows it expands to, not as one Nx5 row:
+        `nixlXferDList` accepts only Nx3 in every NIXL version, and Nx5 is reachable
+        solely through `prep_xfer_dlist` (design 3.6.3). The win is still real -- no
+        staging buffer is allocated and no copy-back happens -- and the prepped hot path
+        (item A1) collapses these rows into a single strided descriptor when it preps the
+        dlist.
+        """
+        written = 0
+        for (key, shard_idx), (layout, mem_type) in self.strided_desc_slice_map.items():
+            rows = layout.to_nx3_rows()
+            xfer_descs = self.agent.get_xfer_descs(rows, mem_type=mem_type)
+            assert xfer_descs.descCount() == len(rows), (
+                f"{self.client_name}: get_xfer_descs returned {xfer_descs.descCount()} descs "
+                f"for {len(rows)} strided rows of {key} shard {shard_idx}."
+            )
+            desc_bytes = self.agent.get_serialized_descs(xfer_descs)
+            local_pos = shard_pos_cache[key][shard_idx]
+            tensor_infos[key].desc_bytes_list[local_pos] = desc_bytes
+            written += 1
+        return written
 
     def _ensure_all_tensor_registered_high_level(self):
         """Check if all tensors are covered by our registered regions (no NIXL query)."""
@@ -363,6 +896,97 @@ class NIXLStorageClient:
                     f"{self.client_name}: tensor {key} shard {shard_idx} is a temp tensor but not registered"
                 )
 
+        # A strided shard is registered through its own storage, so the whole span
+        # including gaps must fall inside one region.
+        for (key, shard_idx), (layout, _mem_type) in self.strided_desc_slice_map.items():
+            if not _is_covered(layout.address, layout.span_bytes):
+                raise RuntimeError(
+                    f"{self.client_name}: tensor {key} shard {shard_idx} is a strided tensor "
+                    "but its span is not covered by a registered region"
+                )
+
+    def _serialize_descriptors_if_pairwise(self, tensor_infos, shard_pos_cache) -> None:
+        """Serialize pairwise descriptors only on runs that can use them."""
+        if not self._pairwise_descriptors:
+            psrl_logger.info(f"{self.client_name}: direct-supply pull path. Descriptors are derived by readers.")
+            return
+        self._serialize_pairwise_descriptors(tensor_infos, shard_pos_cache)
+
+    def _serialize_pairwise_descriptors(self, tensor_infos, shard_pos_cache) -> None:
+        """Serialize the descriptors a pairwise PS transfer addresses its peer by.
+
+        Direct supply derives remote descriptors on the reader from `read_addrs`, strides,
+        and shard metadata. Only `client_read` and `client_write` need these bytes on the
+        wire.
+        """
+        # --- contig_desc_slice_map ---
+        contig_by_memtype: dict[str, list[tuple]] = defaultdict(list)
+        for (key, shard_idx), slice_info in self.contig_desc_slice_map.items():
+            slice_addr, slice_len, device_id, mem_type = slice_info
+            contig_by_memtype[mem_type].append((key, shard_idx, slice_addr, slice_len, device_id))
+
+        for mem_type, entries in contig_by_memtype.items():
+            batch_tuples = [(addr, length, dev) for (_, _, addr, length, dev) in entries]
+            xfer_descs = self.agent.get_xfer_descs(batch_tuples, mem_type=mem_type)
+            assert xfer_descs.descCount() == len(entries), (
+                f"{self.client_name}: get_xfer_descs returned {xfer_descs.descCount()} descs "
+                f"for {len(entries)} contig inputs (mem_type={mem_type})."
+            )
+            desc_type = xfer_descs.getType()
+            for i, (key, shard_idx, _, _, _) in enumerate(entries):
+                single = nixlBind.nixlXferDList(desc_type, [xfer_descs[i]])
+                desc_bytes = self.agent.get_serialized_descs(single)
+                local_pos = shard_pos_cache[key][shard_idx]
+                tensor_infos[key].desc_bytes_list[local_pos] = desc_bytes
+
+        # --- temp_desc_slice_map ---
+        temp_by_memtype: dict[str, list[tuple]] = defaultdict(list)
+        for (key, shard_idx), slice_info in self.temp_desc_slice_map.items():
+            slice_addr, slice_len, device_id, mem_type = slice_info
+            temp_by_memtype[mem_type].append((key, shard_idx, slice_addr, slice_len, device_id))
+
+        for mem_type, entries in temp_by_memtype.items():
+            batch_tuples = [(addr, length, dev) for (_, _, addr, length, dev) in entries]
+            xfer_descs = self.agent.get_xfer_descs(batch_tuples, mem_type=mem_type)
+            assert xfer_descs.descCount() == len(entries), (
+                f"{self.client_name}: get_xfer_descs returned {xfer_descs.descCount()} descs "
+                f"for {len(entries)} temp inputs (mem_type={mem_type})."
+            )
+            desc_type = xfer_descs.getType()
+            for i, (key, shard_idx, _, _, _) in enumerate(entries):
+                single = nixlBind.nixlXferDList(desc_type, [xfer_descs[i]])
+                desc_bytes = self.agent.get_serialized_descs(single)
+                self._temp_desc_bytes_mapping[(key, shard_idx)] = desc_bytes
+                local_pos = shard_pos_cache[key][shard_idx]
+                tensor_infos[key].temp_desc_bytes_list[local_pos] = desc_bytes
+
+        n_strided = self._serialize_strided_descs(tensor_infos, shard_pos_cache)
+        if n_strided:
+            # A strided shard expands to one descriptor per row.
+            # Log the row count because submit cost grows with descriptors.
+            rows = [layout.row_count for layout, _mem_type in self.strided_desc_slice_map.values()]
+            total_descs = sum(rows)
+            worst = max(rows, default=0)
+            est_ms = total_descs * STRIDED_US_PER_DESCRIPTOR / 1e3
+            psrl_logger.info(
+                f"{self.client_name}: {n_strided} strided shard(s) registered in place "
+                f"(no staging copy): {total_descs} descriptor(s), worst shard "
+                f"{worst} rows, est. submit cost {est_ms:.1f}ms at "
+                f"{STRIDED_US_PER_DESCRIPTOR}us/descriptor"
+            )
+            if worst > STRIDED_ROW_BUDGET:
+                # Row-parallel layers are sharded on the input dimension and become strided.
+                # Aligning that shard count between train and rollout removes the expansion.
+                psrl_logger.warning(
+                    f"{self.client_name}: worst strided shard expands to {worst} "
+                    f"descriptors (budget {STRIDED_ROW_BUDGET}), costing about "
+                    f"{worst * STRIDED_US_PER_DESCRIPTOR / 1e3:.1f}ms to submit for "
+                    f"bytes that transfer in microseconds. This comes from "
+                    f"re-sharding a row-parallel weight on its input dimension. "
+                    f"Aligning the input-dimension shard count between train and "
+                    f"rollout removes it."
+                )
+
     def register_local_tensors(
         self,
         state_dict: dict[str, torch.Tensor],
@@ -382,130 +1006,83 @@ class NIXLStorageClient:
             meta_only: whether to skip registering real tensors
         """
 
+        self._drop_pull_engine()
+        # Re-registration changes the addresses/rkeys behind local descriptors, so
+        # cached prepared descriptor lists are invalid.
+        self._release_prepared_dlists(side="local")
+        if not meta_only:
+            # The allocator's segment map must be current before any region is recorded:
+            # the map is what maps an allocation to the extent registered for it.
+            self._refresh_segment_extents()
+            self._ipc_export_errors = []
         if (
             self.enable_tms_for_temp_buffers
             and self.local_client_info is not None
             and self.local_client_info.is_registered
         ):
-            total_start = time.perf_counter()
-            stage_seconds: dict[str, float] = {}
-            # Re-register local tensors
+            # Re-register local tensors unless every reader is same-node.
             assert self._mtype_to_reg_region_lists is not None, "No registered regions found."
-            stage_start = time.perf_counter()
-            registered_region_count = 0
-            registered_bytes = 0
-            for mem_type, reg_list in self._mtype_to_reg_region_lists.items():
-                if not reg_list:
-                    continue
-                registered_region_count += len(reg_list)
-                registered_bytes += sum(int(region[1]) for region in reg_list)
-                reg_descs = self._register_memory(mem_type, reg_list)
-                self._track_registered_desc(reg_descs)
-            stage_seconds["register_memory"] = time.perf_counter() - stage_start
+            if self._should_register_rdma():
+                for mem_type, reg_list in self._mtype_to_reg_region_lists.items():
+                    if not reg_list:
+                        continue
+                    reg_descs = self._register_memory(mem_type, reg_list)
+                    self._track_registered_desc(reg_descs)
+                self._rdma_registered = True
+            else:
+                self._rdma_registered = False
+                psrl_logger.info(f"{self.client_name}: skipping RDMA registration (no edge needs NIXL)")
 
-            # Batch descriptor rebuilds by memory type. Precompute shard positions to avoid repeated linear searches.
-            stage_start = time.perf_counter()
+            # Rebuild descriptors by memory type to reduce get_xfer_descs round-trips to O(mem_types).
+            # Precompute shard positions for O(1) lookup instead of repeated O(S) list.index calls.
             reregister_shard_pos_cache: dict[str, dict] = {
                 key: {s: i for i, s in enumerate(ti.sharding.shard_indices)}
                 for key, ti in self.local_client_info.tensor_infos.items()
             }
-            stage_seconds["build_shard_index"] = time.perf_counter() - stage_start
 
             # --- contig_desc_slice_map ---
-            stage_start = time.perf_counter()
             contig_by_memtype: dict[str, list[tuple]] = defaultdict(list)
             for (key, shard_idx), slice_info in self.contig_desc_slice_map.items():
                 slice_addr, slice_len, device_id, mem_type = slice_info
                 contig_by_memtype[mem_type].append((key, shard_idx, slice_addr, slice_len, device_id))
-            stage_seconds["group_contig_descs"] = time.perf_counter() - stage_start
 
-            contig_get_xfer_descs_s = 0.0
-            contig_serialize_descs_s = 0.0
             for mem_type, entries in contig_by_memtype.items():
                 batch_tuples = [(addr, length, dev) for (_, _, addr, length, dev) in entries]
-                stage_start = time.perf_counter()
                 xfer_descs = self.agent.get_xfer_descs(batch_tuples, mem_type=mem_type)
-                contig_get_xfer_descs_s += time.perf_counter() - stage_start
                 assert xfer_descs.descCount() == len(entries), (
                     f"{self.client_name}: re-register get_xfer_descs returned {xfer_descs.descCount()} descs "
                     f"for {len(entries)} contig inputs (mem_type={mem_type})."
                 )
                 desc_type = xfer_descs.getType()
-                stage_start = time.perf_counter()
                 for i, (key, shard_idx, _, _, _) in enumerate(entries):
                     single = nixlBind.nixlXferDList(desc_type, [xfer_descs[i]])
                     desc_bytes = self.agent.get_serialized_descs(single)
                     local_pos = reregister_shard_pos_cache[key][shard_idx]
                     self.local_client_info.tensor_infos[key].desc_bytes_list[local_pos] = desc_bytes
-                contig_serialize_descs_s += time.perf_counter() - stage_start
-            stage_seconds["contig_get_xfer_descs"] = contig_get_xfer_descs_s
-            stage_seconds["contig_serialize_descs"] = contig_serialize_descs_s
 
             # --- temp_desc_slice_map ---
-            stage_start = time.perf_counter()
             temp_by_memtype: dict[str, list[tuple]] = defaultdict(list)
             for (key, shard_idx), slice_info in self.temp_desc_slice_map.items():
                 slice_addr, slice_len, device_id, mem_type = slice_info
                 temp_by_memtype[mem_type].append((key, shard_idx, slice_addr, slice_len, device_id))
-            stage_seconds["group_temp_descs"] = time.perf_counter() - stage_start
 
-            temp_get_xfer_descs_s = 0.0
-            temp_serialize_descs_s = 0.0
             for mem_type, entries in temp_by_memtype.items():
                 batch_tuples = [(addr, length, dev) for (_, _, addr, length, dev) in entries]
-                stage_start = time.perf_counter()
                 xfer_descs = self.agent.get_xfer_descs(batch_tuples, mem_type=mem_type)
-                temp_get_xfer_descs_s += time.perf_counter() - stage_start
                 assert xfer_descs.descCount() == len(entries), (
                     f"{self.client_name}: re-register get_xfer_descs returned {xfer_descs.descCount()} descs "
                     f"for {len(entries)} temp inputs (mem_type={mem_type})."
                 )
                 desc_type = xfer_descs.getType()
-                stage_start = time.perf_counter()
                 for i, (key, shard_idx, _, _, _) in enumerate(entries):
                     single = nixlBind.nixlXferDList(desc_type, [xfer_descs[i]])
                     desc_bytes = self.agent.get_serialized_descs(single)
                     self._temp_desc_bytes_mapping[(key, shard_idx)] = desc_bytes
                     local_pos = reregister_shard_pos_cache[key][shard_idx]
                     self.local_client_info.tensor_infos[key].temp_desc_bytes_list[local_pos] = desc_bytes
-                temp_serialize_descs_s += time.perf_counter() - stage_start
-            stage_seconds["temp_get_xfer_descs"] = temp_get_xfer_descs_s
-            stage_seconds["temp_serialize_descs"] = temp_serialize_descs_s
-            self.local_client_info.meta = self.agent.get_agent_metadata()
-            stage_seconds["total"] = time.perf_counter() - total_start
-            self._last_reregister_timing = {
-                **stage_seconds,
-                "registered_regions": registered_region_count,
-                "registered_bytes": registered_bytes,
-                "logical_slices": len(self.contig_desc_slice_map) + len(self.temp_desc_slice_map),
-                "contig_descs": len(self.contig_desc_slice_map),
-                "temp_descs": len(self.temp_desc_slice_map),
-            }
-            psrl_logger.warning(
-                "[TRAINER_WAKE_TIMING] scope=nixl_client client=%s stage=reregister "
-                "total_s=%.6f register_memory_s=%.6f build_shard_index_s=%.6f "
-                "group_contig_descs_s=%.6f contig_get_xfer_descs_s=%.6f "
-                "contig_serialize_descs_s=%.6f group_temp_descs_s=%.6f "
-                "temp_get_xfer_descs_s=%.6f temp_serialize_descs_s=%.6f "
-                "registered_regions=%d registered_bytes=%d logical_slices=%d contig_descs=%d temp_descs=%d",
-                self.client_name,
-                stage_seconds["total"],
-                stage_seconds["register_memory"],
-                stage_seconds["build_shard_index"],
-                stage_seconds["group_contig_descs"],
-                stage_seconds["contig_get_xfer_descs"],
-                stage_seconds["contig_serialize_descs"],
-                stage_seconds["group_temp_descs"],
-                stage_seconds["temp_get_xfer_descs"],
-                stage_seconds["temp_serialize_descs"],
-                registered_region_count,
-                registered_bytes,
-                len(self.contig_desc_slice_map) + len(self.temp_desc_slice_map),
-                len(self.contig_desc_slice_map),
-                len(self.temp_desc_slice_map),
-            )
+            self._serialize_strided_descs(self.local_client_info.tensor_infos, reregister_shard_pos_cache)
             self._all_temp_mappings[self.client_name] = self._temp_desc_bytes_mapping
-            return dict(self._last_reregister_timing)
+            return
 
         tms_ctx = torch_memory_saver.region(tag="nixl") if self.enable_tms_for_temp_buffers else nullcontext()
         with tms_ctx:
@@ -520,11 +1097,11 @@ class NIXLStorageClient:
                 # Scan the state_dict and find all the tensors that are not contiguous
                 for key, tensor in state_dict.items():
                     assert key in sharding_dict, f"Key {key} not found in sharding_dict."
-                    if tensor.device == torch.device("meta") or tensor.untyped_storage().nbytes() == 0:
+                    if entry_is_empty(tensor):
                         continue
                     sharding = sharding_dict[key]
                     shard_indices = sharding.shard_indices
-                    local_sharded_tensors = sharding.get_local_sharded_tensors(tensor)
+                    local_sharded_tensors = local_shards_of(tensor, sharding)
                     for local_pos, local_sharded_tensor in enumerate(local_sharded_tensors):
                         if not local_sharded_tensor.is_contiguous():
                             if (
@@ -573,11 +1150,15 @@ class NIXLStorageClient:
                 entries: list[tuple[tuple[Any, Any], tuple[int, ...], torch.dtype]] = []
                 for key, tensor in state_dict.items():
                     assert key in sharding_dict, f"Key {key} not found in sharding_dict."
-                    if tensor.device != torch.device("meta") and tensor.untyped_storage().nbytes() == 0:
+                    if (
+                        not isinstance(tensor, GroupedShards)
+                        and tensor.device != torch.device("meta")
+                        and tensor.untyped_storage().nbytes() == 0
+                    ):
                         tensor = torch.empty(tensor.shape, dtype=tensor.dtype, device="meta")
                     sharding = sharding_dict[key]
                     shard_indices = sharding.shard_indices
-                    local_sharded_tensors = sharding.get_local_sharded_tensors(tensor)
+                    local_sharded_tensors = local_shards_of(tensor, sharding)
                     for local_pos, local_sharded_tensor in enumerate(local_sharded_tensors):
                         if local_sharded_tensor.device == torch.device("meta"):
                             entries.append(
@@ -594,9 +1175,18 @@ class NIXLStorageClient:
                         self._record_region_registration(buf)
 
             tensor_infos = {}
+            # Train shards change only at publish, so copies refreshed there stay exact. Others are read in place.
+            is_upstream_source = self.client_type is NIXLClientType.PUSH_SIDE
+            publish_requests: list[tuple[str, int, torch.Tensor, torch.dtype]] = []
+            self._publish_copies = {}
+            self.publish_copy_bytes = 0
             for key, tensor in state_dict.items():
                 assert key in sharding_dict, f"Key {key} not found in sharding_dict."
-                if tensor.device != torch.device("meta") and tensor.untyped_storage().nbytes() == 0:
+                if (
+                    not isinstance(tensor, GroupedShards)
+                    and tensor.device != torch.device("meta")
+                    and tensor.untyped_storage().nbytes() == 0
+                ):
                     tensor = torch.empty(tensor.shape, dtype=tensor.dtype, device="meta")
                 sharding = sharding_dict[key]
                 shard_indices = sharding.shard_indices
@@ -605,8 +1195,14 @@ class NIXLStorageClient:
                 desc_bytes_list = []
                 temp_desc_bytes_list = []
                 shard_meta_info_list = []
+                read_addrs: list[int | None] = []
+                read_strides: list[tuple[int, ...] | None] = []
+                read_bases: list[int | None] = []
+                tensor_mem_type, tensor_device_id = "cuda" if self.device.type == "cuda" else "cpu", 0
 
-                local_sharded_tensors = sharding.get_local_sharded_tensors(tensor)
+                # A grouped MoE key (item C1) has no single tensor to slice: its experts
+                # are separate storages, so the shards arrive pre-split.
+                local_sharded_tensors = local_shards_of(tensor, sharding)
 
                 for local_pos, tbd_local_sharded_tensor in enumerate(local_sharded_tensors):
                     # Store the original tensor mapping
@@ -633,17 +1229,55 @@ class NIXLStorageClient:
                             f"CUDA_VISIBLE_DEVICES is {os.environ.get('CUDA_VISIBLE_DEVICES', 'None')}"
                         )
                     self._original_tensor_mapping[(key, shard_indices[local_pos])] = local_sharded_tensor
+                    nominal_dtype = local_sharded_tensor.dtype
 
                     # Create meta info for shards
                     is_contiguous = local_sharded_tensor.is_contiguous()
-                    meta_info = NIXLShardMetaInfo(
-                        dtype=local_sharded_tensor.dtype,
-                        device=local_sharded_tensor.device,
-                        shape=local_sharded_tensor.shape,
-                        stride=local_sharded_tensor.stride(),
-                        is_contiguous=is_contiguous,
+                    # Carry strided layout in metadata so the peer need not recompute it.
+                    strided_layout = None if is_contiguous else describe_shard(local_sharded_tensor)
+                    # Only shards that the train side writes into a PS may be staged. Everything else is read from.
+                    must_be_readable = self.client_type is not NIXLClientType.PS_FOR_PUSH
+                    stage_despite_strided = strided_layout is not None and not (
+                        strided_is_cheaper_than_staging(strided_layout, must_be_readable=must_be_readable)
+                    )
+                    if stage_despite_strided:
+                        strided_layout = None
+                    # Intern identical shard metadata so pickle can share one object.
+                    publish_dtype = self._publish_casts.get(nominal_dtype, nominal_dtype)
+                    meta_info = self._intern_shard_meta(
+                        NIXLShardMetaInfo(
+                            dtype=publish_dtype,
+                            device=local_sharded_tensor.device,
+                            shape=local_sharded_tensor.shape,
+                            stride=local_sharded_tensor.stride(),
+                            is_contiguous=is_contiguous,
+                            is_strided_expressible=strided_layout is not None,
+                        )
                     )
                     shard_meta_info_list.append(meta_info)
+
+                    if meta_only:
+                        read_addrs.append(None)
+                        read_strides.append(None)
+                        read_bases.append(None)
+                    else:
+                        storage_key = self._record_region_registration(local_sharded_tensor)
+                        tensor_device_id, tensor_mem_type = storage_key[2], storage_key[3]
+                        fragmented = (
+                            run_count(tuple(local_sharded_tensor.shape), local_sharded_tensor.stride())
+                            > STRIDED_ROW_BUDGET
+                        )
+                        if is_upstream_source and (fragmented or publish_dtype != nominal_dtype):
+                            # Readers get a contiguous copy in their dtype, so any cut of it is one descriptor.
+                            publish_requests.append((key, local_pos, local_sharded_tensor, publish_dtype))
+                            # Filled by `_allocate_publish_copies`, or by `_within_copy_budget` past the budget.
+                            read_addrs.append(None)
+                            read_strides.append(contiguous_strides(tuple(local_sharded_tensor.shape)))
+                            read_bases.append(None)
+                        else:
+                            read_addrs.append(local_sharded_tensor.data_ptr())
+                            read_strides.append(tuple(local_sharded_tensor.stride()))
+                            read_bases.append(storage_key[0])
 
                     # Check if the shard is contiguous
                     if not meta_only:
@@ -667,6 +1301,24 @@ class NIXLStorageClient:
                                 slice_len,
                                 device_id,
                                 mem_type,
+                            )
+                        elif strided_layout is not None:
+                            # Regularly strided shards are addressed in place.
+                            # Register the shard storage instead of staging a copy.
+                            storage_key = self._record_region_registration(local_sharded_tensor)
+                            assert (
+                                strided_layout.address >= storage_key[0]
+                                and strided_layout.address + strided_layout.span_bytes
+                                <= storage_key[0] + storage_key[1]
+                            ), (
+                                f"{self.client_name}: key {key} shard {shard_indices[local_pos]} is strided, "
+                                f"but its span {strided_layout.address} through "
+                                f"{strided_layout.address + strided_layout.span_bytes} escapes the registered "
+                                f"region {storage_key[0]} through {storage_key[0] + storage_key[1]}."
+                            )
+                            self.strided_desc_slice_map[(key, shard_indices[local_pos])] = (
+                                strided_layout,
+                                storage_key[3],
                             )
                         else:
                             if self.max_pinned_temp_memory_slots is None:
@@ -749,7 +1401,16 @@ class NIXLStorageClient:
                     temp_desc_bytes_list=temp_desc_bytes_list,
                     sharding=sharding,
                     shard_meta_infos=shard_meta_info_list,
+                    read_addrs=read_addrs,
+                    read_strides=read_strides,
+                    read_bases=read_bases,
+                    mem_type=tensor_mem_type,
+                    device_id=tensor_device_id,
                 )
+
+            if publish_requests:
+                publish_requests = self._within_copy_budget(publish_requests, tensor_infos)
+                self._allocate_publish_copies(publish_requests, tensor_infos)
 
             if binded_meta_tensor_mapping is not None:
                 assert self.temp_desc_slice_map == {}, (
@@ -757,8 +1418,15 @@ class NIXLStorageClient:
                     f"but got {self.temp_desc_slice_map}."
                 )
 
-            # Batch register all tensors and cache the reg list once.
-            if not meta_only and self._mtype_to_reg_region_lists:
+            # Skip RDMA registration when every edge is same-node and copyable.
+            # A later NIXL read registers on demand.
+            register_rdma = not meta_only and self._should_register_rdma()
+            self._rdma_registered = register_rdma or meta_only or not self._mtype_to_reg_region_lists
+            if not register_rdma and not meta_only:
+                psrl_logger.info(f"{self.client_name}: skipping RDMA registration (no edge needs NIXL)")
+            if register_rdma and self._mtype_to_reg_region_lists:
+                _t_registration = time.time()
+                n_regions = 0
                 for mem_type, reg_list in self._mtype_to_reg_region_lists.items():
                     if not reg_list:
                         continue
@@ -766,6 +1434,17 @@ class NIXLStorageClient:
                     # adjacent virtual regions is invalid for RDMA and UCX.
                     reg_descs = self._register_memory(mem_type, reg_list)
                     self._track_registered_desc(reg_descs)
+                    n_regions += len(reg_list)
+                self._rdma_registered = True
+                # Registration cost tracks mapped bytes, not shard count.
+                # Separating it from descriptor work shows which half is slow.
+                psrl_logger.info(
+                    f"{self.client_name}: [timing] registered {n_regions} region(s) for "
+                    f"{len(self._storage_bases)} allocation(s) with NIXL in "
+                    f"{time.time() - _t_registration:.3f}s "
+                    f"(segment_registration={self._segment_registration}). "
+                    f"{self._allocator_segment_report()}"
+                )
 
                 # Precompute {shard_idx: local_pos} once per key: O(1) lookup vs O(S) list.index()
                 shard_pos_cache: dict[str, dict] = {
@@ -780,51 +1459,33 @@ class NIXLStorageClient:
                 )
                 _t_xfer_descs = time.time()
 
-                # --- contig_desc_slice_map ---
-                contig_by_memtype: dict[str, list[tuple]] = defaultdict(list)
-                for (key, shard_idx), slice_info in self.contig_desc_slice_map.items():
-                    slice_addr, slice_len, device_id, mem_type = slice_info
-                    contig_by_memtype[mem_type].append((key, shard_idx, slice_addr, slice_len, device_id))
-
-                for mem_type, entries in contig_by_memtype.items():
-                    batch_tuples = [(addr, length, dev) for (_, _, addr, length, dev) in entries]
-                    xfer_descs = self.agent.get_xfer_descs(batch_tuples, mem_type=mem_type)
-                    assert xfer_descs.descCount() == len(entries), (
-                        f"{self.client_name}: get_xfer_descs returned {xfer_descs.descCount()} descs "
-                        f"for {len(entries)} contig inputs (mem_type={mem_type})."
-                    )
-                    desc_type = xfer_descs.getType()
-                    for i, (key, shard_idx, _, _, _) in enumerate(entries):
-                        single = nixlBind.nixlXferDList(desc_type, [xfer_descs[i]])
-                        desc_bytes = self.agent.get_serialized_descs(single)
-                        local_pos = shard_pos_cache[key][shard_idx]
-                        tensor_infos[key].desc_bytes_list[local_pos] = desc_bytes
-
-                # --- temp_desc_slice_map ---
-                temp_by_memtype: dict[str, list[tuple]] = defaultdict(list)
-                for (key, shard_idx), slice_info in self.temp_desc_slice_map.items():
-                    slice_addr, slice_len, device_id, mem_type = slice_info
-                    temp_by_memtype[mem_type].append((key, shard_idx, slice_addr, slice_len, device_id))
-
-                for mem_type, entries in temp_by_memtype.items():
-                    batch_tuples = [(addr, length, dev) for (_, _, addr, length, dev) in entries]
-                    xfer_descs = self.agent.get_xfer_descs(batch_tuples, mem_type=mem_type)
-                    assert xfer_descs.descCount() == len(entries), (
-                        f"{self.client_name}: get_xfer_descs returned {xfer_descs.descCount()} descs "
-                        f"for {len(entries)} temp inputs (mem_type={mem_type})."
-                    )
-                    desc_type = xfer_descs.getType()
-                    for i, (key, shard_idx, _, _, _) in enumerate(entries):
-                        single = nixlBind.nixlXferDList(desc_type, [xfer_descs[i]])
-                        desc_bytes = self.agent.get_serialized_descs(single)
-                        self._temp_desc_bytes_mapping[(key, shard_idx)] = desc_bytes
-                        local_pos = shard_pos_cache[key][shard_idx]
-                        tensor_infos[key].temp_desc_bytes_list[local_pos] = desc_bytes
-
+                self._serialize_descriptors_if_pairwise(tensor_infos, shard_pos_cache)
                 psrl_logger.info(
                     f"{self.client_name}: [timing] register_local_tensors batch xfer_descs done in "
                     f"{time.time() - _t_xfer_descs:.3f}s"
                 )
+
+            # Record readable addresses that have no IPC handle.
+            # Readers decide per shard, and the source registers only if a reader needs it.
+            ipc_bases = {base for info in tensor_infos.values() for base in info.read_bases if base is not None}
+            ipc_missing = frozenset(base for base in ipc_bases if base not in self._ipc_regions)
+            ipc_complete = bool(ipc_bases) and not ipc_missing
+            if ipc_missing:
+                psrl_logger.info(
+                    f"{self.client_name}: {len(ipc_missing)}/{len(ipc_bases)} readable allocation(s) have no IPC "
+                    f"handle. Same-node readers of those shards register with NIXL. "
+                    f"First error: {self._ipc_export_errors[0] if self._ipc_export_errors else 'unknown'}"
+                )
+            if not meta_only and not self._rdma_registered and ipc_missing:
+                from psrl.utils.nixl.registration_policy import missing_exports_block_readers  # noqa: PLC0415
+
+                # Register only when a reader will pull a shard whose export failed.
+                if missing_exports_block_readers(self._comm_plan, self.client_name, tensor_infos, ipc_missing):
+                    psrl_logger.info(
+                        f"{self.client_name}: a reader pulls a shard with no IPC handle. "
+                        "Registering RDMA for the same-node fallback."
+                    )
+                    self.ensure_rdma_registered()
 
             # Create the client info
             self.local_client_info = NIXLClientInfo(
@@ -834,8 +1495,16 @@ class NIXLStorageClient:
                 type=self.client_type,
                 tensor_infos=tensor_infos,
                 meta=self.agent.get_agent_metadata(),
+                # `conn_info_meta` is the same identity without region descriptors.
+                # Non-readers load only this. Readers load this then `meta`.
+                conn_info_meta=conn_info_only(self.agent),
                 client_group_id=self.client_group_id,
                 is_registered=not meta_only,
+                agent_name=self.agent.name,
+                device_uuid=device_uuid(self.device),
+                ipc_regions=dict(self._ipc_regions),
+                ipc_complete=ipc_complete,
+                ipc_missing=ipc_missing,
             )
             psrl_logger.debug(
                 f"Local client info is built, "
@@ -849,17 +1518,107 @@ class NIXLStorageClient:
             # Refresh local temp descriptors so later reads use current buffers.
             self._all_temp_mappings[self.client_name] = self._temp_desc_bytes_mapping
 
-            psrl_logger.info(f"{self.client_name} all local tensors are registered.")
+            psrl_logger.info(
+                f"{self.client_name} all local tensors are registered. "
+                f"node_ip={self.local_client_info.node_ip} gpu_id={self.local_client_info.node_gpu_id}"
+            )
 
-    def deregister_local_tensors(self) -> None:
+    def _within_copy_budget(
+        self,
+        requests: list[tuple[str, int, torch.Tensor, torch.dtype]],
+        tensor_infos: dict[str, NIXLTensorInfo],
+    ) -> list[tuple[str, int, torch.Tensor, torch.dtype]]:
         """
-        Release local memory registrations idempotently.
+        Keep cast copies, then fragmented copies in order of runs saved per byte until the budget is spent.
 
-        Sleep may precede the metadata handshake, and partial registrations can hold
-        descriptors before `local_client_info` exists.
+        A shard left out stays readable in place, where a reader pays either one descriptor per run
+        or one span read of the shard's extent, whichever its cost model prefers.
         """
+        if self._publish_copy_budget is None:
+            return requests
+        casts = [r for r in requests if r[3] != r[2].dtype]
+        fragmented = sorted(
+            (r for r in requests if r[3] == r[2].dtype),
+            key=lambda r: -run_count(tuple(r[2].shape), r[2].stride()) / max(r[2].numel(), 1),
+        )
+        kept, spent = list(casts), 0
+        for request in fragmented:
+            nbytes = request[2].numel() * request[2].element_size()
+            if spent + nbytes > self._publish_copy_budget:
+                key, local_pos, view, _ = request
+                info = tensor_infos[key]
+                info.read_addrs[local_pos] = view.data_ptr()
+                info.read_strides[local_pos] = tuple(view.stride())
+                info.read_bases[local_pos] = view.untyped_storage().data_ptr()
+                continue
+            spent += nbytes
+            kept.append(request)
+        return kept
+
+    def _allocate_publish_copies(
+        self,
+        requests: list[tuple[str, int, torch.Tensor, torch.dtype]],
+        tensor_infos: dict[str, NIXLTensorInfo],
+    ) -> None:
+        """
+        Give each requested source shard a contiguous copy, in its publish dtype, inside one flat buffer per dtype.
+
+        One buffer per dtype keeps registration to a handful of regions however many shards
+        need copies. The copies hold valid bytes only after `refresh_publish_copies`.
+        """
+        by_dtype: dict[torch.dtype, list[tuple[str, int, torch.Tensor]]] = defaultdict(list)
+        for key, local_pos, view, dtype in requests:
+            by_dtype[dtype].append((key, local_pos, view))
+        _t_copies = time.time()
+        for dtype, entries in by_dtype.items():
+            flat = torch.empty(sum(view.numel() for _, _, view in entries), dtype=dtype, device=self.device)
+            self._record_region_registration(flat)
+            offset = 0
+            for key, local_pos, view in entries:
+                copy = flat[offset : offset + view.numel()].view(view.shape)
+                offset += view.numel()
+                tensor_infos[key].read_addrs[local_pos] = copy.data_ptr()
+                tensor_infos[key].read_bases[local_pos] = flat.data_ptr()
+                self._publish_copies[(key, local_pos)] = (view, copy)
+            self.publish_copy_bytes += flat.numel() * flat.element_size()
+        casts = sum(1 for _, _, view, dtype in requests if view.dtype != dtype)
+        psrl_logger.info(
+            f"{self.client_name}: {len(requests)} shard(s) get publish copies ({casts} cast, "
+            f"{len(requests) - casts} fragmented), {self.publish_copy_bytes / 2**20:.1f} MiB resident."
+        )
+        self.refresh_publish_copies()
+        psrl_logger.info(
+            f"{self.client_name}: publish copies allocated and refreshed in {time.time() - _t_copies:.3f}s"
+        )
+
+    @torch.no_grad()
+    def refresh_publish_copies(self) -> None:
+        """Copy the live shards into their publish copies. Must run while no reader is in flight."""
+        if not self._publish_copies:
+            return
+        views, copies = zip(*self._publish_copies.values())
+        torch._foreach_copy_(list(copies), list(views))
+        if self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
+
+    def deregister_local_tensors(self):
+        """Deregister all local tensors"""
+        assert self.local_client_info is not None, "Local client info not registered."
+        # Release transfer/prepared handles before their backing memory is gone.
+        self._release_all_xfer_handles("deregister_local_tensors")
+        self._release_prepared_dlists(side="local")
+        self._drop_pull_engine()
+        # An imported mapping outliving its exporter's allocation is the same hazard
+        # `registration_epoch` guards against remotely, so drop them with the registrations.
+        self._region_mapper = None
+        self._ipc_regions = {}
+        self._ipc_export_errors = []
+        self._rdma_registered = False
         # Deregister all registered regions.
         self._deregister_all_descs()
+        # Publish copies are GPU tensors this client owns, rebuilt by the next registration.
+        self._publish_copies = {}
+        self.publish_copy_bytes = 0
         if not self.enable_tms_for_temp_buffers:
             self.release_temp_memory()
 
@@ -870,56 +1629,79 @@ class NIXLStorageClient:
             self._pinned_slot_running_write_xfer = {}
             self._read_contiguous_event_cache = {}
             self._write_contiguous_event_cache = {}
-            self.xfer_handles = {}
             self._reg_regions = set()
             self._mtype_to_reg_region_lists = {}
+            self._segment_extents = []
+            self._storage_bases = set()
             self.contig_desc_slice_map = {}
+            self.strided_desc_slice_map = {}
 
         psrl_logger.debug(f"{self.client_name} deregistered all local tensors.")
 
-    def connect_to_server(self, timeout: float = 1200.0):
+    def connect_to_server(self, timeout: float | None = None):
         """
         Connect to the storage/meta server.
         """
         assert not self._is_connected, "Already connected to server"
-        local_port = getattr(self, "client_port", "binded")
-        psrl_logger.info(
-            f"[nixl-handshake] {self.client_name} connect start: "
-            f"server={self.server_name} {self.server_ip}:{self.server_port} "
-            f"local_ip={get_local_ip()} client_port={local_port}."
-        )
-        t0 = time.time()
         self.agent.fetch_remote_metadata(self.server_name, self.server_ip, self.server_port)
-        t_fetch = time.time()
         self.agent.send_local_metadata(self.server_ip, self.server_port)
-        t_send = time.time()
+        # `None` selects the configured budget, keeping client and server aligned.
+        budget = self._handshake_timeout if timeout is None else timeout
+        start = time.time()
         ready = False
         while not ready:
             ready = self.agent.check_remote_metadata(self.server_name)
-            if time.time() - t_send > timeout:
+            if time.time() - start > budget:
                 raise TimeoutError("Timeout waiting for server metadata to be fetched and connected.")
             time.sleep(0.1)
         self._is_connected = True
-        # NOTE(yfzhao): Client only waits until it can see the server, not until
-        # the server has loaded this client's metadata for reverse notify.
-        psrl_logger.info(
-            f"[nixl-handshake] {self.client_name} connect done: "
-            f"fetch_md={t_fetch - t0:.3f}s send_local_md={t_send - t_fetch:.3f}s "
-            f"wait_server_md={time.time() - t_send:.3f}s "
-            f"server_md_ready={ready}."
-        )
+
+    def publish_version(self, version: int) -> None:
+        """Stamp every locally registered shard with the version now readable.
+
+        The stamp reaches readers only through a metadata exchange. Bootstrap stamps
+        before `send_local_info`. Later publishes refresh copies and stamp local meta.
+        """
+        start = time.perf_counter()
+        self.refresh_publish_copies()
+        self.last_publish_seconds = time.perf_counter() - start
+        for tensor_info in self.local_client_info.tensor_infos.values():
+            for meta in tensor_info.shard_meta_infos:
+                if meta is not None:
+                    meta.version = version
+
+    def expect_version(self, version: int | None) -> None:
+        """Declare which version subsequent reads must find at their sources.
+
+        Callers that know the version up front, such as peer assignment, set `version`.
+        `None` disables the strict check. A rollout learns its version from the pull.
+        """
+        self._expected_version = version
+
+    def begin_version_observation(self) -> None:
+        """Start recording which versions the next reads find at their sources.
+
+        The reader records versions when the expected version is not known in advance.
+        A torn read shows up as more than one version. A uniformly stale pull still has to
+        match the version the manager reports.
+        """
+        self._observed_versions: set[int] = set()
+
+    def observed_versions(self) -> set[int]:
+        """Versions seen since `begin_version_observation`, or empty if not recording."""
+        return set(getattr(self, "_observed_versions", set()))
+
+    def plan_sharding(self, sharding_dict: dict[str, NIXLSharding]) -> dict[str, NIXLSharding]:
+        """Return the sharding the transfer plan is built over."""
+        return sharding_dict
 
     def send_local_sharding(self, sharding_dict: dict[str, NIXLSharding]):
         """
         Send local sharding to the server.
         """
         assert self._is_connected, "Not connected to server"
-        payload = pickle.dumps({self.client_name: sharding_dict})
-        psrl_logger.info(
-            f"[nixl-handshake] {self.client_name} send_local_sharding: "
-            f"payload_bytes={len(payload)} n_keys={len(sharding_dict)}."
-        )
-        self.agent.send_notif(self.server_name, payload)
+        announced = self.plan_sharding(sharding_dict)
+        self.agent.send_notif(self.server_name, encode(NotifKind.SHARDING, {self.client_name: announced}))
 
     def send_local_info(self):
         """
@@ -930,9 +1712,11 @@ class NIXLStorageClient:
         assert self._is_connected, "Not connected to server"
         if self.local_client_info is None:
             raise RuntimeError("Local client info not registered.")
+        serialized = self.local_client_info.serialize()
+        psrl_logger.info(f"{self.client_name}: client info {len(serialized) / 1e6:.3f} MB.")
         self.agent.send_notif(
             self.server_name,
-            pickle.dumps({self.client_name: self.local_client_info.serialize()}),
+            encode(NotifKind.CLIENT_INFO, {self.client_name: serialized}),
         )
 
     def send_local_temp_mapping(self):
@@ -940,16 +1724,18 @@ class NIXLStorageClient:
         assert self._is_connected, "Not connected to server"
         self.agent.send_notif(
             self.server_name,
-            pickle.dumps({self.client_name: self._temp_desc_bytes_mapping}),
+            encode(NotifKind.TEMP_MAPPING, {self.client_name: self._temp_desc_bytes_mapping}),
         )
 
-    def wait_for_server_sharding(self, timeout: float = 1200.0):
+    def wait_for_server_sharding(self, timeout: float | None = None):
         """
         Wait for the server sharding to be fetched.
         """
         assert self._is_connected, "Not connected to server"
         if self._unified_sharding_dict_fetched:
             return
+        # `None` selects the configured budget, keeping client and server aligned.
+        budget = self._handshake_timeout if timeout is None else timeout
         start = time.time()
         while True:
             notifs = self.agent.get_new_notifs()
@@ -959,28 +1745,25 @@ class NIXLStorageClient:
                     f"Expected a dict with one client sharding dict, but got {client_sharding_dicts}"
                 )
                 self._unified_sharding_dict = next(iter(client_sharding_dicts.values()))
-                psrl_logger.info(
-                    f"[nixl-handshake] {self.client_name} received server sharding: "
-                    f"clients={list(client_sharding_dicts)} wait={time.time() - start:.3f}s."
-                )
                 break
-            if time.time() - start > timeout:
+            if time.time() - start > budget:
                 raise TimeoutError("Timeout waiting for server sharding notification.")
             time.sleep(0.1)
         self._unified_sharding_dict_fetched = True
         return self._unified_sharding_dict
 
-    def wait_for_server_info(self, timeout: float = 1200.0):
+    def wait_for_server_info(self, timeout: float | None = None):
         """
         Wait for the server info to be fetched.
         For storage_server mode, wait for the storage server info to be fetched.
         For meta_server mode, wait for all client infos (stored in the server) to be fetched.
         """
         assert self._is_connected, "Not connected to server"
-        timeout = self.metadata_server_info_timeout_s if timeout is None else timeout
         # Wait for all client infos (stored in the server) to be fetched
         if self._all_client_infos_fetched:
             return
+        # `None` selects the configured budget, keeping client and server aligned.
+        budget = self._handshake_timeout if timeout is None else timeout
         start = time.time()
         while True:
             notifs = self.agent.get_new_notifs()
@@ -996,6 +1779,7 @@ class NIXLStorageClient:
                     for client_name, info_bytes in all_client_infos.items():
                         info = NIXLClientInfo.deserialize(info_bytes)
                         self._all_client_infos[client_name] = info
+                        self._release_prepared_dlists(side="remote", target_client=client_name)
                     # Process communication plan
                     if notification_data.get("comm_plan"):
                         self._comm_plan = NIXLCommPlan.deserialize(notification_data["comm_plan"])
@@ -1007,6 +1791,7 @@ class NIXLStorageClient:
                     for client_name, info_bytes in all_client_infos.items():
                         info = NIXLClientInfo.deserialize(info_bytes)
                         self._all_client_infos[client_name] = info
+                        self._release_prepared_dlists(side="remote", target_client=client_name)
                         self._comm_plan = None
                 _t2 = time.time()
                 psrl_logger.info(
@@ -1017,28 +1802,28 @@ class NIXLStorageClient:
                     f"payload_bytes={len(notification_bytes)}"
                 )
                 break
-            if time.time() - start > timeout:
+            if time.time() - start > budget:
                 raise TimeoutError("Timeout waiting for meta server client infos.")
             time.sleep(0.1)
         self._all_client_infos_fetched = True
 
-    def wait_for_server_temp_mappings(self, timeout: float = 1200.0):
+    def wait_for_server_temp_mappings(self, timeout: float | None = None):
         """Wait for the server temporary mappings to be fetched."""
         assert self._is_connected, "Not connected to server"
+        # `None` selects the configured budget, keeping client and server aligned.
+        budget = self._handshake_timeout if timeout is None else timeout
         start = time.time()
         while True:
             notifs = self.agent.get_new_notifs()
             if self.server_name in notifs and notifs[self.server_name]:
                 self._all_temp_mappings = pickle.loads(notifs[self.server_name][0])
                 break
-            if time.time() - start > timeout:
+            if time.time() - start > budget:
                 raise TimeoutError("Timeout waiting for temp mappings.")
             time.sleep(0.1)
 
     def get_local_client_info(self) -> ClientInfoUpdates:
-        """
-        Export registered descriptors for an acknowledged metadata exchange over RPC.
-        """
+        """Export registered descriptors for an acknowledged metadata exchange over RPC."""
         assert self._is_connected, "Not connected to server."
         assert self.local_client_info is not None and self.local_client_info.is_registered, (
             f"Client {self.client_name!r} must register its tensors before exporting metadata."
@@ -1051,32 +1836,567 @@ class NIXLStorageClient:
         }
 
     def update_client_infos(self, updates: ClientInfoUpdates) -> None:
-        """
-        Install remote descriptors before acknowledging a storage transition.
-        """
+        """Install remote descriptors before acknowledging a storage transition."""
         assert self._is_connected, "Not connected to server."
         infos = {name: NIXLClientInfo.deserialize(update["info"]) for name, update in updates.items()}
         mappings = {name: update["temp_mapping"] for name, update in updates.items()}
         self._all_client_infos.update(infos)
         self._all_temp_mappings.update(mappings)
-        # Re-registration changes remote memory keys even when agent identities stay the same.
         for name in updates:
-            self._target_client_connected.pop(name, None)
+            if self._region_mapper is not None:
+                self._region_mapper.forget(name)
+            self._release_prepared_dlists(side="remote", target_client=name)
+            if self._target_client_connected.pop(name, False):
+                self.agent.remove_remote_agent(self._all_client_infos[name].agent_name)
+            self._full_meta_loaded.discard(name)
+            self._drop_pull_engine()
+
+    def send_local_info_to(self, dst_agent_names: list[str]):
+        """Send local client info to specified destination agents.
+
+        Args:
+            dst_agent_names: List of destination agent names.
+        """
+        assert self._is_connected, "Not connected to server"
+        serialized = self.local_client_info.serialize()
+        payload_dict = {
+            self.client_name: {
+                "info": serialized,
+                "temp_mapping": self._temp_desc_bytes_mapping,
+            }
+        }
+        payload = encode(NotifKind.UPDATE_INFO, payload_dict)
+        psrl_logger.info(
+            f"{self.client_name}: client info {len(serialized) / 1e6:.3f} MB "
+            f"(payload {len(payload) / 1e6:.3f} MB) to {len(dst_agent_names)} agent(s)."
+        )
+        for dst_agent_name in dst_agent_names:
+            self.agent.send_notif(dst_agent_name, payload)
+
+    def wait_for_update_infos(self, expected_agents: int, timeout: float | None = None):
+        """Wait for updated client infos from other clients.
+
+        Args:
+            expected_agents: Number of expected client infos to be updated.
+            timeout: Timeout in seconds.
+        """
+        assert self._is_connected, "Not connected to server"
+        psrl_logger.info(f"{self.client_name}: Waiting for {expected_agents} updated client infos...")
+        # `None` selects the configured budget, keeping client and server aligned.
+        budget = self._handshake_timeout if timeout is None else timeout
+        start = time.time()
+        already_recved_agents = set()
+        while len(already_recved_agents) < expected_agents:
+            notifs = self._drain_notifs()
+            for agent_name, notif_list in notifs.items():
+                for notif in notif_list:
+                    # Route on the tag. Peer-diffusion chunk notices share this stream.
+                    parsed = decode(notif)
+                    if parsed is None or parsed.kind is not NotifKind.UPDATE_INFO:
+                        # Handle membership here. Keep any other foreign notice for its consumer.
+                        if not self.handle_membership_notif(agent_name, notif):
+                            self._stash_foreign_notif(agent_name, notif)
+                        continue
+                    for client_name, info_and_temp_mapping in parsed.entries.items():
+                        self._all_client_infos[client_name] = NIXLClientInfo.deserialize(info_and_temp_mapping["info"])
+                        # Drop imported mappings for a re-registered source.
+                        # The next read imports the new handles.
+                        if self._region_mapper is not None:
+                            self._region_mapper.forget(client_name)
+                        # Prepared descriptor lists embed the old remote addresses too.
+                        self._release_prepared_dlists(side="remote", target_client=client_name)
+                        # Re-registered memory carries new keys, so the remote metadata must be loaded again.
+                        if self._target_client_connected.pop(client_name, False):
+                            self.agent.remove_remote_agent(self._all_client_infos[client_name].agent_name)
+                        self._full_meta_loaded.discard(client_name)
+                        self._drop_pull_engine()
+                        self._all_temp_mappings[client_name] = info_and_temp_mapping["temp_mapping"]
+                    already_recved_agents.add(agent_name)
+                    psrl_logger.info(f"Already received {len(already_recved_agents)} agents: {already_recved_agents}")
+            if time.time() - start > budget:
+                raise TimeoutError("Timeout waiting for agents.")
+            time.sleep(0.1)
+
+    def broadcast_update_client_infos(self, dst_agent_names: list[str], update_client_names: list[str]):
+        """Broadcast updated client infos to specified destination agents.
+
+        Args:
+            dst_agent_names: List of destination agent names.
+            update_client_names: List of client names whose infos are to be broadcasted.
+        """
+        payload_dict = {}
+        for client_name in update_client_names:
+            client_info = self._all_client_infos[client_name]
+            client_temp_mapping = self._all_temp_mappings[client_name]
+            payload_dict[client_name] = {"info": client_info.serialize(), "temp_mapping": client_temp_mapping}
+        payload = encode(NotifKind.UPDATE_INFO, payload_dict)
+        for dst_agent_name in dst_agent_names:
+            self.agent.send_notif(dst_agent_name, payload)
+
+    def _should_register_rdma(self) -> bool:
+        """Whether this client must register its tensors with NIXL.
+
+        Registration exists to let a NIC reach these pages. It is needed when this client
+        is on either end of a cross-node transfer, and it is pure overhead when every edge
+        it participates in is same-node and can be served by IPC/peer copy (design 3.7.4).
+        Registering anyway costs one `nixlRegDList` call plus descriptor serialization
+        per region.
+
+        The reader direction is the expensive one to get wrong in the other way. NIXL
+        requires the local side of a transfer to be registered, so a reader may skip only
+        when *every shard it pulls* comes from a same-node source allocation that has an
+        IPC handle. One unexportable buffer a reader never touches does not force it to
+        register. If a skip turns out wrong at transfer time, `ensure_rdma_registered`
+        pays the deferred registration rather than failing.
+
+        PS involvement always registers: the PS transfer path needs serialized
+        descriptors, and its clients are a different data plane.
+
+        Falls back to True when the plan or the client infos are not yet populated:
+        without them we cannot prove every edge is copyable, so the safe answer is to
+        register.
+        """
+        if self._comm_plan is None or not self._all_client_infos:
+            return True
+        plan = self._comm_plan
+        # PS plans still need local descriptors and registration even when every peer is same-node.
+        if plan.push_to_ps_plan.get(self.client_name) or plan.train_pull_from_ps_plan.get(self.client_name):
+            return True
+        from psrl.utils.nixl.registration_policy import (  # noqa: PLC0415
+            all_sources_copyable,
+            needs_rdma_registration,
+        )
+
+        if needs_rdma_registration(plan, self._all_client_infos, self.client_name):
+            return True
+        if self.client_type is not NIXLClientType.PULL_SIDE:
+            return False
+        if getattr(self, "device", None) is None or self.device.type != "cuda":
+            return True  # IPC and peer copy are CUDA primitives. Anything else needs NIXL.
+        copyable, reason = all_sources_copyable(plan, self._all_client_infos, self.client_name)
+        if copyable and not self._sources_peer_reachable(plan):
+            copyable, reason = False, "a same-node GPU is not peer-reachable"
+        if not copyable:
+            psrl_logger.info(f"{self.client_name}: registering RDMA ({reason})")
+        return not copyable
+
+    def _sources_peer_reachable(self, plan) -> bool:
+        """Whether every source's GPU is visible here and connected by a peer path.
+
+        `all_sources_copyable` is plan arithmetic. This is the runtime half of that check.
+        """
+        if not torch.cuda.is_available():
+            return True
+        from psrl.utils.nixl.device_ipc import local_device  # noqa: PLC0415
+        from psrl.utils.nixl.registration_policy import sources_by_reader  # noqa: PLC0415
+
+        local = self.device.index or 0
+        for per_source in sources_by_reader(plan, self.client_name).values():
+            for source in per_source:
+                info = self._all_client_infos.get(source)
+                if info is None:
+                    return False
+                if not info.device_uuid:
+                    continue  # No CUDA identity to check. `ipc_complete` already vouched.
+                target = local_device(info.device_uuid)
+                if target is None:
+                    # Same-node GPUs hidden by `CUDA_VISIBLE_DEVICES` remain IPC reachable.
+                    continue
+                if target.index != local and not torch.cuda.can_device_access_peer(local, target.index):
+                    return False
+        return True
+
+    def _is_reader_of(self, source: str) -> bool:
+        """Whether this client reads from ``source`` according to the comm plan.
+
+        Used to decide whether to load full descriptors or only connection info
+        (E4, design §9c-c). Falls back to True when no plan is present so every
+        unknown caller gets the full metadata and no transfer silently fails.
+        """
+        if self._comm_plan is None:
+            return True
+        from psrl.utils.nixl.registration_policy import descriptor_readers_by_source  # noqa: PLC0415
+
+        # Peer-diffusion followers read their designate too, and `readers_by_source` does not
+        # count them, so a follower would hold only connection info for its designate.
+        rbs = descriptor_readers_by_source(self._comm_plan)
+        for key_readers in rbs.get(source, {}).values():
+            if self.client_name in key_readers:
+                return True
+        return False
 
     def _ensure_client_info_fetched(self, target_client: str):
-        """Ensure connection to target client is established."""
+        """Ensure connection to target client is established.
+
+        Every client loads connection-info bytes to establish the link. Only readers of
+        `target_client` follow up with the full descriptor bytes. Falls back to the full
+        metadata when `conn_info_meta` is empty.
+        """
         if target_client in self._target_client_connected:
             return
         assert target_client in self._all_client_infos, (
             f"Target client {target_client} not found in client infos: {self._all_client_infos.keys()}"
         )
-        meta = self._all_client_infos[target_client].meta
-        try:
-            self.agent.add_remote_agent(meta)
-        except Exception as e:
-            psrl_logger.error(f"Error adding remote agent {target_client}: {e}")
-            raise e
+        info = self._all_client_infos[target_client]
+        if info.conn_info_meta:
+            # Stage 1: every client loads the link bytes.
+            try:
+                self.agent.add_remote_agent(info.conn_info_meta)
+            except Exception as e:
+                psrl_logger.error(f"Error adding remote agent (conn-info) {target_client}: {e}")
+                raise e
+            # Stage 2: only readers load the full descriptor bytes.
+            if self._is_reader_of(target_client):
+                try:
+                    self.agent.add_remote_agent(info.meta)
+                except Exception as e:
+                    psrl_logger.error(f"Error adding remote agent (descriptors) {target_client}: {e}")
+                    raise e
+                self._full_meta_loaded.add(target_client)
+        else:
+            # Meta-only registration publishes `meta` without connection-info bytes.
+            try:
+                self.agent.add_remote_agent(info.meta)
+            except Exception as e:
+                psrl_logger.error(f"Error adding remote agent {target_client}: {e}")
+                raise e
+            self._full_meta_loaded.add(target_client)
         self._target_client_connected[target_client] = True
+
+    def _ensure_full_metadata(self, target_client: str) -> None:
+        """Load the target's full descriptor metadata when this client addresses it.
+
+        The two-stage join loads only the connection bytes for non-readers, because
+        most clients neither read nor write a given peer. A WRITE addresses the
+        target's memory exactly as a READ does, and PS broadcast is the case the comm
+        plan does not describe at all (PS-to-PS), so the writer was left with a link
+        but no rkeys and NIXL answered NIXL_ERR_NOT_FOUND.
+        """
+        loaded = getattr(self, "_full_meta_loaded", None)
+        if loaded is None:
+            loaded = self._full_meta_loaded = set()
+        if target_client in loaded:
+            return
+        info = self._all_client_infos[target_client]
+        if info.meta:
+            self.agent.add_remote_agent(info.meta)
+        loaded.add(target_client)
+
+    def _release_xfer_handle(self, handle, context: str) -> None:
+        """Best-effort release of a NIXL transfer handle that is no longer needed."""
+        if handle is None:
+            return
+        try:
+            self.agent.release_xfer_handle(handle)
+        except Exception as e:
+            psrl_logger.warning(f"{self.client_name}: Failed to release xfer handle ({context}): {e}.")
+
+    def _release_all_xfer_handles(self, context: str) -> None:
+        """Release every tracked transfer handle.
+
+        Callers wait before reaching the sync points that invoke this, so a
+        still-pending handle means a call site forgot to wait. It is released on
+        a best-effort basis so one stuck request cannot block teardown.
+        """
+        if not self.xfer_handles:
+            return
+        for handle_key, handle in list(self.xfer_handles.items()):
+            self._release_xfer_handle(handle, f"{context}: {handle_key!r}")
+        self.xfer_handles = {}
+
+    def _release_prepared_dlists(self, side: str | None = None, target_client: str | None = None) -> None:
+        """Release cached prepared descriptor-list handles, optionally filtered.
+
+        Relies on the sync-point contract: no transfer built from a released list
+        is in flight when this runs.
+        """
+        for cache_key in list(self._prepared_dlists.keys()):
+            if side is not None and cache_key[0] != side:
+                continue
+            if target_client is not None and cache_key[1] != target_client:
+                continue
+            handle, _shard_idxs = self._prepared_dlists.pop(cache_key)
+            try:
+                self.agent.release_dlist_handle(handle)
+            except Exception as e:
+                psrl_logger.warning(f"{self.client_name}: Failed to release prepared dlist {cache_key!r}: {e}.")
+
+    def _await_and_release(
+        self,
+        handle_key: bytes,
+        key: str,
+        tag: str,
+        op_type: str,
+        target_client: str | None,
+        shard_idx: tuple[int, ...] | None,
+        info: NIXLTensorInfo,
+        timeout: float,
+    ) -> None:
+        """Wait for a posted transfer and release its handle.
+
+        ``shard_idx`` is ``None`` for a merged group transfer and the concrete
+        shard index for a per-shard (non-contiguous) transfer. READ transfers
+        through a temporary buffer are copied back to the original tensor here.
+        """
+        handle = self.xfer_handles.pop(handle_key, None)
+        if handle is None:
+            return
+        start = time.time()
+        try:
+            while True:
+                try:
+                    state = self.agent.check_xfer_state(handle)
+                except Exception as e:
+                    raise RuntimeError(
+                        f"Checking transfer state for ({key!r}, {tag!r}, {op_type}, shard {shard_idx!r}) "
+                        f"from {self.client_name!r} to {target_client!r} failed: {e}."
+                    ) from e
+                if state == "ERR":
+                    raise RuntimeError(
+                        f"Transfer error for ({key!r}, {tag!r}, {op_type}, shard {shard_idx!r}) "
+                        f"from {self.client_name!r} to {target_client!r}."
+                    )
+                if state == "DONE":
+                    break
+                if time.time() - start > timeout:
+                    raise TimeoutError(
+                        f"Timed out waiting for transfer ({key!r}, {tag!r}, {op_type}, shard {shard_idx!r}) "
+                        f"from {self.client_name!r} to {target_client!r}."
+                    )
+                time.sleep(0.001)  # 1ms backoff to avoid CPU starvation on PS nodes at large scale
+
+            # For non-contiguous shards, sync data back to the original tensor after READ.
+            if op_type == "READ" and shard_idx is not None:
+                local_pos = info.sharding.shard_indices.index(shard_idx)
+                if info.desc_bytes_list[local_pos] is None:
+                    original_tensor = self._get_local_original_tensor(key, shard_idx)
+                    if original_tensor is None:
+                        raise RuntimeError(f"No original tensor mapping found for key {key!r} shard {shard_idx!r}.")
+                    contiguous_tensor = self._get_local_temp_tensor(key, shard_idx)
+                    if contiguous_tensor is None:
+                        raise RuntimeError(f"No temporary tensor mapping found for key {key!r} shard {shard_idx!r}.")
+                    self._read_contiguous_event_cache[(key, shard_idx)] = torch.cuda.Event()
+                    original_tensor.data.copy_(contiguous_tensor)
+                    self._read_contiguous_event_cache[(key, shard_idx)].record()
+                    psrl_logger.debug(
+                        f"Copied temporary contiguous tensor back to the original non-contiguous tensor "
+                        f"for key {key!r} shard {shard_idx!r}."
+                    )
+
+            if self.enable_nixl_telemetry:
+                # Telemetry needs `NIXL_TELEMETRY_ENABLE=true`, so a missing exporter must not fail the transfer.
+                try:
+                    telem = self.agent.get_xfer_telemetry(handle)
+                    psrl_logger.info(
+                        f"[nixl_telemetry] {self.client_name} key {key!r} to {target_client} shard {shard_idx}: "
+                        f"{telem.totalBytes} bytes, {telem.descCount} descs, "
+                        f"post {telem.postDuration}us, xfer {telem.xferDuration}us."
+                    )
+                except Exception as e:
+                    psrl_logger.debug(f"{self.client_name}: NIXL telemetry unavailable for key {key!r}: {e}.")
+        finally:
+            self._release_xfer_handle(handle, f"({key}, {tag}, {op_type}, shard {shard_idx})")
+
+    def _post_contiguous_group(
+        self,
+        op_type: str,
+        target_agent: str,
+        target_client: str,
+        key: str,
+        tag: str,
+        shards_to_transfer: list[tuple[int, ...]],
+        local_info: NIXLTensorInfo,
+        remote_info: NIXLTensorInfo,
+    ) -> set[tuple[int, ...]]:
+        """Post one NIXL request covering all contiguous shards of a key.
+
+        Returns the shards covered so the caller transfers the remaining
+        non-contiguous shards individually through their temporary buffers.
+        """
+        local_pos_map = {s: i for i, s in enumerate(local_info.sharding.shard_indices)}
+        remote_pos_map = {s: i for i, s in enumerate(remote_info.sharding.shard_indices)}
+        entries: list[tuple[tuple[int, ...], Any, Any]] = []
+        for shard_idx in shards_to_transfer:
+            assert shard_idx in local_pos_map and shard_idx in remote_pos_map, (
+                f"Shard {shard_idx!r} not found in local or remote shards for key {key!r}."
+            )
+            local_pos = local_pos_map[shard_idx]
+            remote_pos = remote_pos_map[shard_idx]
+            local_desc_bytes = local_info.desc_bytes_list[local_pos]
+            if local_desc_bytes is None:
+                continue
+            assert local_info.shard_meta_infos[local_pos].can_xfer_to(remote_info.shard_meta_infos[remote_pos]), (
+                f"Shard meta info mismatch for key {key!r} shard {shard_idx!r}: "
+                f"{local_info.shard_meta_infos[local_pos]!r} != {remote_info.shard_meta_infos[remote_pos]!r}."
+            )
+            remote_desc_bytes = remote_info.desc_bytes_list[remote_pos]
+            if remote_desc_bytes is None:
+                raise RuntimeError(
+                    f"{self.client_name}: Remote descriptor must be contiguous for client transfer, "
+                    f"but key {key!r} shard {shard_idx!r} in {target_client!r} is non-contiguous."
+                )
+            assert local_info.get_shard_size_bytes(local_pos) == remote_info.get_shard_size_bytes(remote_pos), (
+                f"Shard size mismatch for key {key!r} shard {shard_idx!r}: "
+                f"{local_info.get_shard_size_bytes(local_pos)} != {remote_info.get_shard_size_bytes(remote_pos)}."
+            )
+            entries.append(
+                (
+                    shard_idx,
+                    self._deserialize_to_xfer_descs(local_desc_bytes),
+                    self._deserialize_to_xfer_descs(remote_desc_bytes),
+                )
+            )
+        if not entries:
+            return set()
+        local_type = entries[0][1].getType()
+        remote_type = entries[0][2].getType()
+        merged: list[tuple[tuple[int, ...], Any, Any]] = []
+        for entry in entries:
+            _shard_idx, local_desc, remote_desc = entry
+            # Shards that need a descriptor split or a different memory type stay on the
+            # per-shard path. Merging is optional.
+            if local_desc.descCount() != 1 or remote_desc.descCount() != 1:
+                continue
+            if local_desc.getType() != local_type or remote_desc.getType() != remote_type:
+                continue
+            merged.append(entry)
+        if not merged:
+            return set()
+        local_desc_tuples = [local_desc[0] for _, local_desc, _ in merged]
+        remote_desc_tuples = [remote_desc[0] for _, _, remote_desc in merged]
+        group_shard_idxs = [shard_idx for shard_idx, _, _ in merged]
+        group_tag = make_xfer_tag(tag, self.client_name, target_client, key)
+        try:
+            if group_tag not in self.xfer_handles:
+                if self.enable_prepared_dlist:
+                    handle = self._make_prepped_group_xfer(
+                        op_type,
+                        target_agent,
+                        target_client,
+                        key,
+                        group_shard_idxs,
+                        local_type,
+                        remote_type,
+                        group_tag,
+                    )
+                else:
+                    merged_local = nixlBind.nixlXferDList(local_type, local_desc_tuples)
+                    merged_remote = nixlBind.nixlXferDList(remote_type, remote_desc_tuples)
+                    handle = self.agent.initialize_xfer(op_type, merged_local, merged_remote, target_agent, group_tag)
+                self.xfer_handles[group_tag] = handle
+            handle = self.xfer_handles[group_tag]
+        except Exception as e:
+            psrl_logger.warning(
+                f"{self.client_name}: merged {op_type} to {target_client!r} for key {key!r} could not be "
+                f"prepared ({e!r}). Falling back to per-shard transfers."
+            )
+            self.xfer_handles.pop(group_tag, None)
+            return set()
+        if not handle:
+            psrl_logger.warning(
+                f"{self.client_name}: merged {op_type} to {target_client!r} for key {key!r} produced no handle. "
+                "Falling back to per-shard transfers."
+            )
+            self.xfer_handles.pop(group_tag, None)
+            return set()
+        try:
+            state = self.agent.transfer(handle)
+        except Exception as e:
+            psrl_logger.warning(
+                f"{self.client_name}: posting merged {op_type} to {target_client!r} for key {key!r} failed "
+                f"({e!r}). Falling back to per-shard transfers."
+            )
+            self.xfer_handles.pop(group_tag, None)
+            return set()
+        if state == "ERR":
+            psrl_logger.warning(
+                f"{self.client_name}: posting merged {op_type} to {target_client!r} for key {key!r} returned ERR. "
+                "Falling back to per-shard transfers."
+            )
+            self.xfer_handles.pop(group_tag, None)
+            return set()
+        psrl_logger.debug(
+            f"{self.client_name}: Posted client {op_type} group transfer to {target_client!r} "
+            f"for key {key!r} with {len(merged)} merged shards."
+        )
+        return set(group_shard_idxs)
+
+    def _make_prepped_group_xfer(
+        self,
+        op_type: str,
+        target_agent: str,
+        target_client: str,
+        key: str,
+        shard_indices: list[tuple[int, ...]],
+        local_type: int,
+        remote_type: int,
+        notif_msg: bytes,
+    ):
+        """Create a transfer from cached prepared descriptor lists for both sides."""
+        local_handle, local_shards = self._get_or_create_prepared_dlist(
+            "local",
+            target_agent,
+            "",
+            key,
+            local_type,
+            self.local_client_info.get_tensor_info(key),
+        )
+        remote_handle, remote_shards = self._get_or_create_prepared_dlist(
+            "remote",
+            target_agent,
+            target_client,
+            key,
+            remote_type,
+            self._all_client_infos[target_client].get_tensor_info(key),
+        )
+        try:
+            local_indices = [local_shards.index(s) for s in shard_indices]
+            remote_indices = [remote_shards.index(s) for s in shard_indices]
+        except ValueError as e:
+            raise RuntimeError(
+                f"{self.client_name}: Prepared dlist for key {key!r} is missing a requested shard: {e}."
+            ) from e
+        return self.agent.make_prepped_xfer(
+            op_type, local_handle, local_indices, remote_handle, remote_indices, notif_msg
+        )
+
+    def _get_or_create_prepared_dlist(
+        self,
+        side: str,
+        target_agent: str,
+        target_client: str,
+        key: str,
+        mem_type: int,
+        info: NIXLTensorInfo,
+    ):
+        """Return `(prepared_dlist_handle, shard_indices)` for one side, building it on first use."""
+        cache_key = (side, target_client, key, mem_type)
+        cached = self._prepared_dlists.get(cache_key)
+        if cached is not None:
+            return cached
+        desc_tuples, shard_idxs = [], []
+        for pos, shard_idx in enumerate(info.sharding.shard_indices):
+            desc_bytes = info.desc_bytes_list[pos]
+            if desc_bytes is None:
+                continue
+            desc = self._deserialize_to_xfer_descs(desc_bytes)
+            if desc.getType() != mem_type:
+                continue
+            if desc.descCount() != 1:
+                # Served by the per-shard path, not by a prepared group dlist.
+                continue
+            desc_tuples.append(desc[0])
+            shard_idxs.append(shard_idx)
+        if not desc_tuples:
+            raise RuntimeError(
+                f"{self.client_name}: No {side} descriptors of memory type {mem_type!r} found for key {key!r}."
+            )
+        xfer_list = nixlBind.nixlXferDList(mem_type, desc_tuples)
+        agent_name = "NIXL_INIT_AGENT" if side == "local" else target_agent
+        handle = self.agent.prep_xfer_dlist(agent_name, xfer_list)
+        entry = (handle, shard_idxs)
+        self._prepared_dlists[cache_key] = entry
+        return entry
 
     def client_read(
         self,
@@ -1085,9 +2405,12 @@ class NIXLStorageClient:
         key: str,
         tag: str,
         comm_plan: NIXLCommPlan | None = None,
-        merge_and_cache_xfer: bool | None = False,
     ) -> list[tuple[int, ...]]:
         """Read from another client, supports shard alignment and communication plan.
+
+        All contiguous shards of the key are posted as a single merged NIXL
+        request. Non-contiguous shards fall back to one request per shard
+        through their temporary buffers.
 
         Args:
             target_agent: NIXL agent name of the remote worker to read from.
@@ -1098,10 +2421,6 @@ class NIXLStorageClient:
             comm_plan: Optional explicit communication plan overriding
                 ``self._comm_plan``. When ``None`` the stored plan is used.
                 A supplied plan takes precedence.
-            merge_and_cache_xfer: When ``True``, accumulate descriptors into an
-                internal cache for later bulk submission via
-                ``merge_and_finish_cached_xfer()`` instead of posting the
-                transfer immediately.
         """
         plan = comm_plan or self._comm_plan
         planned_shards: list[tuple[int, ...]] | None = None
@@ -1115,9 +2434,13 @@ class NIXLStorageClient:
             if target_client not in pull_plan:
                 return []
             planned_shards = pull_plan[target_client]
-
         self._ensure_client_info_fetched(target_client)
-        remote_info = self._all_client_infos[target_client].get_tensor_info(key)
+        self._ensure_full_metadata(target_client)
+        # A train rank may not hold every key. Check the remote info after the source is known.
+        remote_client_info = self._all_client_infos[target_client]
+        if key not in remote_client_info.tensor_infos:
+            return []
+        remote_info = remote_client_info.get_tensor_info(key)
         local_info = self.local_client_info.get_tensor_info(key)
         if planned_shards is not None:
             shards_to_transfer = planned_shards
@@ -1127,15 +2450,38 @@ class NIXLStorageClient:
             for shard_idx in local_info.sharding.shard_indices:
                 if shard_idx in remote_info.sharding.shard_indices:
                     shards_to_transfer.append(shard_idx)
+        handled_by_group: set[tuple[int, ...]] = set()
+        if self.merge_contiguous_xfer:
+            handled_by_group = self._post_contiguous_group(
+                "READ", target_agent, target_client, key, tag, shards_to_transfer, local_info, remote_info
+            )
+
         for shard_idx in shards_to_transfer:
+            if shard_idx in handled_by_group:
+                continue
             assert (
                 shard_idx in local_info.sharding.shard_indices and shard_idx in remote_info.sharding.shard_indices
             ), f"Shard {shard_idx} not found in local or remote shards for key {key}"
             local_pos = local_info.sharding.shard_indices.index(shard_idx)
             remote_pos = remote_info.sharding.shard_indices.index(shard_idx)
 
+            # The source must hold the version this reader was told to pull.
+            # A missed publish would otherwise return the previous version's bytes.
+            remote_version = remote_info.shard_meta_infos[remote_pos].version
+            expected_version = getattr(self, "_expected_version", None)
+            if expected_version is not None:
+                assert remote_version == expected_version, (
+                    f"version mismatch reading {key} shard {shard_idx} from "
+                    f"{target_client}: expected v{expected_version}, source holds "
+                    f"v{remote_version}" + (" (never published)" if remote_version == -1 else "")
+                )
+            observed = getattr(self, "_observed_versions", None)
+            if observed is not None:
+                observed.add(remote_version)
+
             # For non-contiguous shards, record the running key and shard idx
-            is_contiguous, running_key, running_shard_idx = True, None, None
+            running_key, running_shard_idx = None, None
+            _phase_t0 = time.time()
             # Get local descriptor (check if it's a temporary one)
             local_desc_bytes = local_info.desc_bytes_list[local_pos]
             if local_desc_bytes is not None:
@@ -1144,7 +2490,6 @@ class NIXLStorageClient:
                     f"{local_info.shard_meta_infos[local_pos]} != {remote_info.shard_meta_infos[remote_pos]}"
                 )
             else:
-                is_contiguous = False
                 meta_info = self._temp_meta_mapping[(key, shard_idx)]
                 assert meta_info.can_xfer_to(remote_info.shard_meta_infos[remote_pos]), (
                     f"Temporary shard meta info mismatch for key {key} shard {shard_idx}: "
@@ -1197,11 +2542,12 @@ class NIXLStorageClient:
             )
             local_desc = self._deserialize_to_xfer_descs(local_desc_bytes)
             remote_desc = self._deserialize_to_xfer_descs(remote_desc_bytes)
-            # NOTE(claude): Continue after caching so every shard is processed before return.
-            if merge_and_cache_xfer and is_contiguous:
-                self._cached_xfer_descs.append(("READ", local_desc, remote_desc, target_agent, tag, target_client))
-                continue
+            self._read_phase_us["deserialize"] += (time.time() - _phase_t0) * 1e6
+            _phase_t0 = time.time()
+            local_desc, remote_desc = self._align_desc_counts(local_desc, remote_desc)
+            self._read_phase_us["align"] += (time.time() - _phase_t0) * 1e6
             # Real xfer
+            _phase_t0 = time.time()
             try:
                 if running_key is not None and running_shard_idx is not None:
                     assert (
@@ -1232,6 +2578,8 @@ class NIXLStorageClient:
                     f"{self.client_name} creating client READ transfer to {target_client} failed for "
                     f"key {key} shard {shard_idx}."
                 )
+            self._read_phase_us["initialize"] += (time.time() - _phase_t0) * 1e6
+            _phase_t0 = time.time()
             try:
                 state = self.agent.transfer(handle)
             except Exception as e:
@@ -1239,15 +2587,12 @@ class NIXLStorageClient:
                     f"{self.client_name} posting client READ transfer to {target_client} failed for "
                     f"key {key} shard {shard_idx}: {e}"
                 ) from e
+            self._read_phase_us["transfer"] += (time.time() - _phase_t0) * 1e6
             if state == "ERR":
                 raise RuntimeError(
                     f"{self.client_name} posting client READ transfer to {target_client} failed for "
                     f"key {key} shard {shard_idx}."
                 )
-        # When merging and caching, transfers are deferred to merge_and_finish_cached_xfer.
-        # Return [] so the caller knows there is nothing to wait on immediately.
-        if merge_and_cache_xfer:
-            return []
         return shards_to_transfer
 
     def client_write(
@@ -1257,10 +2602,13 @@ class NIXLStorageClient:
         key: str,
         tag: str,
         comm_plan: NIXLCommPlan | None = None,
-        merge_and_cache_xfer: bool | None = False,
         use_comm_plan: bool = True,
     ) -> list[tuple[int, ...]]:
         """Write to another client, supports shard alignment and communication plan.
+
+        All contiguous shards of the key are posted as a single merged NIXL
+        request. Non-contiguous shards fall back to one request per shard
+        through their temporary buffers.
 
         Args:
             target_agent: NIXL agent name of the remote worker to write to.
@@ -1271,10 +2619,6 @@ class NIXLStorageClient:
             comm_plan: Optional explicit communication plan overriding
                 ``self._comm_plan``. When ``None`` the stored plan is used.
                 A supplied plan takes precedence.
-            merge_and_cache_xfer: When ``True``, accumulate descriptors into an
-                internal cache for later bulk submission via
-                ``merge_and_finish_cached_xfer()`` instead of posting the
-                transfer immediately.
             use_comm_plan: If ``False``, ignore both ``comm_plan`` and the stored
                 ``self._comm_plan`` and fall back to default shard-alignment.
                 Useful when writing to a target that is not covered by the
@@ -1287,9 +2631,13 @@ class NIXLStorageClient:
             if target_client not in push_plan:
                 return []
             planned_shards = push_plan[target_client]
-
         self._ensure_client_info_fetched(target_client)
-        remote_info = self._all_client_infos[target_client].get_tensor_info(key)
+        self._ensure_full_metadata(target_client)
+        # A target that does not hold the key has nothing to receive.
+        remote_client_info = self._all_client_infos[target_client]
+        if key not in remote_client_info.tensor_infos:
+            return []
+        remote_info = remote_client_info.get_tensor_info(key)
         local_info = self.local_client_info.get_tensor_info(key)
         if planned_shards is not None:
             shards_to_transfer = planned_shards
@@ -1299,7 +2647,15 @@ class NIXLStorageClient:
             for shard_idx in local_info.sharding.shard_indices:
                 if shard_idx in remote_info.sharding.shard_indices:
                     shards_to_transfer.append(shard_idx)
+        handled_by_group: set[tuple[int, ...]] = set()
+        if self.merge_contiguous_xfer:
+            handled_by_group = self._post_contiguous_group(
+                "WRITE", target_agent, target_client, key, tag, shards_to_transfer, local_info, remote_info
+            )
+
         for shard_idx in shards_to_transfer:
+            if shard_idx in handled_by_group:
+                continue
             assert (
                 shard_idx in local_info.sharding.shard_indices and shard_idx in remote_info.sharding.shard_indices
             ), f"Shard {shard_idx} not found in local or remote shards for key {key}"
@@ -1307,7 +2663,6 @@ class NIXLStorageClient:
             remote_pos = remote_info.sharding.shard_indices.index(shard_idx)
 
             # Check if local shard is non-contiguous and needs data copying
-            is_contiguous = True
             local_desc_bytes = local_info.desc_bytes_list[local_pos]
             if local_desc_bytes is not None:
                 assert local_info.shard_meta_infos[local_pos].can_xfer_to(remote_info.shard_meta_infos[remote_pos]), (
@@ -1315,7 +2670,6 @@ class NIXLStorageClient:
                     f"{local_info.shard_meta_infos[local_pos]} != {remote_info.shard_meta_infos[remote_pos]}"
                 )
             else:
-                is_contiguous = False
                 meta_info = self._temp_meta_mapping[(key, shard_idx)]
                 assert meta_info.can_xfer_to(remote_info.shard_meta_infos[remote_pos]), (
                     f"Temporary shard meta info mismatch for key {key} shard {shard_idx}: "
@@ -1387,11 +2741,7 @@ class NIXLStorageClient:
             )
             local_desc = self._deserialize_to_xfer_descs(local_desc_bytes)
             remote_desc = self._deserialize_to_xfer_descs(remote_desc_bytes)
-            # NOTE(claude): Use continue (not return) here so all shards are processed before returning.
-            # Returning inside the loop would silently skip all remaining shards for this key.
-            if merge_and_cache_xfer and is_contiguous:
-                self._cached_xfer_descs.append(("WRITE", local_desc, remote_desc, target_agent, tag, target_client))
-                continue
+            local_desc, remote_desc = self._align_desc_counts(local_desc, remote_desc)
             # Real xfer
             try:
                 if (key, shard_idx) in self._write_contiguous_event_cache:
@@ -1425,174 +2775,15 @@ class NIXLStorageClient:
                     f"{self.client_name} posting client WRITE transfer to {target_client} failed for "
                     f"key {key} shard {shard_idx}."
                 )
-        # When merging and caching, transfers are deferred to merge_and_finish_cached_xfer.
-        # Return [] so the caller knows there is nothing to wait on immediately.
-        if merge_and_cache_xfer:
-            return []
         return shards_to_transfer
 
     def clear_intermediate_cached_data(self):
-        """Clear intermediate cached data."""
+        """Clear per-cycle intermediate state and release any leftover handles."""
         self._pinned_slot_running_read_xfer.clear()
         self._pinned_slot_running_write_xfer.clear()
         self._read_contiguous_event_cache.clear()
         self._write_contiguous_event_cache.clear()
-        self.xfer_handles.clear()
-
-    # NOTE(lhy): Merge fragmented transfers into one low level NIXL operation.
-    def merge_and_finish_cached_xfer(self, timeout: float = 1200.0):
-        """Merge and finish cached transfers."""
-        if hasattr(self, "_cached_xfer_descs"):
-            _cached_xfer_descs_by_op_type = {}
-            for (
-                op_type,
-                local_desc,
-                remote_desc,
-                target_agent,
-                tag,
-                target_client,
-            ) in self._cached_xfer_descs:
-                # Group by op_type, target agent and tag
-                if op_type not in _cached_xfer_descs_by_op_type:
-                    _cached_xfer_descs_by_op_type[op_type] = {}
-                if target_client not in _cached_xfer_descs_by_op_type[op_type]:
-                    _cached_xfer_descs_by_op_type[op_type][target_client] = {}
-                assert local_desc.descCount() == 1 and remote_desc.descCount() == 1, (
-                    f"Local and remote descriptor count should be 1, "
-                    f"but found {local_desc.descCount()} and {remote_desc.descCount()} "
-                    f"for op type {op_type} target client {target_client} tag {tag}"
-                )
-                if tag not in _cached_xfer_descs_by_op_type[op_type][target_client]:
-                    _cached_xfer_descs_by_op_type[op_type][target_client][tag] = [
-                        {"mem_type": local_desc.getType(), "descs": [local_desc[0]]},
-                        {"mem_type": remote_desc.getType(), "descs": [remote_desc[0]]},
-                        target_agent,
-                    ]
-                else:
-                    assert (
-                        _cached_xfer_descs_by_op_type[op_type][target_client][tag][0]["mem_type"]
-                        == local_desc.getType()
-                        and _cached_xfer_descs_by_op_type[op_type][target_client][tag][1]["mem_type"]
-                        == remote_desc.getType()
-                    ), (
-                        f"Mem type mismatch for op type {op_type} target client {target_client} tag {tag}: "
-                        f"{_cached_xfer_descs_by_op_type[op_type][target_client][tag][0]['mem_type']} != "
-                        f"{local_desc.getType()} or "
-                        f"{_cached_xfer_descs_by_op_type[op_type][target_client][tag][1]['mem_type']} != "
-                        f"{remote_desc.getType()}"
-                    )
-                    _cached_xfer_descs_by_op_type[op_type][target_client][tag][0]["descs"].append(local_desc[0])
-                    _cached_xfer_descs_by_op_type[op_type][target_client][tag][1]["descs"].append(remote_desc[0])
-                    assert target_agent == _cached_xfer_descs_by_op_type[op_type][target_client][tag][2], (
-                        f"Target agent mismatch for op type {op_type} target client {target_client} tag {tag}: "
-                        f"{target_agent} != {_cached_xfer_descs_by_op_type[op_type][target_client][tag][2]}"
-                    )
-            for op_type, target_client_dict in _cached_xfer_descs_by_op_type.items():
-                for target_client, tag_dict in target_client_dict.items():
-                    for tag, xfer_desc_meta in tag_dict.items():
-                        (
-                            merged_local_desc_dict,
-                            merged_remote_desc_dict,
-                            target_agent,
-                        ) = (
-                            xfer_desc_meta[0],
-                            xfer_desc_meta[1],
-                            xfer_desc_meta[2],
-                        )
-                        try:
-                            merged_local_desc = nixlBind.nixlXferDList(
-                                merged_local_desc_dict["mem_type"],
-                                merged_local_desc_dict["descs"],
-                            )
-                            merged_remote_desc = nixlBind.nixlXferDList(
-                                merged_remote_desc_dict["mem_type"],
-                                merged_remote_desc_dict["descs"],
-                            )
-                            start_time = time.time()
-                            handle = self.agent.initialize_xfer(
-                                op_type,
-                                merged_local_desc,
-                                merged_remote_desc,
-                                target_agent,
-                                make_xfer_tag(
-                                    tag,
-                                    self.client_name,
-                                    target_client,
-                                    f"merged_xfer_for_{tag}",
-                                ),
-                            )
-                            end_time = time.time()
-                            psrl_logger.debug(
-                                f"{self.client_name} created client {op_type} transfer to {target_client} "
-                                f"for tag {tag} with {merged_local_desc.descCount()} merged descriptors, "
-                                f"time: {end_time - start_time}s"
-                            )
-                        except Exception as e:
-                            raise RuntimeError(
-                                f"{self.client_name} creating client {op_type} transfer to {target_client} failed "
-                                f"for tag {tag} with {merged_local_desc.descCount()} merged descriptors: {e}, "
-                                f"local desc with type {merged_local_desc.getType()}: "
-                                f"{[merged_local_desc[i] for i in range(merged_local_desc.descCount())]}, "
-                                f"remote desc with type {merged_remote_desc.getType()}: "
-                                f"{[merged_remote_desc[i] for i in range(merged_remote_desc.descCount())]}, "
-                                f"target agent: {target_agent}"
-                            ) from e
-                        if not handle:
-                            raise RuntimeError(
-                                f"{self.client_name} creating client {op_type} transfer to {target_client} failed "
-                                f"for tag {tag} with {merged_local_desc.descCount()} merged descriptors."
-                            )
-                        start_time = time.time()
-                        try:
-                            state = self.agent.transfer(handle)
-                        except Exception as e:
-                            raise RuntimeError(
-                                f"{self.client_name} posting client {op_type} transfer to {target_client} failed "
-                                f"for tag {tag} with {merged_local_desc.descCount()} merged descriptors: {e}, "
-                                f"local desc with type {merged_local_desc.getType()}: "
-                                f"{[merged_local_desc[i] for i in range(merged_local_desc.descCount())]}, "
-                                f"remote desc with type {merged_remote_desc.getType()}: "
-                                f"{[merged_remote_desc[i] for i in range(merged_remote_desc.descCount())]}, "
-                                f"target agent: {target_agent}"
-                            ) from e
-                        end_time = time.time()
-                        psrl_logger.info(
-                            f"{self.client_name} posted client {op_type} transfer to {target_client} for tag {tag} "
-                            f"with {merged_local_desc.descCount()} merged descriptors, time: {end_time - start_time}s"
-                        )
-                        if state == "ERR":
-                            raise RuntimeError(
-                                f"{self.client_name} posting client {op_type} transfer to {target_client} failed "
-                                f"for tag {tag} with {merged_local_desc.descCount()} merged descriptors."
-                            )
-                        start = time.time()
-                        while True:
-                            try:
-                                state = self.agent.check_xfer_state(handle)
-                            except Exception as e:
-                                raise RuntimeError(
-                                    f"Checking merged transfer state for ({op_type}, {target_client}, {tag}) "
-                                    f"from {self.client_name} failed: {e}"
-                                ) from e
-                            if state == "ERR":
-                                raise RuntimeError(
-                                    f"Merged transfer error for ({op_type}, {target_client}, {tag}) "
-                                    f"from {self.client_name}"
-                                )
-                            elif state == "DONE":
-                                break
-                            if time.time() - start > timeout:
-                                raise TimeoutError(
-                                    f"Timeout waiting for merged transfer ({op_type}, {target_client}, {tag}) "
-                                    f"from {self.client_name}"
-                                )
-                            time.sleep(0.001)  # 1ms backoff to avoid CPU starvation at large scale
-                        end = time.time()
-                        psrl_logger.debug(
-                            f"{self.client_name} finished client {op_type} transfer to {target_client} for tag {tag} "
-                            f"with {merged_local_desc.descCount()} merged descriptors, time: {end - start}s"
-                        )
-            self._cached_xfer_descs = []
+        self._release_all_xfer_handles("clear_intermediate_cached_data")
 
     def wait(
         self,
@@ -1600,67 +2791,36 @@ class NIXLStorageClient:
         tag: str,
         op_type: str,
         target_client: str | None = None,
-        shard_idx: int | None = None,
+        shard_idx: tuple[int, ...] | None = None,
         timeout: float = 1800.0,
     ):
+        """Wait for the transfer(s) of a key and release their handles.
+
+        With ``shard_idx=None`` this waits for the merged contiguous group and
+        every per-shard non-contiguous transfer of the key. With a concrete
+        ``shard_idx`` it waits only for that shard's request (used for pinned
+        temp-buffer slot reuse).
         """
-        Wait for a transfer to be completed.
-        """
-        # Shard tag, wait for all shards
         info = self.local_client_info.get_tensor_info(key)
-        waiting_shard_indices = [shard_idx] if shard_idx is not None else info.sharding.shard_indices
-        for shard_idx in waiting_shard_indices:
-            handle = self.xfer_handles.get(make_xfer_tag(tag, self.client_name, target_client, key, shard_idx))
-            if handle is None:
+        if shard_idx is not None:
+            handle_key = make_xfer_tag(tag, self.client_name, target_client, key, shard_idx)
+            if handle_key in self.xfer_handles:
+                self._await_and_release(handle_key, key, tag, op_type, target_client, shard_idx, info, timeout)
+            else:
                 psrl_logger.debug(
                     f"Transfer ({key}, {tag}, {op_type}, shard {shard_idx}) "
                     f"from {self.client_name} to {target_client} not found, continue"
                 )
-                continue  # This shard did not do transfer
-            start = time.time()
-            while True:
-                try:
-                    state = self.agent.check_xfer_state(handle)
-                except Exception as e:
-                    raise RuntimeError(
-                        f"Checking transfer state for ({key}, {tag}, {op_type}, shard {shard_idx}) "
-                        f"from {self.client_name} to {target_client} failed: {e}"
-                    ) from e
-                if state == "ERR":
-                    raise RuntimeError(
-                        f"Transfer error for ({key}, {tag}, {op_type}, shard {shard_idx}) "
-                        f"from {self.client_name} to {target_client}"
-                    )
-                elif state == "DONE":
-                    # For non-contiguous shards, sync data back to original tensor after READ
-                    if op_type == "READ":
-                        local_pos = info.sharding.shard_indices.index(shard_idx)
-                        if info.desc_bytes_list[local_pos] is None:
-                            # Non-contiguous shard: copy data from temporary to original
-                            original_tensor = self._get_local_original_tensor(key, shard_idx)
-                            if original_tensor is None:
-                                raise RuntimeError(f"No original tensor mapping found for key {key} shard {shard_idx}")
-                            contiguous_tensor = self._get_local_temp_tensor(key, shard_idx)
-                            if contiguous_tensor is None:
-                                raise RuntimeError(
-                                    f"No temporary tensor mapping found for key {key} shard {shard_idx}"
-                                )
-                            # Copy data from temporary contiguous tensor back to original non-contiguous tensor
-                            self._read_contiguous_event_cache[(key, shard_idx)] = torch.cuda.Event()
-                            original_tensor.data.copy_(contiguous_tensor)
-                            self._read_contiguous_event_cache[(key, shard_idx)].record()
-                            psrl_logger.debug(
-                                f"Copied data from temporary contiguous tensor to original "
-                                f"non-contiguous tensor for key {key} shard {shard_idx}"
-                            )
-                    self.xfer_handles.pop(make_xfer_tag(tag, self.client_name, target_client, key, shard_idx))
-                    break
-                if time.time() - start > timeout:
-                    raise TimeoutError(
-                        f"Timeout waiting for transfer ({key}, {tag}, {op_type}, shard {shard_idx}) "
-                        f"from {self.client_name} to {target_client}"
-                    )
-                time.sleep(0.001)  # 1ms backoff to avoid CPU starvation on PS nodes at large scale
+            return
+
+        # Whole-key wait: the merged contiguous group first, then any per-shard transfers.
+        group_key = make_xfer_tag(tag, self.client_name, target_client, key)
+        if group_key in self.xfer_handles:
+            self._await_and_release(group_key, key, tag, op_type, target_client, None, info, timeout)
+        for shard in info.sharding.shard_indices:
+            handle_key = make_xfer_tag(tag, self.client_name, target_client, key, shard)
+            if handle_key in self.xfer_handles:
+                self._await_and_release(handle_key, key, tag, op_type, target_client, shard, info, timeout)
 
     def load_state_dict_into_registered_tensors(
         self,
@@ -1697,7 +2857,13 @@ class NIXLStorageClient:
                 if dst_sample is not None:
                     dst_tensor_sample = dst_sample
                     break
-            if dst_tensor_sample is not None and dst_tensor_sample.ndim != src_tensor.ndim:
+            # A grouped MoE source is already shard-shaped, so there is no full tensor to
+            # reconstruct and no rank mismatch to repair.
+            if (
+                dst_tensor_sample is not None
+                and not isinstance(src_tensor, GroupedShards)
+                and dst_tensor_sample.ndim != src_tensor.ndim
+            ):
                 # Reconstruct full unsharded 3D shape from the registered shard shape.
                 full_shape = list(dst_tensor_sample.shape)
                 for dim, count in sharding.shard_mesh.items():
@@ -1715,8 +2881,8 @@ class NIXLStorageClient:
                     src_shards.append(shard)
             else:
                 # Produce the same shards that were registered.
-                # For the default (no-op) sharding this returns [src_tensor] as-is.
-                src_shards = sharding.get_local_sharded_tensors(src_tensor)
+                # A grouped MoE key is already split across storages.
+                src_shards = local_shards_of(src_tensor, sharding)
 
             assert len(src_shards) == len(sharding.shard_indices), (
                 f"[{self.client_name}] key={key!r}: sharding produced {len(src_shards)} shards "
@@ -1808,7 +2974,10 @@ class NIXLStorageClient:
                 )
 
     def shutdown(self):
-        # Release temporary memory first
+        # Release handles before their backing memory is deregistered, so no
+        # stale-generation handle can outlive the remote metadata teardown.
+        self._release_all_xfer_handles("shutdown")
+        self._release_prepared_dlists()
         self._deregister_all_descs()
 
 
@@ -1839,13 +3008,24 @@ class NIXLMultiStorageClients:
         self.device = torch.device("cuda:0" if use_gpu else "cpu")
         self.server_ip = nixl_config.server_ip
         self.server_port = nixl_config.server_port
+        # Same budget as the single client and the meta server. Without it the handshake
+        # waits below raise AttributeError rather than timing out.
+        self._handshake_timeout = float(getattr(nixl_config, "handshake_timeout_s", 1800.0))
         # Initialize NIXL agent
         from psrl.utils.nixl.port_scanner import get_port_scanner
 
         worker_ip = get_worker_info()[0]
         port_scanner = get_port_scanner(worker_ip)
         self.client_port = ray.get(port_scanner.find_free_port.remote())
-        self.agent = nixl_agent(self.agent_name, nixl_agent_config(True, True, self.client_port))
+        self.agent = nixl_agent(
+            self.agent_name,
+            nixl_agent_config(
+                enable_prog_thread=True,
+                enable_listen_thread=True,
+                listen_port=self.client_port,
+                capture_telemetry=bool(nixl_config.get("capture_telemetry", False)),
+            ),
+        )
 
         # Initialize multi clients
         self.multi_clients: list[NIXLStorageClient] = []
@@ -1865,6 +3045,10 @@ class NIXLMultiStorageClients:
                 )
             )
 
+        # They share one NIXL agent, so an eviction by any of them applies to all.
+        for client in self.multi_clients:
+            client._agent_siblings = self.multi_clients
+
         self._is_connected = False
         self._multi_unified_sharding_dicts_fetched = False
 
@@ -1874,49 +3058,27 @@ class NIXLMultiStorageClients:
                 return client
         raise ValueError(f"Client {client_name} not found")
 
-    def release_temp_memory(self):
-        for client in self.multi_clients:
-            client.release_temp_memory()
-
-    def connect_to_server(self, timeout: float = 1200.0):
+    def connect_to_server(self, timeout: float | None = None):
         assert not self._is_connected, "Already connected to server"
-        psrl_logger.info(
-            f"[nixl-handshake] {self.agent_name} connect start: "
-            f"clients={self.multi_client_names} "
-            f"server={self.server_name} {self.server_ip}:{self.server_port} "
-            f"local_ip={get_local_ip()} client_port={self.client_port}."
-        )
-        t0 = time.time()
         self.agent.fetch_remote_metadata(self.server_name, self.server_ip, self.server_port)
-        t_fetch = time.time()
         self.agent.send_local_metadata(self.server_ip, self.server_port)
-        t_send = time.time()
+        # `None` selects the configured budget, keeping client and server aligned.
+        budget = self._handshake_timeout if timeout is None else timeout
+        start = time.time()
         ready = False
         while not ready:
             ready = self.agent.check_remote_metadata(self.server_name)
-            if time.time() - t_send > timeout:
+            if time.time() - start > budget:
                 raise TimeoutError("Timeout waiting for server metadata to be fetched and connected.")
             time.sleep(0.1)
         self._is_connected = True
         for client in self.multi_clients:
             client._is_connected = True
-        # NOTE(yfzhao): Same one-way readiness as NIXLStorageClient.connect_to_server.
-        psrl_logger.info(
-            f"[nixl-handshake] {self.agent_name} connect done: "
-            f"fetch_md={t_fetch - t0:.3f}s send_local_md={t_send - t_fetch:.3f}s "
-            f"wait_server_md={time.time() - t_send:.3f}s "
-            f"server_md_ready={ready}."
-        )
 
     def send_local_sharding(self, multi_sharding_dicts: dict[str, dict[str, NIXLSharding]]):
         assert self._is_connected, "Not connected to server"
         # multi_sharding_dicts: {client_name: {key: NIXLSharding}}
-        payload = pickle.dumps(multi_sharding_dicts)
-        psrl_logger.info(
-            f"[nixl-handshake] {self.agent_name} send_local_sharding: "
-            f"clients={list(multi_sharding_dicts)} payload_bytes={len(payload)}."
-        )
-        self.agent.send_notif(self.server_name, payload)
+        self.agent.send_notif(self.server_name, encode(NotifKind.SHARDING, multi_sharding_dicts))
 
     def send_local_info(self):
         assert self._is_connected, "Not connected to server"
@@ -1924,7 +3086,10 @@ class NIXLMultiStorageClients:
             assert client.local_client_info is not None, "Local client info not registered"
         self.agent.send_notif(
             self.server_name,
-            pickle.dumps({client.client_name: client.local_client_info.serialize() for client in self.multi_clients}),
+            encode(
+                NotifKind.CLIENT_INFO,
+                {client.client_name: client.local_client_info.serialize() for client in self.multi_clients},
+            ),
         )
 
     def send_local_temp_mapping(self):
@@ -1933,11 +3098,16 @@ class NIXLMultiStorageClients:
             assert client._temp_desc_bytes_mapping is not None, "Temp desc bytes mapping not registered"
         self.agent.send_notif(
             self.server_name,
-            pickle.dumps({client.client_name: client._temp_desc_bytes_mapping for client in self.multi_clients}),
+            encode(
+                NotifKind.TEMP_MAPPING,
+                {client.client_name: client._temp_desc_bytes_mapping for client in self.multi_clients},
+            ),
         )
 
-    def wait_for_server_sharding(self, timeout: float = 1200.0):
+    def wait_for_server_sharding(self, timeout: float | None = None):
         assert self._is_connected, "Not connected to server"
+        # `None` selects the configured budget, keeping client and server aligned.
+        budget = self._handshake_timeout if timeout is None else timeout
         start = time.time()
         if self._multi_unified_sharding_dicts_fetched:
             return
@@ -1955,18 +3125,14 @@ class NIXLMultiStorageClients:
                     self.multi_clients[
                         self.multi_client_names.index(client_name)
                     ]._unified_sharding_dict = sharding_dict
-                psrl_logger.info(
-                    f"[nixl-handshake] {self.agent_name} received server sharding: "
-                    f"clients={list(client_sharding_dicts)} wait={time.time() - start:.3f}s."
-                )
                 break
-            if time.time() - start > timeout:
+            if time.time() - start > budget:
                 raise TimeoutError("Timeout waiting for server sharding notification.")
             time.sleep(0.1)
         self._multi_unified_sharding_dicts_fetched = True
         return {client.client_name: client._unified_sharding_dict for client in self.multi_clients}
 
-    def wait_for_server_info(self, timeout: float = 1200.0):
+    def wait_for_server_info(self, timeout: float | None = None):
         assert self._is_connected, "Not connected to server"
         self.multi_clients[0].wait_for_server_info(timeout)
         if len(self.multi_clients) > 1:
@@ -1974,18 +3140,26 @@ class NIXLMultiStorageClients:
                 client._all_client_infos = self.multi_clients[0]._all_client_infos
                 client._comm_plan = self.multi_clients[0]._comm_plan
                 client._all_client_infos_fetched = True
+                client._release_prepared_dlists(side="remote")
 
-    def wait_for_server_temp_mappings(self, timeout: float = 1200.0):
+    def wait_for_server_temp_mappings(self, timeout: float | None = None):
         assert self._is_connected, "Not connected to server"
         self.multi_clients[0].wait_for_server_temp_mappings(timeout)
         if len(self.multi_clients) > 1:
             for client in self.multi_clients[1:]:
                 client._all_temp_mappings = self.multi_clients[0]._all_temp_mappings
 
+    def wait_for_update_infos(self, expected_agents: int, timeout: float | None = None):
+        assert self._is_connected, "Not connected to server"
+        self.multi_clients[0].wait_for_update_infos(expected_agents, timeout)
+        if len(self.multi_clients) > 1:
+            for client in self.multi_clients[1:]:
+                client._all_client_infos = self.multi_clients[0]._all_client_infos
+                client._all_temp_mappings = self.multi_clients[0]._all_temp_mappings
+                client._release_prepared_dlists(side="remote")
+
     def update_client_infos(self, updates: ClientInfoUpdates) -> None:
-        """
-        Install updated descriptors in every client sharing this agent.
-        """
+        """Install updated descriptors in every client sharing this agent."""
         assert self._is_connected, "Not connected to server."
         self.multi_clients[0].update_client_infos(updates)
         if len(self.multi_clients) > 1:
@@ -1993,7 +3167,17 @@ class NIXLMultiStorageClients:
                 client._all_client_infos = self.multi_clients[0]._all_client_infos
                 client._all_temp_mappings = self.multi_clients[0]._all_temp_mappings
                 for name in updates:
-                    client._target_client_connected.pop(name, None)
+                    if client._region_mapper is not None:
+                        client._region_mapper.forget(name)
+                    client._release_prepared_dlists(side="remote", target_client=name)
+                    if client._target_client_connected.pop(name, False):
+                        client.agent.remove_remote_agent(client._all_client_infos[name].agent_name)
+                    client._full_meta_loaded.discard(name)
+                    client._drop_pull_engine()
+
+    def broadcast_update_client_infos(self, dst_agent_names: list[str], update_client_names: list[str]):
+        assert self._is_connected, "Not connected to server"
+        self.multi_clients[0].broadcast_update_client_infos(dst_agent_names, update_client_names)
 
     def client_read(
         self,
@@ -2029,43 +3213,17 @@ class NIXLMultiStorageClients:
         tag: str,
         op_type: str,
         target_client: str | None = None,
+        shard_idx: tuple[int, ...] | None = None,
         timeout: float = 1200.0,
     ):
         assert self._is_connected, "Not connected to server"
         client = self.get_client_by_name(cur_client)
-        client.wait(key, tag, op_type, target_client=target_client, timeout=timeout)
+        client.wait(key, tag, op_type, target_client=target_client, shard_idx=shard_idx, timeout=timeout)
 
     def log_shard_info(self, label: str = "", max_elements: int = 8):
         """Call log_shard_info on every sub-client."""
         for client in self.multi_clients:
             client.log_shard_info(label=label, max_elements=max_elements)
-
-    def load_state_dict_into_clients(
-        self,
-        state_dict: dict[str, torch.Tensor],
-        shared: bool = True,
-    ) -> None:
-        """
-        Load *state_dict* weights into all registered sub-clients.
-
-        When *shared* is True (train and gen clients point at the same
-        underlying buffers), write the state dictionary only once into the first
-        client because the other client's
-        ``_original_tensor_mapping`` tensors share the same storage.
-
-        When *shared* is False each client receives an independent copy via
-        its own ``load_state_dict_into_registered_tensors`` call.
-
-        Args:
-            state_dict: ``{param_name: torch.Tensor}`` weights to load.
-            shared: Whether train/gen clients share underlying buffers.
-        """
-        if shared:
-            # Only the first client needs a copy because the others share storage.
-            self.multi_clients[0].load_state_dict_into_registered_tensors(state_dict)
-        else:
-            for client in self.multi_clients:
-                client.load_state_dict_into_registered_tensors(state_dict)
 
     def shutdown(self):
         # TODO(lhy): Avoid duplicate releases when clients share memory.

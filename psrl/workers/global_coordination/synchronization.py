@@ -70,7 +70,14 @@ class WeightSynchronization:
                         and self.config.psrl.rollout_coordination.partial_rollout.enable
                     ):
                         await self.drain(model, replica_ids)
-                    pulls = [model.replicas[rid].server.pull_model_for_sync.remote(version) for rid in replica_ids]
+                    if self.config.psrl.ps_mode == "nixl_direct":
+                        epoch, participants = model.next_sync_scope(replica_ids)
+                        pulls = [
+                            model.replicas[rid].server.pull_model_for_sync.remote(version, epoch, participants)
+                            for rid in replica_ids
+                        ]
+                    else:
+                        pulls = [model.replicas[rid].server.pull_model_for_sync.remote(version) for rid in replica_ids]
                     await self.gateway.publish_versions(model, build_weight_version_updates(instances, version))
                     for iid in instances:
                         model.target_versions[iid] = version

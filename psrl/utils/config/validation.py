@@ -17,7 +17,51 @@ from psrl.utils.agent.thinking import (
 )
 from psrl.utils.common.chat_template import resolve_chat_template_value
 from psrl.utils.config.deployment_mode import resolve_deployment_mode, validate_trainer_sleep_optimizer_offload
+from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
 from psrl.utils.sampler_distribution import SamplerCapture
+
+_DTYPE_ALIASES = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}
+
+
+def _normalise_dtype(dtype) -> str:
+    return _DTYPE_ALIASES.get(str(dtype), str(dtype))
+
+
+def resolve_train_model_dtype(config: DictConfig) -> str:
+    """Return the dtype the trainer actually stores parameters in."""
+    strategy = config.train_actor_rollout_ref.actor.strategy
+    if strategy == "megatron":
+        return "bf16"
+    engine = config.train_actor_rollout_ref.actor.get("engine", {}) or {}
+    return str(engine.get("model_dtype", "fp32"))
+
+
+def validate_direct_supply_constraints(config: DictConfig) -> None:
+    """Reject deployments that sleep the train ranks `nixl_direct` rollouts read."""
+    if has_ps_data_plane(config.psrl.ps_mode):
+        return
+    assert not config.psrl.get("lmcache", {}).get("enable_p2p", False), (
+        "psrl.lmcache.enable_p2p requires a parameter server and cannot be used with ps_mode=nixl_direct."
+    )
+    assert not config.psrl.colocate_validate_and_train, (
+        "psrl.ps_mode=nixl_direct requires psrl.colocate_validate_and_train=False. "
+        "Colocated validation sleeps the train ranks that rollouts read."
+    )
+
+
+def resolve_direct_supply_config(config: DictConfig) -> None:
+    """Record publish dtypes and resolve the write gate for `nixl_direct`."""
+    if config.psrl.ps_mode != "nixl_direct":
+        return
+    nixl = config.psrl.nixl
+    with open_dict(nixl):
+        nixl.publish_train_dtype = resolve_train_model_dtype(config)
+        nixl.publish_rollout_dtype = str(config.gen_actor_rollout_ref.rollout.dtype)
+        decided = nixl.get("await_write_gate", "auto")
+        if not isinstance(decided, bool):
+            nixl.await_write_gate = _normalise_dtype(nixl.publish_train_dtype) == _normalise_dtype(
+                nixl.publish_rollout_dtype
+            )
 
 
 def resolve_fine_grain_chunk_size(config, dp_size: int) -> tuple[str, int]:
@@ -135,7 +179,7 @@ def validate_nixl_actor_offload(config: DictConfig) -> None:
     """
     Keep FSDP actor storage stable while NIXL holds registered parameter views.
     """
-    if config.psrl.ps_mode not in ("nixl_cpu", "nixl_gpu"):
+    if not uses_nixl(config.psrl.ps_mode):
         return
     actor = config.train_actor_rollout_ref.actor
     if actor.strategy not in ("fsdp", "fsdp2"):
@@ -275,6 +319,7 @@ def validate_config(
     """
 
     resolve_deployment_mode(config)
+    resolve_direct_supply_config(config)
     validate_nixl_actor_offload(config)
     validate_reward_loops(config)
     validate_opd_config(config)
@@ -424,14 +469,15 @@ def validate_config(
             )
 
     # Check NIXL compatibility
-    if config.psrl.ps_mode == "nixl_cpu" or config.psrl.ps_mode == "nixl_gpu":
+    if uses_nixl(config.psrl.ps_mode):
         assert config.psrl.nixl.server_ip == config.psrl.ps_manager_ip, (
-            "PSManager IP and NIXL server IP must be the same"
+            "PSManager IP and NIXL server IP must be the same."
         )
         assert config.train_actor_rollout_ref.actor.strategy != "fsdp", (
-            "FSDP1 is not supported for NIXL because it uses flat_param"
+            "FSDP1 is not supported for NIXL because it uses flat_param."
         )
-        print(f"NOTICE: NIXL is enabled. Actor strategy used is {config.train_actor_rollout_ref.actor.strategy}")
+        validate_direct_supply_constraints(config)
+        print(f"NOTICE: NIXL is enabled. Actor strategy used is {config.train_actor_rollout_ref.actor.strategy}.")
 
     # Check validate mode
     if not config.psrl.colocate_validate_and_train:

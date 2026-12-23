@@ -1,4 +1,5 @@
 import logging
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -9,6 +10,7 @@ from torch import Tensor
 from torch.distributed.tensor import DTensor
 
 from psrl.utils.common.http_utils import find_available_port
+from psrl.utils.common.worker_naming import gen_client_name, train_client_name
 from psrl.utils.logger import (
     EventType,
     get_ps_logger,
@@ -17,6 +19,8 @@ from psrl.utils.logger import (
     log_single_event,
 )
 from psrl.utils.nixl import NIXLMetaServer
+from psrl.utils.nixl.notifications import NotifKind, encode
+from psrl.utils.ps_mode import uses_nixl
 from psrl.utils.ray import add_busy_polling_lock
 from psrl.workers.gen.utils import INVALID_ROLLOUT_INSTANCE_ID, RolloutInstanceId
 from psrl.workers.ps.broadcast import build_broadcast_plan
@@ -27,6 +31,7 @@ from psrl.workers.ps.staleness_controller import (
     EntryInfo,
     StalenessInventory,
 )
+from psrl.workers.ps.write_state import Admission, Commit, WriteState
 
 psrl_logger = get_ps_logger()
 
@@ -122,6 +127,10 @@ class PSManager(RequestStatusTracker):
 
         self._exclusive_push_locked = False
         self._shared_pull_count = 0
+        self._nixl_version_holders: frozenset[str] = frozenset()
+        self._write_state = WriteState(version=self.model_store.version_tag)
+        self._write_gate_enabled = self.psrl_config.nixl.get("await_write_gate", False) is True
+        self._preempt_ack_timeout_s = float(self.psrl_config.nixl.get("preempt_ack_timeout_ms", 100)) / 1e3
 
         self.grpc_state_server = None
         self.grpc_state_port: int | None = None
@@ -894,27 +903,36 @@ class PSManager(RequestStatusTracker):
         rollout_instance_ids: RolloutInstanceId | list[RolloutInstanceId],
     ):
         """Update the rollout instance model version to the latest model version."""
+        self._update_rollout_instance_model_version_tag(rollout_instance_ids)
+
+    def _update_rollout_instance_model_version_tag(
+        self,
+        rollout_instance_ids: RolloutInstanceId | list[RolloutInstanceId],
+        version: int | None = None,
+    ):
+        """Record `version` (default: the latest published one) for these instances."""
         if not isinstance(rollout_instance_ids, list):
             rollout_instance_ids = [rollout_instance_ids]
 
+        target = self.model_store.version_tag if version is None else int(version)
         for rollout_instance_id in rollout_instance_ids:
             assert rollout_instance_id in self.rollout_instance_tracker, (
                 f"Unregistered rollout instance: {rollout_instance_id}."
             )
+            if self._write_gate_enabled:
+                self._write_state.record_published(rollout_instance_id, target)
 
-            if self.rollout_instance_tracker[rollout_instance_id].version_tag != self.model_store.version_tag:
+            if self.rollout_instance_tracker[rollout_instance_id].version_tag != target:
                 # NOTE(lhy): The coordinator is unnecessary when initialization keeps the version at zero.
                 assert self.rollout_coordinator is not None, (
                     "Rollout coordinator is not set. Please set it before updating rollout instance model version."
                 )
-                self.rollout_instance_tracker[rollout_instance_id].version_tag = self.model_store.version_tag
+                self.rollout_instance_tracker[rollout_instance_id].version_tag = target
                 self.rollout_coordinator.set_rollout_instance_model_version.remote(
                     rollout_instance_id=rollout_instance_id,
-                    version_tag=self.model_store.version_tag,
+                    version_tag=target,
                 )
-                psrl_logger.info(
-                    f"Updated rollout instance: {rollout_instance_id}. Model version: {self.model_store.version_tag}."
-                )
+                psrl_logger.info(f"Updated rollout instance: {rollout_instance_id}. Model version: {target}.")
 
     # ------- PS NIXL CONTROL PLANE -------
 
@@ -996,6 +1014,16 @@ class PSManager(RequestStatusTracker):
         if self.psrl_config.broadcast_init.enabled:
             self.enable_broadcast_init_on_server()
 
+    def bind_direct_supply_sources(self, train_world_size: int) -> None:
+        """Name the train ranks as the pull sources for `ps_mode=nixl_direct`."""
+        self.ps_nixl_agent_names = [train_client_name(rank) for rank in range(train_world_size)]
+        self.ps_nixl_train_storage_client_names = list(self.ps_nixl_agent_names)
+        self.ps_nixl_gen_storage_client_names = list(self.ps_nixl_agent_names)
+        self._nixl_version_holders = frozenset(self.ps_nixl_agent_names)
+        psrl_logger.info(
+            f"Direct supply pull sources are the {train_world_size} train ranks {self.ps_nixl_agent_names}."
+        )
+
     def enable_broadcast_init_on_server(self) -> None:
         """
         Report that broadcast initialization was enabled during meta server construction.
@@ -1073,6 +1101,18 @@ class PSManager(RequestStatusTracker):
         )
         return self.ps_nixl_gen_storage_client_names
 
+    @_state_locked
+    def get_nixl_version_state(self) -> tuple[int, frozenset[str], frozenset[int], int, str]:
+        """Return the model version, holders, invalid versions, write epoch, and write state."""
+        version = self.model_store.version_tag if self.model_store is not None else 0
+        return (
+            version,
+            self._nixl_version_holders,
+            frozenset(),
+            self._write_state.epoch,
+            self._write_state.state,
+        )
+
     def get_ps_nixl_train_storage_client_name_for_node(self, node_id: str) -> str | None:
         """
         Return the NIXL train storage client name for the PS worker on the given node.
@@ -1115,24 +1155,157 @@ class PSManager(RequestStatusTracker):
         assert self._exclusive_push_locked, "Exclusive push lock is not locked"
         self._exclusive_push_locked = False
 
-    def _try_acquire_shared_pull_lock(self) -> bool:
-        """
-        Try to acquire the shared pull lock.
-        Returns True if acquired, False if a push is in progress.
+    def _try_acquire_shared_pull_lock(
+        self,
+        rollout_instance_id: RolloutInstanceId | None = None,
+        version: int | None = None,
+    ) -> int | None:
+        """Admit a pull and return the writer epoch it must carry to commit.
 
-        This method ensures that:
-        - No push is in progress (_exclusive_push_locked == False)
-        Multiple pull operations can run concurrently.
+        Returns `None` while an exclusive push holds the lock, while the write gate is
+        closed, or while this instance is pinned as a repair holder. Without the gate the
+        sentinel `-1` is returned so callers still see a successful admission, because `0`
+        is a valid epoch.
         """
         if self._exclusive_push_locked:
-            return False
+            return None
+        epoch = -1
+        if self._write_gate_enabled:
+            if rollout_instance_id is None:
+                return None
+            admission: Admission = self._write_state.begin_pull(
+                rollout_instance_id,
+                self.model_store.version_tag if version is None else version,
+            )
+            if not admission.admitted:
+                psrl_logger.debug(f"Pull admission denied for {rollout_instance_id}: {admission.reason}.")
+                return None
+            epoch = admission.token.start_epoch if admission.token is not None else -1
         self._shared_pull_count += 1
-        return True
+        return epoch
 
-    def _release_shared_pull_lock(self):
-        """Release the shared pull lock."""
+    def _release_shared_pull_lock(self, rollout_instance_id: RolloutInstanceId | None = None):
+        """Release the shared pull lock, abandoning the pull token it admitted."""
         assert self._shared_pull_count > 0, "Shared pull lock count is already 0"
         self._shared_pull_count -= 1
+        if self._write_gate_enabled and rollout_instance_id is not None:
+            self._write_state.abort_pull(rollout_instance_id)
+
+    def finish_shared_pull(
+        self,
+        rollout_instance_ids: RolloutInstanceId | list[RolloutInstanceId] | None = None,
+        repaired: bool = False,
+        reader: RolloutInstanceId | None = None,
+        pull_epoch: int | None = None,
+        landed_version: int | None = None,
+    ) -> int | None:
+        """Commit a pull's version and release its shared lock in one round trip."""
+        version: int | None = None
+        token_reader = reader
+        if token_reader is None and rollout_instance_ids is not None:
+            ids = rollout_instance_ids if isinstance(rollout_instance_ids, list) else [rollout_instance_ids]
+            token_reader = ids[0] if ids else None
+        try:
+            if self._write_gate_enabled and token_reader is not None:
+                decision: Commit = self._write_state.finish_pull(
+                    token_reader,
+                    repaired=repaired,
+                    pull_epoch=pull_epoch,
+                    landed_version=landed_version,
+                )
+                if not decision.accepted:
+                    psrl_logger.warning(
+                        f"Pull commit rejected for {token_reader}: {decision.reason}. "
+                        "The instance holds bytes from more than one version and must re-pull."
+                    )
+                    return None
+                if rollout_instance_ids is not None:
+                    version = decision.version
+                    self._update_rollout_instance_model_version_tag(
+                        rollout_instance_ids,
+                        version=self.model_store.version_tag if version is None else version,
+                    )
+                return version
+            if rollout_instance_ids is not None:
+                version = self.pull_model_state_dict_nixl(rollout_instance_ids)
+        finally:
+            self._release_shared_pull_lock(token_reader)
+        return version
+
+    def _send_preempts(self, batch) -> None:
+        """Tell every in-flight reader that its trainer source is about to be overwritten."""
+        if self.nixl_meta_server is None or not batch.readers:
+            return
+        infos = self.nixl_meta_server.client_infos
+        holders_by_node: dict[str, list[str]] = {}
+        for instance in batch.holders:
+            holder = gen_client_name(instance[0], instance[1])
+            holder_info = infos.get(holder)
+            if holder_info is not None:
+                holders_by_node.setdefault(holder_info.node_ip, []).append(holder)
+        for instance in batch.readers:
+            client = gen_client_name(instance[0], instance[1])
+            info = infos.get(client)
+            if info is None or not info.agent_name:
+                psrl_logger.warning(f"Write gate could not preempt {client}: no NIXL agent metadata.")
+                continue
+            holders = [holder for holder in holders_by_node.get(info.node_ip, ()) if holder != client]
+            payload = encode(
+                NotifKind.PULL_PREEMPT,
+                {
+                    client: {
+                        "epoch": batch.epoch,
+                        "version": batch.version,
+                        "holders": holders,
+                    }
+                },
+            )
+            self.nixl_meta_server.agent.send_notif(info.agent_name, payload)
+
+    def _drain_preempt_acks(self, epoch: int) -> None:
+        """Record preemption acknowledgements that arrived for `epoch`."""
+        if self.nixl_meta_server is not None:
+            self.nixl_meta_server.drain_pull_acks(epoch, self._write_state.ack)
+
+    @_state_locked
+    def begin_write(self) -> int | None:
+        """Close the current version and preempt its readers before the optimizer writes."""
+        if not self._write_gate_enabled:
+            return None
+        batch = self._write_state.begin_write()
+        started = time.time()
+        self._send_preempts(batch)
+        deadline = started + self._preempt_ack_timeout_s
+        while time.time() < deadline:
+            self._drain_preempt_acks(batch.epoch)
+            if len(self._write_state.acked(batch.epoch)) >= len(batch.readers):
+                break
+            time.sleep(0.0005)
+        self._drain_preempt_acks(batch.epoch)
+        self._write_state.start_writing()
+        psrl_logger.info(
+            f"Write gate closed: epoch={batch.epoch}, version={batch.version}, "
+            f"preempted={len(batch.readers)}, acknowledged={len(self._write_state.acked(batch.epoch))}, "
+            f"holders={len(batch.holders)}, waited_ms={(time.time() - started) * 1e3:.2f}."
+        )
+        return batch.epoch
+
+    def abort_write(self) -> None:
+        """Keep the version closed after a failed update. The next write recovers."""
+        if self._write_gate_enabled:
+            self._write_state.abort_write()
+
+    def get_write_state(self) -> dict:
+        """Return write-gate epoch, state, holders, and in-flight readers."""
+        return {
+            "enabled": self._write_gate_enabled,
+            "version": self._write_state.version,
+            "epoch": self._write_state.epoch,
+            "state": self._write_state.state,
+            "inflight": sorted(self._write_state.inflight()),
+            "holders": sorted(self._write_state.holders(self._write_state.version)),
+            "acked": sorted(self._write_state.acked(self._write_state.epoch)),
+        }
 
     @_state_locked
     def init_model_version_for_resume(self, version: int):
@@ -1147,6 +1320,7 @@ class PSManager(RequestStatusTracker):
             version (int): The version to initialize to (typically `checkpoint_step-1`).
         """
         self.model_store = ModelStore(version_tag=version)
+        self._write_state.publish(version)
         if self.rollout_coordinator is not None:
             self.rollout_coordinator.init_ps_model_version.remote(version)
         psrl_logger.info(f"Initialized model version for resume: {version}")
@@ -1216,6 +1390,9 @@ class PSManager(RequestStatusTracker):
         self.model_store = ModelStore(
             version_tag=version_tag,
         )
+        self._write_state.publish(version_tag)
+        if self.ps_nixl_train_storage_client_names:
+            self._nixl_version_holders = frozenset(self.ps_nixl_train_storage_client_names)
         if version_tag > 0:
             self.maybe_delete_buffer(version_tag - 1)
         self.rollout_coordinator.set_ps_model_version.remote(version_tag)
@@ -1285,12 +1462,11 @@ class PSManager(RequestStatusTracker):
     @_state_locked
     def pull_model_state_dict_nixl(self, rollout_instance_ids: RolloutInstanceId | list[RolloutInstanceId]):
         """
-        Pull the latest model state dict from PS via NIXL. Only used in 'nixl_cpu' or 'nixl_gpu' mode.
-        This only updates the version tag of the model state dict pulled from the PS.
-        The actual model state dict is stored in the PS worker group.
+        Record the version tag of the model pulled over NIXL.
+        The actual bytes stay in the PS workers or, under direct supply, in train ranks.
         """
-        assert self.psrl_config.ps_mode == "nixl_cpu" or self.psrl_config.ps_mode == "nixl_gpu", (
-            "pull_model_state_dict_nixl should only be used in 'nixl_cpu' or 'nixl_gpu' mode."
+        assert uses_nixl(self.psrl_config.ps_mode), (
+            f"pull_model_state_dict_nixl needs a NIXL transport, got ps_mode={self.psrl_config.ps_mode!r}."
         )
         assert self.model_store is not None, "Model instance is not initialized."
 
@@ -1304,3 +1480,4 @@ class PSManager(RequestStatusTracker):
             event_type=EventType.PULL,
         )
         self._update_rollout_instance_model_version_tag_to_latest(rollout_instance_ids)
+        return self.model_store.version_tag

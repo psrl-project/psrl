@@ -1,7 +1,7 @@
 import pickle
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache
 
@@ -64,6 +64,7 @@ class NIXLSharding:
         memo[id(self)] = new_obj  # avoid circular reference
         new_obj.shard_mesh = deepcopy(self.shard_mesh, memo)
         new_obj.shard_indices = deepcopy(self.shard_indices, memo)
+        new_obj._local_shard_mesh = deepcopy(self._local_shard_mesh, memo)
         return new_obj
 
     @property
@@ -420,15 +421,26 @@ class NIXLShardMetaInfo:
     shape: torch.Size
     stride: tuple[int, ...]
     is_contiguous: bool
+    is_strided_expressible: bool = False
+    # Weight version these bytes belong to (-1 = registered but unpublished).
+    version: int = -1
 
     def serialize(self) -> tuple:
         """
         Serialize the shard metadata to a compact primitive tuple.
 
         Returns:
-            tuple: ``(dtype_str, device_str, shape_tuple, stride, is_contiguous)``
+            tuple: ``(dtype_str, device_str, shape_tuple, stride, is_contiguous, is_strided_expressible, version)``
         """
-        return (str(self.dtype), str(self.device), tuple(self.shape), self.stride, self.is_contiguous)
+        return (
+            str(self.dtype),
+            str(self.device),
+            tuple(self.shape),
+            self.stride,
+            self.is_contiguous,
+            self.is_strided_expressible,
+            self.version,
+        )
 
     @staticmethod
     def deserialize(t: tuple) -> "NIXLShardMetaInfo":
@@ -447,12 +459,17 @@ class NIXLShardMetaInfo:
             shape=torch.Size(t[2]),
             stride=t[3],
             is_contiguous=t[4],
+            is_strided_expressible=t[5],
+            version=t[6],
         )
 
     def can_xfer_to(self, other: "NIXLShardMetaInfo") -> bool:
-        """Check if the shard can be transferred to another shard"""
-        # xfer from non-contiguous shards is not supported
-        return self.is_contiguous and self.dtype == other.dtype and self.shape == other.shape
+        """Return whether this shard can be transferred directly to ``other``."""
+        return (
+            self.dtype == other.dtype
+            and self.shape == other.shape
+            and (self.is_contiguous or self.is_strided_expressible)
+        )
 
 
 @dataclass
@@ -463,6 +480,12 @@ class NIXLTensorInfo:
     temp_desc_bytes_list: list[bytes]  # Descriptors for temp tensor of non-contiguous shards
     sharding: NIXLSharding  # Sharding information
     shard_meta_infos: list[NIXLShardMetaInfo]  # Metadata for each shard
+    # Reader-side byte addresses, element strides, and registered allocation bases.
+    read_addrs: list[int | None] = field(default_factory=list)
+    read_strides: list[tuple[int, ...] | None] = field(default_factory=list)
+    read_bases: list[int | None] = field(default_factory=list)
+    mem_type: str = "cuda"
+    device_id: int = 0
 
     def __repr__(self):
         # Only show the type and length of desc_bytes_list
@@ -538,6 +561,14 @@ class NIXLClientInfo:
     meta: bytes  # agent metadata
     client_group_id: int = -1  # -1 is the default client group
     is_registered: bool = False
+    agent_name: str = ""
+    device_uuid: str = ""
+    # CUDA IPC handle per registered allocation base: {base_addr: (handle, nbytes)}.
+    ipc_regions: dict[int, tuple[object, int]] = field(default_factory=dict)
+    ipc_complete: bool = False
+    ipc_missing: frozenset[int] = field(default_factory=frozenset)
+    # Connection-info-only agent metadata without region descriptors.
+    conn_info_meta: bytes = b""
 
     def get_tensor_info(self, key):
         """Get tensor descriptor info for specific key"""
