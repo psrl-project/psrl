@@ -803,7 +803,6 @@ class vLLMWorkerExtension:
         self.local_sharding_dict = None
         self.param_sync_plan = ParamSyncPlan()
         self.psrl_instance_id = int(replica_idx)
-        self.pulled_version: set[int] = set()
         # Initialize the NIXL client
         self.nixl_storage_client = NIXLStorageClient(
             client_name=gen_client_name(replica_idx, self.get_instance_local_rank()),
@@ -1038,7 +1037,6 @@ class vLLMWorkerExtension:
             # self.nixl_storage_client.wait(key, "gen_pull", "READ", target_client=target_client_name)
         wait_elapsed_s = time.perf_counter() - wait_start
         finish_start = time.perf_counter()
-        self.nixl_storage_client.merge_and_finish_cached_xfer()
         self.cuda_synchronize()
         raw_fingerprint = self._capture_weight_fingerprint(
             stage="rollout_after_raw_pull",
@@ -1093,9 +1091,9 @@ class vLLMWorkerExtension:
         pull_epoch: int | None = None,
         model_version: int = -1,
         fingerprint_options: dict | None = None,
-    ):
+    ) -> dict:
         """Pull latest weights through the NIXL pull engine for direct supply."""
-        from psrl.utils.nixl.pull_engine import ChunkUnavailable, PullPreempted, PullVerdict, TornPull
+        from psrl.utils.nixl.pull_engine import ChunkUnavailable, PullPreempted, TornPull
 
         self.pull_times = getattr(self, "pull_times", 0) + 1
         participants = None
@@ -1120,19 +1118,16 @@ class vLLMWorkerExtension:
             )
             if unavailable.dead:
                 self.nixl_storage_client.pull_engine().mark_unavailable(unavailable.dead)
-            self.pulled_version = set()
-            return PullVerdict(landed=False, versions=frozenset(), reason="unavailable")
+            return {"landed": False, "versions": frozenset(), "reason": "unavailable", "repaired": False}
         except TornPull as torn:
             psrl_logger.warning(f"{self.nixl_storage_client.client_name}: pull {self.pull_times} torn: {torn}.")
-            self.pulled_version = set()
-            return PullVerdict(landed=False, versions=frozenset(), reason="torn")
+            return {"landed": False, "versions": frozenset(), "reason": "torn", "repaired": False}
         except PullPreempted as preempted:
             psrl_logger.warning(
                 f"{self.nixl_storage_client.client_name}: pull {self.pull_times} could not be "
                 f"repaired after preemption: {preempted}."
             )
-            self.pulled_version = set()
-            return PullVerdict(landed=False, versions=frozenset(), reason="preempted")
+            return {"landed": False, "versions": frozenset(), "reason": "preempted", "repaired": False}
         if report.failed_sources:
             self.nixl_storage_client.pull_engine().mark_unavailable(report.failed_sources)
         self.cuda_synchronize()
@@ -1148,32 +1143,26 @@ class vLLMWorkerExtension:
             model_version=model_version,
             options=fingerprint_options,
         )
-        self.pulled_version = set(report.versions)
-        if len(report.versions) > 1:
+        versions = frozenset(report.versions)
+        if len(versions) > 1:
             psrl_logger.warning(
                 f"{self.nixl_storage_client.client_name}: pull {self.pull_times} assembled shards from "
-                f"versions {sorted(report.versions)}."
+                f"versions {sorted(versions)}."
             )
-            return PullVerdict(landed=False, versions=frozenset(report.versions), reason="torn")
+            return {"landed": False, "versions": versions, "reason": "torn", "repaired": False}
         psrl_logger.info(
             f"{self.nixl_storage_client.client_name}: pull {self.pull_times} (epoch {epoch}) took "
             f"{report.seconds:.3f}s."
         )
-        verdict = PullVerdict(landed=True, versions=frozenset(report.versions), repaired=report.repaired)
-        verdict_payload = {
-            "landed": verdict.landed,
-            "versions": verdict.versions,
-            "reason": verdict.reason,
-            "repaired": verdict.repaired,
+        return {
+            "landed": True,
+            "versions": versions,
+            "reason": None,
+            "repaired": report.repaired,
             "model_version": model_version,
             "raw_fingerprint": raw_fingerprint,
             "final_fingerprint": final_fingerprint,
         }
-        return verdict_payload
-
-    def pulled_version_set(self) -> set[int]:
-        """Return versions the last pull read."""
-        return set(getattr(self, "pulled_version", set()))
 
     def get_total_kv_cache_tokens(self) -> int:
         """Total KV-cache token capacity of this instance, post-allocation.

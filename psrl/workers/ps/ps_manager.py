@@ -1102,13 +1102,12 @@ class PSManager(RequestStatusTracker):
         return self.ps_nixl_gen_storage_client_names
 
     @_state_locked
-    def get_nixl_version_state(self) -> tuple[int, frozenset[str], frozenset[int], int, str]:
-        """Return the model version, holders, invalid versions, write epoch, and write state."""
+    def get_nixl_version_state(self) -> tuple[int, frozenset[str], int, str]:
+        """Return the model version, holders, write epoch, and write state."""
         version = self.model_store.version_tag if self.model_store is not None else 0
         return (
             version,
             self._nixl_version_holders,
-            frozenset(),
             self._write_state.epoch,
             self._write_state.state,
         )
@@ -1262,11 +1261,6 @@ class PSManager(RequestStatusTracker):
             )
             self.nixl_meta_server.agent.send_notif(info.agent_name, payload)
 
-    def _drain_preempt_acks(self, epoch: int) -> None:
-        """Record preemption acknowledgements that arrived for `epoch`."""
-        if self.nixl_meta_server is not None:
-            self.nixl_meta_server.drain_pull_acks(epoch, self._write_state.ack)
-
     @_state_locked
     def begin_write(self) -> int | None:
         """Close the current version and preempt its readers before the optimizer writes."""
@@ -1277,11 +1271,13 @@ class PSManager(RequestStatusTracker):
         self._send_preempts(batch)
         deadline = started + self._preempt_ack_timeout_s
         while time.time() < deadline:
-            self._drain_preempt_acks(batch.epoch)
+            if self.nixl_meta_server is not None:
+                self.nixl_meta_server.drain_pull_acks(self._write_state.ack)
             if len(self._write_state.acked(batch.epoch)) >= len(batch.readers):
                 break
             time.sleep(0.0005)
-        self._drain_preempt_acks(batch.epoch)
+        if self.nixl_meta_server is not None:
+            self.nixl_meta_server.drain_pull_acks(self._write_state.ack)
         self._write_state.start_writing()
         psrl_logger.info(
             f"Write gate closed: epoch={batch.epoch}, version={batch.version}, "
@@ -1294,18 +1290,6 @@ class PSManager(RequestStatusTracker):
         """Keep the version closed after a failed update. The next write recovers."""
         if self._write_gate_enabled:
             self._write_state.abort_write()
-
-    def get_write_state(self) -> dict:
-        """Return write-gate epoch, state, holders, and in-flight readers."""
-        return {
-            "enabled": self._write_gate_enabled,
-            "version": self._write_state.version,
-            "epoch": self._write_state.epoch,
-            "state": self._write_state.state,
-            "inflight": sorted(self._write_state.inflight()),
-            "holders": sorted(self._write_state.holders(self._write_state.version)),
-            "acked": sorted(self._write_state.acked(self._write_state.epoch)),
-        }
 
     @_state_locked
     def init_model_version_for_resume(self, version: int):

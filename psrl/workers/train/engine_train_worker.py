@@ -662,12 +662,9 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
         manager.__class__ = PSRL_PerRankMegatronCheckpointManager
         psrl_logger.info("Installed per-rank Megatron checkpoint manager.")
 
-    def _write_gate_enabled_here(self) -> bool:
-        return self._is_actor and self.actor is not None and self.psrl_config.nixl.get("await_write_gate") is True
-
     def _install_optimizer_write_gate(self) -> None:
         """Close the pulled version before the optimizer writes its parameters."""
-        if not self._write_gate_enabled_here():
+        if not (self._is_actor and self.actor is not None and self.psrl_config.nixl.get("await_write_gate") is True):
             return
         engine = self.actor.engine
         if getattr(engine, "_psrl_write_gate_installed", False):
@@ -685,7 +682,7 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
 
     def _open_write_gate_once(self) -> None:
         """Announce the upcoming write once per update, then synchronize actor ranks."""
-        if self._write_gate_open or not self._write_gate_enabled_here():
+        if self._write_gate_open:
             return
         if self.is_train_representative_rank:
             ray.get(self.train_interface.ps_manager_handle.begin_write.remote())

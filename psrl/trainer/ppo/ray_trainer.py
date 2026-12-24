@@ -1569,7 +1569,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             # so actor cold-boot overlapped with gateway boot).
             ray.get(actor_nixl_futures)
             psrl_logger.info("Initialized NIXL client in actor worker group")
-            self.actor_wg.init_model(self._nixl_actor_init_mode())
+            self.actor_wg.init_model("empty" if has_ps_data_plane(self.config.psrl.ps_mode) else "full")
             ray.get(self.actor_wg.execute_all_async("nixl_convert_params"))
             ray.get(self.actor_wg.execute_all_async("nixl_sleep", "meta"))
 
@@ -1593,7 +1593,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
 
             psrl_logger.info("Initializing actor model")
             self.actor_wg = all_wg["actor"]
-            self.actor_wg.init_model(self._nixl_actor_init_mode())
+            self.actor_wg.init_model("empty" if has_ps_data_plane(self.config.psrl.ps_mode) else "full")
             actor_nixl_futures = self.actor_wg.execute_all_async("init_nixl_client")
             ray.get(actor_nixl_futures)
             ray.get(self.actor_wg.execute_all_async("nixl_convert_params"))
@@ -2182,10 +2182,6 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
 
         self.replay_buffer.start_polling()
         psrl_logger.info("ReplayBuffer polling started after init_workers() completed.")
-
-    def _nixl_actor_init_mode(self) -> str:
-        """Empty init is enough when a PS holds the checkpoint. Direct supply needs full weights."""
-        return "empty" if has_ps_data_plane(self.config.psrl.ps_mode) else "full"
 
     def _pull_initial_policy_weights(self):
         """Populate only the policy workers whose GPU storage is currently mapped."""

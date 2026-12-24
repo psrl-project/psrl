@@ -20,12 +20,6 @@ from psrl.utils.config.deployment_mode import resolve_deployment_mode, validate_
 from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
 from psrl.utils.sampler_distribution import SamplerCapture
 
-_DTYPE_ALIASES = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}
-
-
-def _normalise_dtype(dtype) -> str:
-    return _DTYPE_ALIASES.get(str(dtype), str(dtype))
-
 
 def resolve_train_model_dtype(config: DictConfig) -> str:
     """Return the dtype the trainer actually stores parameters in."""
@@ -59,9 +53,10 @@ def resolve_direct_supply_config(config: DictConfig) -> None:
         nixl.publish_rollout_dtype = str(config.gen_actor_rollout_ref.rollout.dtype)
         decided = nixl.get("await_write_gate", "auto")
         if not isinstance(decided, bool):
-            nixl.await_write_gate = _normalise_dtype(nixl.publish_train_dtype) == _normalise_dtype(
-                nixl.publish_rollout_dtype
-            )
+            aliases = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}
+            train_dtype = aliases.get(nixl.publish_train_dtype, nixl.publish_train_dtype)
+            rollout_dtype = aliases.get(nixl.publish_rollout_dtype, nixl.publish_rollout_dtype)
+            nixl.await_write_gate = train_dtype == rollout_dtype
 
 
 def resolve_fine_grain_chunk_size(config, dp_size: int) -> tuple[str, int]:

@@ -33,16 +33,11 @@ class PSRL_PerRankMegatronCheckpointManager(MegatronCheckpointManager):
         import verl.utils.checkpoint.megatron_checkpoint_manager as verl_manager
 
         original = verl_manager.load_dist_checkpointing
-        verl_manager.load_dist_checkpointing = _load_per_rank
+        verl_manager.load_dist_checkpointing = lambda sharded_state_dict, ckpt_dir, **_kw: load_megatron_checkpoint(
+            sharded_state_dict=sharded_state_dict,
+            ckpt_dir=ckpt_dir,
+        )
         try:
             return super().load_checkpoint(*args, **kwargs)
         finally:
             verl_manager.load_dist_checkpointing = original
-
-
-def _load_per_rank(sharded_state_dict, ckpt_dir, **kwargs):
-    """Adapter matching `load_dist_checkpointing` keyword shape."""
-    return load_megatron_checkpoint(
-        sharded_state_dict=sharded_state_dict,
-        ckpt_dir=ckpt_dir,
-    )

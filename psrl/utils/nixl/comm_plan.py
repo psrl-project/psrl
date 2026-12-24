@@ -99,10 +99,6 @@ class NIXLCommPlan:
         """Return same-node wanters of ``(key, shard)`` ordered with designate first."""
         return self.peer_groups.get(pull_client, {}).get(key, {}).get(shard, ())
 
-    def get_peer_shards(self, pull_client: str, key: str) -> dict[tuple[int, ...], tuple[str, ...]]:
-        """Return every shard of ``key`` that has a peer group for ``pull_client``."""
-        return self.peer_groups.get(pull_client, {}).get(key, {})
-
     def peer_group_members(self, pull_client: str) -> set[str]:
         """Return every client sharing any peer group with ``pull_client``."""
         return {
@@ -139,18 +135,6 @@ class NIXLCommPlan:
             if key in key_plans and ps_client in key_plans[key]:
                 result[pull_client] = key_plans[key][ps_client]
         return result
-
-
-def merge_comm_plans(plans: list[NIXLCommPlan]) -> NIXLCommPlan:
-    """Merge disjoint per-model communication plans into one."""
-    merged = NIXLCommPlan(push_to_ps_plan={}, rollout_pull_from_ps_plan={}, train_pull_from_ps_plan={}, peer_groups={})
-    for plan in plans:
-        for name in ("push_to_ps_plan", "rollout_pull_from_ps_plan", "train_pull_from_ps_plan", "peer_groups"):
-            target, source = getattr(merged, name), getattr(plan, name)
-            clash = set(target).intersection(source)
-            assert not clash, f"{name}: {sorted(clash)} appear in two models' plans."
-            target.update(source)
-    return merged
 
 
 class CommunicationPlanner:

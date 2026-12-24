@@ -156,19 +156,3 @@ def group_expert_tensors(
         grouped_sharding[grouped_key] = NIXLSharding(shard_mesh=mesh, shard_indices=[indices[i] for i in order])
 
     return ExpertGrouping(state_dict=grouped_state, sharding_dict=grouped_sharding, num_groups=len(buckets))
-
-
-def grouping_report(keys: list[str]) -> dict[str, float | int]:
-    """Count how many per-expert keys collapse into grouped keys."""
-    expert_keys = [key for key in keys if _EXPERT_KEY.match(key)]
-    groups = {
-        f"{match['prefix']}.experts.{match['projection']}" for key in expert_keys if (match := _EXPERT_KEY.match(key))
-    }
-    keys_before = len(keys)
-    keys_after = keys_before - len(expert_keys) + len(groups)
-    return {
-        "keys_before": keys_before,
-        "keys_after": keys_after,
-        "reduction": (keys_before / keys_after) if keys_after else 1.0,
-        "expert_groups": len(groups),
-    }

@@ -15,7 +15,7 @@ from psrl.utils.converter.model_mappings import (
     reshape_q_to_5d,
     reshape_qkv_to_3d,
 )
-from psrl.utils.nixl.moe_grouping import group_expert_tensors, grouping_report
+from psrl.utils.nixl.moe_grouping import group_expert_tensors
 from psrl.utils.nixl.nixl_spec import NIXLSharding
 
 psrl_logger = logging.getLogger(__file__)
@@ -48,13 +48,14 @@ class BaseConverter(ABC):
 
         grouping = group_expert_tensors(state_dict, sharding_dict, num_experts=num_experts)
         if grouping.num_groups:
-            report = grouping_report(list(state_dict))
+            keys_before = len(state_dict)
+            keys_after = len(grouping.state_dict)
             psrl_logger.info(
                 "MoE grouping reduced %s keys to %s (%.1fx) across %s expert groups.",
-                report["keys_before"],
-                report["keys_after"],
-                report["reduction"],
-                report["expert_groups"],
+                keys_before,
+                keys_after,
+                (keys_before / keys_after) if keys_after else 1.0,
+                grouping.num_groups,
             )
         return grouping.state_dict, grouping.sharding_dict
 

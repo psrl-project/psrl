@@ -25,7 +25,7 @@ import torch
 from psrl.utils.nixl.device_ipc import local_device
 from psrl.utils.nixl.network_topology import get_local_ip
 from psrl.utils.nixl.nixl_spec import NIXLClientType
-from psrl.utils.nixl.read_geometry import coalesce, pair_runs, view_runs
+from psrl.utils.nixl.read_geometry import coalesce, contiguous_strides, pair_runs, view_runs
 
 if TYPE_CHECKING:
     from psrl.utils.nixl.client import NIXLStorageClient
@@ -33,17 +33,8 @@ if TYPE_CHECKING:
 psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "INFO"))
 
-# Cost model used only to rank strategies. Posting one descriptor costs a few microseconds.
-SECONDS_PER_DESCRIPTOR = 3e-6
-BYTES_PER_SECOND = 25e9
-# A key whose merged direct read needs at most this many descriptors per shard is read in place.
-DIRECT_DESCRIPTORS_PER_SHARD = 64
 # Staged items start on this alignment so every dtype view of the pool is legal.
 _ALIGN = 256
-# Signal chunk carried by per-pull notifications. Wave `w` is ready as chunk `_READY + w`.
-_READY = 1
-
-_NIXL_MEM = {"cuda": "VRAM", "cpu": "DRAM", "VRAM": "VRAM", "DRAM": "DRAM"}
 
 
 @dataclass
@@ -81,11 +72,9 @@ class _Spec:
 class _Handle:
     source: str
     handle: object
-    descriptors: int
     nbytes: int
     #: Keys whose bytes this request covers, so a preemption can classify what completed.
     keys: frozenset[str] = frozenset()
-    posted_at: float = 0.0
     #: A staged round reads into the staging pool, so the pool must outlive the request.
     reads_pool: bool = False
 
@@ -102,18 +91,14 @@ class _Phase:
     #: Every key this phase reads, including the ones served by same-device copies.
     keys: frozenset[str] = frozenset()
     versions: set[int] = field(default_factory=set)
-    descriptors: int = 0
-    nbytes: int = 0
-    staged_bytes: int = 0
     ipc: list[tuple[torch.Tensor, torch.Tensor]] = field(default_factory=list)
-    ipc_bytes: int = 0
 
 
 class ChunkUnavailable(RuntimeError):
     """
     Some keys have no live train source. Raised before any byte moves, so the rollout's weights are untouched.
 
-    The caller keeps generating at its current version (design 3.5.7, D6).
+    The caller keeps generating at its current version.
     """
 
     def __init__(self, client: str, keys: list[str], dead: set[str]):
@@ -124,51 +109,21 @@ class ChunkUnavailable(RuntimeError):
         )
 
 
-@dataclass(frozen=True)
-class PullVerdict:
-    """What one pull left the instance holding (design §3.4 version equality).
-
-    Returned across the `collective_rpc` boundary, so it holds primitives rather than a
-    tensor or a client. A caller distinguishes three ends because the response differs.
-    `landed` means one version arrived and is still valid. `torn` means shards came from
-    more than one version, which only another whole pull repairs. Neither means no byte
-    was written (D6), so the instance is consistent at the version it already had.
-    """
-
-    landed: bool
-    versions: frozenset[int]
-    #: Why this pull did not land: "torn", "invalidated", "unavailable", or "preempted".
-    reason: str | None = None
-    #: The pull was preempted by an optimizer write and completed by re-reading its
-    #: unfinished keys from certified same-node holders of the same version.
-    repaired: bool = False
-
-    @property
-    def torn(self) -> bool:
-        return self.reason == "torn"
-
-
 class TornPull(RuntimeError):
     """
     A source failed mid pull and no replica holds what it was serving.
 
     Earlier waves have already written the new version, so the weights mix two versions and
-    the instance must not generate until a later pull completes. `nixl_pull_model_core`
-    turns this into a `PullVerdict`, so the caller can re-pull instead of failing.
+    the instance must not generate until a later pull completes.
     """
 
 
 class PullPreempted(RuntimeError):
     """The writer is about to overwrite the trainer bytes this pull was reading.
 
-    Carries what the reader needs to decide between repairing from certified holders of
-    the same version and giving up until the next version:
-
-    `completed_keys` were read before the acknowledgement, which the writer waits for, so
-    they are safe. `suspect_keys` are every other key of the pull and must be re-read or
-    invalidated. `holders` are same-node instances the coordinator certified as holding
-    `version`. `repaired` is set when repair after preemption is impossible, and the caller
-    must not serve the local bytes.
+    `completed_keys` were read before the acknowledgement, so they are safe. `suspect_keys`
+    are every other key of the pull and must be re-read from `holders` or retried on the
+    next published version.
     """
 
     def __init__(
@@ -178,7 +133,6 @@ class PullPreempted(RuntimeError):
         completed_keys: frozenset[str],
         suspect_keys: frozenset[str],
         holders: tuple[str, ...],
-        repaired: bool = False,
         reason: str | None = None,
     ) -> None:
         self.epoch = epoch
@@ -186,11 +140,10 @@ class PullPreempted(RuntimeError):
         self.completed_keys = completed_keys
         self.suspect_keys = suspect_keys
         self.holders = holders
-        self.repaired = repaired
         self.reason = reason
         super().__init__(
             f"pull preempted at epoch {epoch}: {len(suspect_keys)} suspect key(s), "
-            f"{len(holders)} holder(s), repaired={repaired}" + (f", reason={reason}" if reason else "")
+            f"{len(holders)} holder(s)" + (f", reason={reason}" if reason else "")
         )
 
 
@@ -204,31 +157,11 @@ class WeightRefreshFailed(RuntimeError):
 
 @dataclass
 class PullReport:
-    """What one pull did, for logs and for tests that pin the traffic it generated."""
+    """Outcome of one rollout pull."""
 
     seconds: float
-    upstream_seconds: float
-    peer_seconds: float
-    upstream_keys: int
-    peer_keys: int
-    fallback_keys: int
-    upstream_bytes: int
-    peer_bytes: int
-    descriptors: int
-    staged_bytes: int
-    followers: int
     versions: set[int]
-    # Per source `(bytes, first post, last completion)` of the upstream and peer reads.
-    sources: dict[str, tuple[int, float, float]] = field(default_factory=dict)
-    # Keys re-read from a DP replica because their planned source was unavailable or failed.
-    takeover_keys: int = 0
     failed_sources: set[str] = field(default_factory=set)
-    # Bytes copied from a source that shares this device, rather than transferred (3.7.2.1).
-    ipc_bytes: int = 0
-    # Bytes copied from a source on another device of this node, over NVLink/PCIe (3.7.4).
-    ipc_peer_bytes: int = 0
-    #: The pull was preempted by an optimizer write and finished by re-reading its
-    #: unfinished keys from certified same-node holders of the same version.
     repaired: bool = False
 
 
@@ -254,7 +187,6 @@ class NIXLPullEngine:
     ):
         self.client = client
         self.waves = max(1, int(waves))
-        self.source_trace: dict[str, tuple[int, float, float]] = {}
         self.read_timeout_s = float(read_timeout_s)
         # Sources known to be gone (told by the coordinator, or learned from a failed read).
         self.unavailable: set[str] = set()
@@ -281,10 +213,8 @@ class NIXLPullEngine:
         self._dlists: list[object] = []
         # (local allocation, remote allocation) to a small label, so coalescing never crosses one.
         self._region_labels: dict[tuple[int, int], int] = {}
-        # --- v2 write-gate state, reset at every pull ---
-        #: Writer epoch recorded by the coordinator when this pull was admitted.
+        # Write-gate state, reset at every pull.
         self._pull_epoch: int | None = None
-        #: Called with the epoch the first time a preemption notice is observed.
         self._on_preempt_ack = None
         self._preempt_epoch: int | None = None
         self._preempt_version: int = -1
@@ -292,22 +222,11 @@ class NIXLPullEngine:
         self._completed_keys: set[str] = set()
         self._pull_keys: set[str] = set()
         self._key_outstanding: dict[str, int] = {}
-        self._accounted_phases: set[int] = set()
         self._next_control_poll = 0.0
-        #: True while re-reading suspect keys from holders. Peer reads must not re-raise.
         self._repairing = False
         self._pull_started = 0.0
-        #: Preemption notices are polled at control-plane latency, not per 50 µs transfer poll.
-        self._control_poll_interval_s = 5e-4
-        #: Bytes copied from a same-node source on another GPU (diagnostics, 3.7.4).
-        self._ipc_peer_bytes = 0
 
     # ------------------------------------------------------------------ geometry
-
-    def _local_view(self, key: str, shard: tuple[int, ...]) -> torch.Tensor:
-        view = self.client.get_original_tensor_mapping().get((key, shard))
-        assert view is not None, f"{self.client.client_name} holds no local view for {key!r} shard {shard}."
-        return view
 
     def _spec(self, source: str, key: str, shards: list[tuple[int, ...]]) -> _Spec:
         cached = self._specs.get((source, key))
@@ -315,11 +234,13 @@ class NIXLPullEngine:
             return cached
         remote_info = self.client.all_client_infos[source].tensor_infos[key]
         positions = {s: i for i, s in enumerate(remote_info.sharding.shard_indices)}
+        local_mapping = self.client.get_original_tensor_mapping()
         cells = []
         for shard in shards:
             pos = positions[shard]
             meta = remote_info.shard_meta_infos[pos]
-            local = self._local_view(key, shard)
+            local = local_mapping.get((key, shard))
+            assert local is not None, f"{self.client.client_name} holds no local view for {key!r} shard {shard}."
             address = remote_info.read_addrs[pos] if remote_info.read_addrs else None
             assert address is not None, f"{source} exposes no readable bytes for {key!r} shard {shard}."
             assert meta.dtype == local.dtype and tuple(meta.shape) == tuple(local.shape), (
@@ -387,7 +308,7 @@ class NIXLPullEngine:
         local, remote, lengths, regions = _coalesce(local, remote, lengths, regions)
         nbytes = int(lengths.sum())
         spec = _Spec(source, key, local, remote, lengths, regions, [], {c[4] for c in cells}, nbytes)
-        if local.shape[0] > DIRECT_DESCRIPTORS_PER_SHARD * max(len(cells), 1):
+        if local.shape[0] > 64 * max(len(cells), 1):
             self._restage(spec, cells)
         self._specs[(source, key)] = spec
         return spec
@@ -420,8 +341,8 @@ class NIXLPullEngine:
             return None  # another node: only NIXL can reach it
         if not mapper.knows(source) and not mapper.adopt(source, info.ipc_regions, target):
             return None
-        pairs, nbytes = [], 0
-        for shard, (local, local_runs, remote_runs, remote_strides, _version, _region) in zip(shards, cells):
+        pairs = []
+        for shard, (local, _local_runs, remote_runs, remote_strides, _version, _region) in zip(shards, cells):
             pos = positions[shard]
             address = remote_info.read_addrs[pos]
             itemsize = local.element_size()
@@ -435,22 +356,21 @@ class NIXLPullEngine:
             typed = region.view(local.dtype)
             view = torch.as_strided(typed, tuple(local.shape), tuple(remote_strides), offset // itemsize)
             pairs.append((local, view))
-            nbytes += local_runs.total_bytes
-        self._ipc_peer_bytes += 0 if same_device else nbytes
         return pairs
 
     def _restage(self, spec: _Spec, cells: list) -> None:
         """Pick, per shard, the cheapest of a direct read, a staged read, or a staged span read."""
+        sec_per_desc, bytes_per_sec = 3e-6, 25e9
         keep_local, keep_remote, keep_len, keep_region = [], [], [], []
         for local, lr, rr, remote_strides, _version, region in cells:
             nbytes = lr.total_bytes
             direct = nbytes // min(lr.run_bytes, rr.run_bytes)
-            options = [(direct * SECONDS_PER_DESCRIPTOR + nbytes / BYTES_PER_SECOND, "direct")]
+            options = [(direct * sec_per_desc + nbytes / bytes_per_sec, "direct")]
             if lr.count > 1:
-                options.append((rr.count * SECONDS_PER_DESCRIPTOR + nbytes / BYTES_PER_SECOND, "stage"))
+                options.append((rr.count * sec_per_desc + nbytes / bytes_per_sec, "stage"))
             span = int(rr.starts[-1] - rr.starts[0]) + rr.run_bytes
             if rr.count > 1:
-                options.append((SECONDS_PER_DESCRIPTOR + span / BYTES_PER_SECOND, "span"))
+                options.append((sec_per_desc + span / bytes_per_sec, "span"))
             kind = min(options)[1]
             if kind == "direct":
                 lo, ro, piece = pair_runs(lr, rr)
@@ -469,7 +389,7 @@ class NIXLPullEngine:
                         np.full(rr.count, rr.run_bytes, dtype=np.int64),
                         local,
                         tuple(local.shape),
-                        tuple(_dense(local.shape)),
+                        contiguous_strides(tuple(local.shape)),
                     )
                 )
             else:
@@ -533,13 +453,14 @@ class NIXLPullEngine:
         remote_rows = np.stack([remote, lengths, np.full(count, remote_dev, dtype=np.int64)], axis=1).astype(np.uint64)
         agent_name = self.client.agent_name_of(source)
         local_dlist = self.agent.prep_xfer_dlist("NIXL_INIT_AGENT", local_rows, mem_type=local_mem)
-        remote_dlist = self.agent.prep_xfer_dlist(agent_name, remote_rows, mem_type=_NIXL_MEM[remote_mem])
+        remote_nixl_mem = {"cuda": "VRAM", "cpu": "DRAM", "VRAM": "VRAM", "DRAM": "DRAM"}[remote_mem]
+        remote_dlist = self.agent.prep_xfer_dlist(agent_name, remote_rows, mem_type=remote_nixl_mem)
         self._dlists.extend([local_dlist, remote_dlist])
         indices = np.arange(count, dtype=np.int32)
         handle = self.agent.make_prepped_xfer(
             "READ", local_dlist, indices, remote_dlist, indices, f"pull:{self.client.client_name}".encode()
         )
-        return _Handle(source, handle, count, int(lengths.sum()), keys=keys, reads_pool=reads_pool)
+        return _Handle(source, handle, int(lengths.sum()), keys=keys, reads_pool=reads_pool)
 
     def _phase(self, specs: list[_Spec]) -> _Phase:
         signature = tuple(sorted((s.source, s.key) for s in specs))
@@ -554,8 +475,6 @@ class NIXLPullEngine:
         staged: list[tuple[str, _Staged]] = []
         for spec in specs:
             phase.ipc.extend(spec.ipc)
-            if spec.ipc:
-                phase.ipc_bytes += spec.nbytes
         for source, group in sorted(by_source.items()):
             staged.extend((source, item) for s in group for item in s.staged)
 
@@ -567,7 +486,7 @@ class NIXLPullEngine:
 
         for source, group in sorted(by_source.items()):
             info = self.client.all_client_infos[source].tensor_infos[group[0].key]
-            local, remote, lengths, _ = _coalesce(
+            local, remote, lengths = coalesce(
                 np.concatenate([s.direct_local for s in group]),
                 np.concatenate([s.direct_remote for s in group]),
                 np.concatenate([s.direct_len for s in group]),
@@ -623,11 +542,6 @@ class NIXLPullEngine:
                     )
                 phase.rounds.append(handles)
                 phase.round_items.append([(item, (index % 2) * half + offset) for _, item, offset in members])
-                phase.staged_bytes += sum(item.nbytes for _, item, _ in members)
-        phase.descriptors = sum(h.descriptors for h in phase.direct) + sum(
-            h.descriptors for handles in phase.rounds for h in handles
-        )
-        phase.nbytes = sum(s.nbytes for s in specs)
         self._phases[signature] = phase
         return phase
 
@@ -646,7 +560,7 @@ class NIXLPullEngine:
         now = time.time()
         if now < self._next_control_poll:
             return
-        self._next_control_poll = now + self._control_poll_interval_s
+        self._next_control_poll = now + 5e-4
         entry = self.client.drain_pull_preempt(self.client.client_name)
         if entry is None:
             return
@@ -680,7 +594,6 @@ class NIXLPullEngine:
     def _post(self, handles: list[_Handle]) -> list[_Handle]:
         posted = []
         for h in handles:
-            h.posted_at = time.time()
             if h.source in self.failed:
                 continue
             try:
@@ -731,9 +644,6 @@ class NIXLPullEngine:
                 if state == "DONE":
                     self._in_flight.pop(id(h), None)
                     self._note_completed(h)
-                    done = time.time()
-                    bytes_, first, last = self.source_trace.get(h.source, (0, done, done))
-                    self.source_trace[h.source] = (bytes_ + h.nbytes, min(first, h.posted_at), done)
                     continue
                 if state == "ERR":
                     self._in_flight.pop(id(h), None)
@@ -790,8 +700,6 @@ class NIXLPullEngine:
         """
         if self._copy_stream is None and self.client.device.type == "cuda":
             self._copy_stream = torch.cuda.Stream(device=self.client.device)
-        if id(phase) not in self._accounted_phases:
-            self._accounted_phases.add(id(phase))
         direct = self._post(phase.direct)
         copy = None
         if phase.ipc:
@@ -969,7 +877,6 @@ class NIXLPullEngine:
                 preempted.completed_keys,
                 frozenset(suspect),
                 preempted.holders,
-                repaired=False,
                 reason="preempt_notice_carried_no_version",
             )
         tensors = self.client.local_client_info.tensor_infos
@@ -989,66 +896,29 @@ class NIXLPullEngine:
                 preempted.completed_keys,
                 frozenset(suspect),
                 preempted.holders,
-                repaired=False,
                 reason=f"no same-node holder for {len(missing)} key(s)",
             )
 
         peer_bytes = sum(spec.nbytes for spec in specs)
-        phase: _Phase | None = None
         if specs:
             self._repairing = True
             try:
-                phase = self._phase(specs)
-                self._run(phase)
+                self._run(self._phase(specs))
             finally:
                 self._repairing = False
         if self.client.device.type == "cuda":
             torch.cuda.synchronize(self.client.device)
-        done = time.time()
         psrl_logger.info(
             f"{self.client.client_name}: pull repaired after preemption: "
             f"{len(suspect)} key(s) re-read from {len({s.source for s in specs})} holder(s) "
             f"({peer_bytes / 1e9:.2f} GB), version {preempted.version}."
         )
         return PullReport(
-            seconds=done - self._pull_started,
-            upstream_seconds=0.0,
-            peer_seconds=done - self._pull_started,
-            upstream_keys=0,
-            peer_keys=len(suspect),
-            fallback_keys=0,
-            upstream_bytes=0,
-            peer_bytes=peer_bytes,
-            descriptors=phase.descriptors if phase is not None else 0,
-            staged_bytes=phase.staged_bytes if phase is not None else 0,
-            followers=0,
+            seconds=time.time() - self._pull_started,
             versions={preempted.version},
-            sources=dict(self.source_trace),
-            takeover_keys=0,
             failed_sources=set(self.failed),
             repaired=True,
         )
-
-    def _elect(
-        self,
-        me: str,
-        plan,
-        participates,
-        group_key: str,
-        shard: tuple[int, ...],
-        read_key: str,
-    ) -> tuple[str | None, list[str]]:
-        """Live, readable designate for one shard's peer group, and the live members.
-
-        `group_key` is the key the peer group is attached to. `read_key` is the key whose
-        bytes are about to be read. They differ when a derived key reuses another key's
-        group. Returns `(None, [])` when fewer than two members are live.
-        """
-        live = [w for w in plan.get_peer_group(me, group_key, shard) if w == me or participates(w)]
-        if len(live) < 2:
-            return None, []
-        readable = [w for w in live if w == me or self._source_readable(w, read_key, [shard])]
-        return (readable[0] if readable else None), live
 
     def _assign(self, participates) -> tuple[dict[str, dict[str, list]], dict[str, dict[str, list]], set[str]]:
         """Split this client's keys into upstream reads and reads from a designate."""
@@ -1066,7 +936,11 @@ class NIXLPullEngine:
                 continue
             shard_source = {shard: source for source, shards in per_source.items() for shard in shards}
             for shard in local.sharding.shard_indices:
-                designate, live = self._elect(me, plan, participates, key, shard, key)
+                live = [w for w in plan.get_peer_group(me, key, shard) if w == me or participates(w)]
+                designate = None
+                if len(live) >= 2:
+                    readable = [w for w in live if w == me or self._source_readable(w, key, [shard])]
+                    designate = readable[0] if readable else None
                 if designate is not None:
                     if designate != me:
                         peer.setdefault(key, {}).setdefault(designate, []).append(shard)
@@ -1172,7 +1046,6 @@ class NIXLPullEngine:
     ) -> PullReport:
         start = time.time()
         self._pull_started = start
-        self.source_trace = {}
         self.failed = set()
         self._pull_epoch = pull_epoch
         self._on_preempt_ack = on_preempt_ack
@@ -1184,8 +1057,6 @@ class NIXLPullEngine:
         self._key_outstanding = {}
         self._next_control_poll = 0.0
         self._repairing = False
-        self._ipc_peer_bytes = 0
-        self._accounted_phases = set()
         upstream, peer, followers = self._assign(lambda c: participants is None or c in participants)
         self._pull_keys = set(upstream) | set(peer)
         # Keep only trainer sources that have published `target_version`.
@@ -1206,7 +1077,7 @@ class NIXLPullEngine:
                     )
             upstream = filtered_upstream
         # Resolve known dead sources before any byte moves, so a missing key leaves the weights untouched.
-        upstream, takeover, missing = self._reroute(upstream)
+        upstream, _takeover, missing = self._reroute(upstream)
         if missing:
             raise ChunkUnavailable(self.client.client_name, missing, set(self.unavailable))
         publisher, waiter = self.client.chunk_completion_channel()
@@ -1219,15 +1090,6 @@ class NIXLPullEngine:
         self._prepare_pool(upstream, peer)
 
         versions: set[int] = set()
-        stats = {
-            "upstream_bytes": 0,
-            "peer_bytes": 0,
-            "descriptors": 0,
-            "staged": 0,
-            "fallback": 0,
-            "takeover": takeover,
-            "ipc": 0,
-        }
 
         def take_over(keys: dict[str, dict[str, list]]) -> None:
             """Re-read from replicas the keys of `keys` whose sources failed during this pull."""
@@ -1244,13 +1106,10 @@ class NIXLPullEngine:
                 f"{self.client.client_name}: re-reading {moved} key(s) of failed sources {sorted(self.failed)} "
                 f"from DP replicas in epoch {epoch}."
             )
-            stats["takeover"] += moved
             phase = self._phase(self._upstream_specs(rerouted))
             versions.update(phase.versions)
             self._run(phase)
             take_over(rerouted)
-
-        upstream_done = start
 
         def peer_wave(w: int) -> tuple[list[_Handle], list]:
             """Wait for this wave's designates, start reading them, and read any late designate's keys upstream."""
@@ -1258,7 +1117,7 @@ class NIXLPullEngine:
             if not wanted:
                 return [], []
             designates = {source for per_source in wanted.values() for source in per_source}
-            ready = self._await(waiter, epoch, _READY + w, designates)
+            ready = self._await(waiter, epoch, 1 + w, designates)
             # Read shards from `wanted` so every `(source, key)` spec agrees.
             # A key can come from more than one designate.
             specs = [
@@ -1270,9 +1129,6 @@ class NIXLPullEngine:
             handles, copies = [], []
             if specs:
                 phase = self._phase(specs)
-                stats["peer_bytes"] += phase.nbytes
-                stats["descriptors"] += phase.descriptors
-                stats["ipc"] += phase.ipc_bytes
                 handles, copy = self._start(phase)
                 if copy is not None:
                     copies.append(copy)
@@ -1286,7 +1142,6 @@ class NIXLPullEngine:
                 # Re-fetch the whole key when any designate is late.
                 # This may re-read a shard whose designate was ready.
                 keys = {key: plan[key] for key, per_source in wanted.items() if late & set(per_source)}
-                stats["fallback"] += len(keys)
                 fallback = self._phase(self._upstream_specs(keys))
                 versions.update(fallback.versions)
                 self._run(fallback)
@@ -1304,17 +1159,12 @@ class NIXLPullEngine:
             self._finish(direct, copy)
             if phase is not None:
                 versions.update(phase.versions)
-                stats["upstream_bytes"] += phase.nbytes
-                stats["descriptors"] += phase.descriptors
-                stats["staged"] += phase.staged_bytes
-                stats["ipc"] += phase.ipc_bytes
                 # Before followers hear this wave is ready, so they never read a hole.
                 take_over(up_waves[w])
             if self.client.device.type == "cuda":
                 torch.cuda.synchronize(self.client.device)
             if followers:
-                publisher.publish(epoch, _READY + w, sorted(followers))
-        upstream_done = time.time()
+                publisher.publish(epoch, 1 + w, sorted(followers))
         handles, copies = peer_wave(self.waves - 1)
         pending_peer += handles
         pending_copies += copies
@@ -1328,13 +1178,11 @@ class NIXLPullEngine:
                 f"{self.client.client_name}: designates {sorted(lost_designates)} failed mid read, "
                 f"reading their {len(keys)} key(s) upstream."
             )
-            stats["fallback"] += len(keys)
-            rerouted, moved, lost = self._reroute(keys)
+            rerouted, _moved, lost = self._reroute(keys)
             if lost:
                 raise TornPull(
                     f"{self.client.client_name}: no live source holds {lost[0]!r} after its designate failed."
                 )
-            stats["takeover"] += moved
             fallback = self._phase(self._upstream_specs(rerouted))
             versions.update(fallback.versions)
             self._run(fallback)
@@ -1343,24 +1191,9 @@ class NIXLPullEngine:
         # Followers finish peer reads before this pull returns. The external sync
         # scheduler owns buffer lifetime.
         waiter.forget_versions_before(epoch)
-        end = time.time()
         return PullReport(
-            seconds=end - start,
-            upstream_seconds=upstream_done - start,
-            peer_seconds=end - upstream_done,
-            upstream_keys=len(upstream),
-            peer_keys=len(peer),
-            fallback_keys=stats["fallback"],
-            upstream_bytes=stats["upstream_bytes"],
-            peer_bytes=stats["peer_bytes"],
-            descriptors=stats["descriptors"],
-            staged_bytes=stats["staged"],
-            followers=len(followers),
+            seconds=time.time() - start,
             versions=versions,
-            sources=dict(self.source_trace),
-            takeover_keys=stats["takeover"],
-            ipc_bytes=stats["ipc"],
-            ipc_peer_bytes=self._ipc_peer_bytes,
             failed_sources=set(self.failed),
         )
 
@@ -1456,11 +1289,3 @@ def _coalesce(local, remote, lengths, regions):
 
 def _aligned(nbytes: int) -> int:
     return -(-nbytes // _ALIGN) * _ALIGN
-
-
-def _dense(shape) -> list[int]:
-    strides, acc = [], 1
-    for extent in reversed(tuple(shape)):
-        strides.append(acc)
-        acc *= int(extent)
-    return list(reversed(strides))

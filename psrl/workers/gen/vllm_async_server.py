@@ -1731,7 +1731,6 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             (
                 target_version,
                 version_holders,
-                invalidated,
                 writer_epoch,
                 write_state,
             ) = await ps_manager_handle.get_nixl_version_state.remote()
@@ -1743,24 +1742,23 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
                 args=(attempt_epoch, attempt_participants, version_holders, target_version, engine_epoch),
             )
             self._pull_used_epoch = writer_epoch
-            parsed = [self._as_pull_verdict(item) for item in verdicts]
-            self._pull_repaired = any(item["repaired"] for item in parsed)
-            if any(not item["landed"] and item["reason"] == "preempted" for item in parsed):
+            self._pull_repaired = any(item["repaired"] for item in verdicts)
+            if any(not item["landed"] and item["reason"] == "preempted" for item in verdicts):
                 raise _PullDeferred("pull preempted by a parameter write and not repairable")
-            landed = [item for item in parsed if item["landed"]]
-            if len(landed) == len(parsed):
+            landed = [item for item in verdicts if item["landed"]]
+            if len(landed) == len(verdicts):
                 landed_versions = frozenset().union(*(item["versions"] for item in landed))
-                if not landed_versions or (len(landed_versions) == 1 and not landed_versions & invalidated):
+                if len(landed_versions) <= 1:
                     self._pull_landed_version = next(iter(landed_versions)) if landed_versions else None
                     return
-                last_reason = "invalidated" if landed_versions & invalidated else "torn"
+                last_reason = "torn"
                 last_versions = landed_versions
             else:
-                torn = [item for item in parsed if not item["landed"] and item["reason"] == "torn"]
+                torn = [item for item in verdicts if not item["landed"] and item["reason"] == "torn"]
                 if not torn:
                     raise _PullDeferred(
-                        f"{self.base_worker_id}: {sum(not item['landed'] for item in parsed)} of "
-                        f"{len(parsed)} rank(s) found no live source for some keys."
+                        f"{self.base_worker_id}: {sum(not item['landed'] for item in verdicts)} of "
+                        f"{len(verdicts)} rank(s) found no live source for some keys."
                     )
                 last_reason = "torn"
                 last_versions = frozenset().union(*(item["versions"] for item in torn))
@@ -1780,30 +1778,13 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             "versions and must not generate. The next sync will re-pull."
         )
 
-    @staticmethod
-    def _as_pull_verdict(item) -> dict:
-        if isinstance(item, dict):
-            versions = item.get("versions") or frozenset()
-            return {
-                "landed": bool(item.get("landed")),
-                "versions": frozenset(versions),
-                "reason": item.get("reason"),
-                "repaired": bool(item.get("repaired")),
-            }
-        return {
-            "landed": bool(getattr(item, "landed", False)),
-            "versions": frozenset(getattr(item, "versions", ()) or ()),
-            "reason": getattr(item, "reason", None),
-            "repaired": bool(getattr(item, "repaired", False)),
-        }
-
     async def _wait_for_open_version(self, after: int) -> int:
         """Wait until the trainer version is open and at least `after`."""
         ps_manager_handle = self.gen_interface.ps_manager_handle
         timeout = float(self.psrl_config.nixl.get("preempt_repull_timeout_s", 600))
         deadline = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < deadline:
-            version, _, _, _, state = await ps_manager_handle.get_nixl_version_state.remote()
+            version, _, _, state = await ps_manager_handle.get_nixl_version_state.remote()
             if state == "open" and version >= after:
                 return version
             await asyncio.sleep(0.05)

@@ -192,7 +192,6 @@ def test_nixl_pull_returns_engine_core_fingerprints_to_caller() -> None:
     worker = object.__new__(module.vLLMWorkerExtension)
     worker.unified_state_dict = {}
     worker.nixl_storage_client = SimpleNamespace(
-        merge_and_finish_cached_xfer=lambda: None,
         clear_intermediate_cached_data=lambda: None,
     )
     worker.cuda_synchronize = lambda: None

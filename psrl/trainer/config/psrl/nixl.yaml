@@ -42,7 +42,6 @@ segment_registration: auto
 await_write_gate: auto
 preempt_ack_timeout_ms: 100
 preempt_repull_timeout_s: 600
-fanout_ack_timeout_ms: 10000
 max_pull_attempts: 3
 
 # Merge contiguous shards of a key into one NIXL request per (op, target, key)
@@ -52,5 +51,4 @@ merge_contiguous_xfer: true
 enable_prepared_dlist: true
 
 # Capture and log per-transfer NIXL telemetry (requires NIXL_TELEMETRY_ENABLE=true)
-capture_telemetry: false
 enable_nixl_telemetry: false
