@@ -49,6 +49,7 @@ class ModelState:
     target_versions: dict[RolloutInstanceId, int] = field(default_factory=dict)
     engine_status: dict[RolloutInstanceId, EngineStats] = field(default_factory=dict)
     ps_version: int = 0
+    sync_epoch: int = 0
     ready_buffers: set[int] = field(default_factory=set)
     commands: CommandExtension = field(default_factory=CommandExtension)
     routing_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -102,6 +103,12 @@ class ModelState:
             raise ValueError(f"Unknown instances in model {self.scope!r}: {unknown!r}.")
         replicas = {iid[0] for iid in instance_ids}
         return sorted(iid for iid in self.versions if iid[0] in replicas)
+
+    def next_sync_scope(self, replica_ids: list[str]) -> tuple[int, list[int]]:
+        """Open a new sync epoch and return it with the replica ranks that participate."""
+        self.sync_epoch += 1
+        ranks = [self.replicas[rid].replica.replica_rank for rid in replica_ids]
+        return self.sync_epoch, sorted(ranks)
 
     def set_version(self, instance_id: RolloutInstanceId, version: int) -> None:
         if instance_id not in self.versions:

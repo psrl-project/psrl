@@ -63,6 +63,7 @@ from psrl.utils.logger import (
     log_end_event,
     log_single_event,
 )
+from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
 from psrl.utils.ray import shared_pull_model_context_async
 from psrl.workers.config import RolloutConfig
 from psrl.workers.gen.lmcache_kv_events import LMCacheKvEventBridge
@@ -80,6 +81,12 @@ from psrl.workers.ps.request_status_tracker import PSRL_RequestStatus
 get_encoding()
 
 psrl_logger = logging.getLogger(__file__)
+
+
+class _PullDeferred(RuntimeError):
+    """A pull must retry after the writer publishes."""
+
+
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
 
 
@@ -106,8 +113,8 @@ def _weight_arena_worker_env(psrl_config, role: str) -> dict[str, str]:
     if not enabled:
         return {}
 
-    if role != "reward" and psrl_config.get("ps_mode") not in ("nixl_cpu", "nixl_gpu"):
-        raise RuntimeError(f"psrl.nixl.weight_arena for role={role} requires psrl.ps_mode to be nixl_cpu or nixl_gpu.")
+    if role != "reward" and not uses_nixl(psrl_config.get("ps_mode")):
+        raise RuntimeError(f"psrl.nixl.weight_arena for role={role} requires a NIXL ps_mode.")
     tms_config = psrl_config.get("tms", {}) or {}
     if tms_config.get("range") != "all":
         raise RuntimeError(f"psrl.nixl.weight_arena for role={role} requires psrl.tms.range=all.")
@@ -1462,6 +1469,7 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
                 self.psrl_config.nixl,
                 self.get_replica_idx(),
                 self.psrl_config.logging_path,
+                has_ps_data_plane(self.psrl_config.ps_mode),
             ),
         )
 
@@ -1556,7 +1564,12 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
 
     ###### Weights Update ######
 
-    async def pull_model_for_sync(self, ps_version: int) -> int:
+    async def pull_model_for_sync(
+        self,
+        ps_version: int,
+        epoch: int | None = None,
+        participants: list[int] | None = None,
+    ) -> int:
         data_parallel_ranks = range(self.get_instance_num())
         data_parallel_rank = 0  # take dp 0 as representative for the replica
 
@@ -1565,12 +1578,57 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             self.kv_set_current_version(curr_model_version)
             return curr_model_version
 
-        async with shared_pull_model_context_async(self.gen_interface.ps_manager_handle):
-            with log_dual_events("Pull model (partial rollout)", psrl_logger, event_type=EventType.PULL):
-                await self.pull_model()
+        self._pull_commit_deferred = True
+        self._pull_commit_instance_ids = None
+        reader_id = (self.base_worker_id, data_parallel_rank)
+        lock = None
+        try:
+            max_retries = max(1, int(self.psrl_config.nixl.get("max_pull_attempts", 3)))
+            for attempt in range(max_retries):
+                lock = shared_pull_model_context_async(self.gen_interface.ps_manager_handle, reader=reader_id)
+                async with lock:
+                    self._pull_used_epoch = getattr(lock, "start_epoch", None)
+                    self._pull_landed_version = None
+                    self._pull_repaired = False
+                    try:
+                        with log_dual_events("Pull model (partial rollout)", psrl_logger, event_type=EventType.PULL):
+                            await self.pull_model(epoch, participants)
+                    except _PullDeferred as deferred:
+                        psrl_logger.warning(
+                            f"{self.base_worker_id}: pull deferred ({deferred}). "
+                            "Waiting for the next published version."
+                        )
+                        if hasattr(lock, "commit_instance_ids"):
+                            lock.commit_instance_ids = None
+                        continue
+                    if hasattr(lock, "commit_instance_ids"):
+                        lock.commit_instance_ids = self._pull_commit_instance_ids
+                        lock.pull_epoch = self._pull_used_epoch
+                        lock.landed_version = self._pull_landed_version
+                        lock.repaired = self._pull_repaired
+                committed = getattr(lock, "committed_version", None)
+                if committed is not None or getattr(lock, "commit_instance_ids", None) is None:
+                    break
+                psrl_logger.warning(
+                    f"{self.base_worker_id}: pull commit rejected (attempt {attempt + 1}). "
+                    "Re-pulling the next published version."
+                )
+                if attempt + 1 >= max_retries:
+                    raise RuntimeError(
+                        f"{self.base_worker_id}: pull commit rejected after a write. The instance "
+                        "holds bytes from more than one version and must not generate."
+                    )
+                await self._wait_for_open_version(after=ps_version)
+        finally:
+            self._pull_commit_deferred = False
 
-        curr_model_version = await self.gen_interface.ps_manager_handle.get_rollout_instance_model_version.remote(
-            (self.base_worker_id, data_parallel_rank)
+        committed = getattr(lock, "committed_version", None) if lock is not None else None
+        curr_model_version = (
+            committed
+            if committed is not None
+            else await self.gen_interface.ps_manager_handle.get_rollout_instance_model_version.remote(
+                (self.base_worker_id, data_parallel_rank)
+            )
         )
         assert curr_model_version >= ps_version, (
             f"Pulled model version is stale: current={curr_model_version}, required={ps_version}."
@@ -1592,29 +1650,38 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
                 )
         return curr_model_version
 
-    async def sync_with_ps(self, ps_version: int, pause_generation: bool = False):
+    async def sync_with_ps(
+        self,
+        ps_version: int,
+        pause_generation: bool = False,
+        epoch: int | None = None,
+        participants: list[int] | None = None,
+    ):
         if pause_generation:
             await self.pause_for_sync()
-        version = await self.pull_model_for_sync(ps_version)
+        version = await self.pull_model_for_sync(ps_version, epoch, participants)
         if pause_generation:
             await self.resume_after_sync()
         return version
 
-    async def pull_model(self):
+    async def pull_model(self, epoch: int | None = None, participants: list[int] | None = None):
         if self.psrl_config.ps_mode == "cpu" or self.psrl_config.ps_mode == "cpu_ref":
             await self.ray_pull_model()
-        elif self.psrl_config.ps_mode == "nixl_cpu" or self.psrl_config.ps_mode == "nixl_gpu":
-            await self.nixl_pull_model()
+        elif uses_nixl(self.psrl_config.ps_mode):
+            await self.nixl_pull_model(epoch, participants)
         else:
             raise NotImplementedError(f"PSRL does not support PS mode '{self.psrl_config.ps_mode}' yet.")
         # Post-load transforms are non-idempotent, so only process freshly written weights.
         if not self.psrl_config.profile.fix_weight:
             await self.collective_rpc(method="finalize_weight_loading")
-        if self.psrl_config.ps_mode in ("nixl_cpu", "nixl_gpu"):
+        if uses_nixl(self.psrl_config.ps_mode):
             pulled_instance_ids = [
                 (self.base_worker_id, data_parallel_rank) for data_parallel_rank in range(self.get_instance_num())
             ]
-            await self.gen_interface.ps_manager_handle.pull_model_state_dict_nixl.remote(pulled_instance_ids)
+            if getattr(self, "_pull_commit_deferred", False):
+                self._pull_commit_instance_ids = pulled_instance_ids
+            else:
+                await self.gen_interface.ps_manager_handle.pull_model_state_dict_nixl.remote(pulled_instance_ids)
         # Important: the prefix cache needs to be cleared after pulling the model
         await self.clear_kv_cache()
         if self.kv_cache_manager is not None and self.kv_cache_manager.should_clear_on_weight_update:
@@ -1623,27 +1690,105 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         if self.kv_cache_manager is not None and self.kv_cache_manager.enabled:
             await self.kv_cache_manager.release_pin_groups()
 
-    async def nixl_pull_model(self) -> None:
+    async def nixl_pull_model(self, epoch: int | None = None, participants: list[int] | None = None) -> None:
         assert self.gen_interface.ps_manager_handle is not None, "nixl_pull_model requires a PS manager handle"
-        assert self.psrl_config.ps_mode == "nixl_cpu" or self.psrl_config.ps_mode == "nixl_gpu", (
-            "nixl_pull_model should only be used in 'nixl_cpu' or 'nixl_gpu' mode."
+        assert uses_nixl(self.psrl_config.ps_mode), (
+            f"nixl_pull_model needs a NIXL transport, got ps_mode={self.psrl_config.ps_mode!r}."
         )
-        ps_manager_handle = self.gen_interface.ps_manager_handle
-        if self._cached_ps_nixl_agent_names is None:
-            self._cached_ps_nixl_agent_names = await ps_manager_handle.get_ps_nixl_agent_names.remote()
-        if self._cached_ps_nixl_gen_storage_client_names is None:
-            self._cached_ps_nixl_gen_storage_client_names = (
-                await ps_manager_handle.get_ps_nixl_gen_storage_client_names.remote()
-            )
-        if not self.psrl_config.profile.fix_weight:
-            await self.engine.collective_rpc(
-                "nixl_pull_model_core",
-                args=(
-                    self._cached_ps_nixl_agent_names,
-                    self._cached_ps_nixl_gen_storage_client_names,
-                ),
-            )
+        if has_ps_data_plane(self.psrl_config.ps_mode):
+            ps_manager_handle = self.gen_interface.ps_manager_handle
+            if self._cached_ps_nixl_agent_names is None:
+                self._cached_ps_nixl_agent_names = await ps_manager_handle.get_ps_nixl_agent_names.remote()
+            if self._cached_ps_nixl_gen_storage_client_names is None:
+                self._cached_ps_nixl_gen_storage_client_names = (
+                    await ps_manager_handle.get_ps_nixl_gen_storage_client_names.remote()
+                )
+            if not self.psrl_config.profile.fix_weight:
+                await self.engine.collective_rpc(
+                    "nixl_pull_model_core",
+                    args=(
+                        self._cached_ps_nixl_agent_names,
+                        self._cached_ps_nixl_gen_storage_client_names,
+                    ),
+                )
+        elif not self.psrl_config.profile.fix_weight:
+            if epoch is None:
+                self._solo_pulls = getattr(self, "_solo_pulls", 0) + 1
+                epoch, participants = -self._solo_pulls, [self.get_replica_idx()]
+            await self._pull_until_consistent(epoch, participants)
         psrl_logger.info("NIXL pull model done.")
+
+    async def _pull_until_consistent(self, epoch: int, participants: list[int] | None) -> None:
+        """Pull until the weights hold one live version, or defer and raise."""
+        from psrl.utils.nixl.pull_engine import WeightRefreshFailed
+
+        max_attempts = max(1, int(self.psrl_config.nixl.get("max_pull_attempts", 3)))
+        ps_manager_handle = self.gen_interface.ps_manager_handle
+        attempt_epoch, attempt_participants = epoch, participants
+        last_versions: frozenset[int] = frozenset()
+        last_reason: str | None = None
+        for attempt in range(1, max_attempts + 1):
+            (
+                target_version,
+                version_holders,
+                writer_epoch,
+                write_state,
+            ) = await ps_manager_handle.get_nixl_version_state.remote()
+            if write_state != "open":
+                raise _PullDeferred(f"version closed for a write (state={write_state})")
+            engine_epoch = writer_epoch if self.psrl_config.nixl.get("await_write_gate") is True else None
+            verdicts = await self.engine.collective_rpc(
+                "nixl_direct_pull_model_core",
+                args=(attempt_epoch, attempt_participants, version_holders, target_version, engine_epoch),
+            )
+            self._pull_used_epoch = writer_epoch
+            self._pull_repaired = any(item["repaired"] for item in verdicts)
+            if any(not item["landed"] and item["reason"] == "preempted" for item in verdicts):
+                raise _PullDeferred("pull preempted by a parameter write and not repairable")
+            landed = [item for item in verdicts if item["landed"]]
+            if len(landed) == len(verdicts):
+                landed_versions = frozenset().union(*(item["versions"] for item in landed))
+                if len(landed_versions) <= 1:
+                    self._pull_landed_version = next(iter(landed_versions)) if landed_versions else None
+                    return
+                last_reason = "torn"
+                last_versions = landed_versions
+            else:
+                torn = [item for item in verdicts if not item["landed"] and item["reason"] == "torn"]
+                if not torn:
+                    raise _PullDeferred(
+                        f"{self.base_worker_id}: {sum(not item['landed'] for item in verdicts)} of "
+                        f"{len(verdicts)} rank(s) found no live source for some keys."
+                    )
+                last_reason = "torn"
+                last_versions = frozenset().union(*(item["versions"] for item in torn))
+
+            if attempt < max_attempts:
+                psrl_logger.warning(
+                    f"{self.base_worker_id}: pull attempt {attempt}/{max_attempts} did not land "
+                    f"({last_reason}, versions={sorted(last_versions)}, announced v{target_version}). "
+                    "Re-pulling without peers."
+                )
+                self._solo_pulls = getattr(self, "_solo_pulls", 0) + 1
+                attempt_epoch, attempt_participants = -self._solo_pulls, [self.get_replica_idx()]
+
+        raise WeightRefreshFailed(
+            f"{self.base_worker_id}: {max_attempts} pull attempt(s) did not land a single live "
+            f"version (last {last_reason}, versions={sorted(last_versions)}). The weights mix "
+            "versions and must not generate. The next sync will re-pull."
+        )
+
+    async def _wait_for_open_version(self, after: int) -> int:
+        """Wait until the trainer version is open and at least `after`."""
+        ps_manager_handle = self.gen_interface.ps_manager_handle
+        timeout = float(self.psrl_config.nixl.get("preempt_repull_timeout_s", 600))
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            version, _, _, state = await ps_manager_handle.get_nixl_version_state.remote()
+            if state == "open" and version >= after:
+                return version
+            await asyncio.sleep(0.05)
+        raise RuntimeError(f"{self.base_worker_id}: the trainer did not publish a new open version within {timeout}s.")
 
     async def ray_pull_model(self) -> None:
         assert self.gen_interface.ps_manager_handle is not None, "ray_pull_model requires a PS manager handle"

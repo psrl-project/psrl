@@ -21,6 +21,7 @@ from psrl.utils.nixl.nixl_spec import (
     NIXLShardMetaInfo,
     NIXLTensorInfo,
 )
+from psrl.utils.nixl.notifications import NotifKind
 from psrl.utils.nixl.server import NIXLMetaServer
 
 pytestmark = pytest.mark.cpu_test
@@ -330,8 +331,9 @@ def test_incomplete_source_shards_report_missing_coverage():
 def test_unified_sharding_refinement_does_not_alias_split_keys():
     shared_ps_sharding = NIXLSharding.default()
     server = object.__new__(NIXLMetaServer)
-    server._is_all_client_shardings_recved = True
+    server._agents_reported = {NotifKind.SHARDING: {"ps", "train"}}
     server.client_unified_sharding_dicts = {}
+    server.finest_shard_meshes = {}
     server.client_sharding_dicts = {
         "ps": {
             "weight_q": shared_ps_sharding,

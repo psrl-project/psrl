@@ -64,9 +64,6 @@ class _MemoryPullClient:
     def wait(self, *_args, **_kwargs):
         return None
 
-    def merge_and_finish_cached_xfer(self):
-        return None
-
     def clear_intermediate_cached_data(self):
         return None
 

@@ -17,8 +17,15 @@ pytestmark = pytest.mark.cpu_test
 
 
 @asynccontextmanager
-async def _pull_context(_):
-    yield
+async def _pull_context(*_args, **_kwargs):
+    yield SimpleNamespace(
+        start_epoch=-1,
+        commit_instance_ids=None,
+        pull_epoch=None,
+        landed_version=None,
+        repaired=False,
+        committed_version=None,
+    )
 
 
 def _make_server(current_version: int, actual_version: int):
@@ -29,6 +36,7 @@ def _make_server(current_version: int, actual_version: int):
     server.pull_model = AsyncMock()
     server.kv_cache_manager = Mock()
     server.stat_collector = None
+    server.psrl_config = SimpleNamespace(nixl={"max_pull_attempts": 3}, ps_mode="nixl_cpu")
     server.gen_interface = SimpleNamespace(
         ps_manager_handle=SimpleNamespace(
             get_rollout_instance_model_version=SimpleNamespace(
@@ -304,7 +312,7 @@ def test_weight_arena_worker_env_matches_role_and_requires_nixl_tms():
         "VLLM_PSRL_WEIGHT_ARENA": "1",
     }
     rollout_config["ps_mode"] = "cpu_ref"
-    with pytest.raises(RuntimeError, match="requires psrl.ps_mode"):
+    with pytest.raises(RuntimeError, match="requires a NIXL ps_mode"):
         server_module._weight_arena_worker_env(rollout_config, "rollout")
 
 

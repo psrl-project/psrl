@@ -9,7 +9,7 @@ PUSH_SIDE to PS and PULL_SIDE from PS communication plans.
 import logging
 import pickle
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from psrl.utils.nixl.global_vars import GLOBAL_TOPOLOGY
 from psrl.utils.nixl.nixl_spec import NIXLClientInfo, NIXLClientType
@@ -32,6 +32,8 @@ class NIXLCommPlan:
     # PUSH_SIDE <- PS read plan
     # {pull_client: {key: {ps_client: [shard_indices]}}
     train_pull_from_ps_plan: dict[str, dict[str, dict[str, list[tuple[int, ...]]]]]
+    # Same-node peer diffusion groups: {pull_client: {key: {shard: ordered_wanters}}}.
+    peer_groups: dict[str, dict[str, dict[tuple[int, ...], tuple[str, ...]]]] = field(default_factory=dict)
 
     def serialize(self):
         """Serialize communication plan"""
@@ -61,6 +63,11 @@ class NIXLCommPlan:
                 for client_name in selected
                 if client_name in self.train_pull_from_ps_plan
             },
+            peer_groups={
+                client_name: self.peer_groups[client_name]
+                for client_name in selected
+                if client_name in self.peer_groups
+            },
         )
 
     def target_clients_for(self, client_names: list[str] | set[str] | tuple[str, ...]) -> set[str]:
@@ -75,6 +82,9 @@ class NIXLCommPlan:
             for client_name in selected:
                 for target_plans in plan.get(client_name, {}).values():
                     targets.update(target_plans)
+        for client_name in selected:
+            targets.update(self.peer_group_members(client_name))
+        targets.difference_update(selected)
         return targets
 
     def get_push_plan(self, push_client: str, key: str) -> dict[str, list[tuple[int, ...]]]:
@@ -84,6 +94,19 @@ class NIXLCommPlan:
     def get_rollout_pull_plan(self, pull_client: str, key: str) -> dict[str, list[tuple[int, ...]]]:
         """Get read plan for specific PULL_SIDE client and key"""
         return self.rollout_pull_from_ps_plan.get(pull_client, {}).get(key, {})
+
+    def get_peer_group(self, pull_client: str, key: str, shard: tuple[int, ...]) -> tuple[str, ...]:
+        """Return same-node wanters of ``(key, shard)`` ordered with designate first."""
+        return self.peer_groups.get(pull_client, {}).get(key, {}).get(shard, ())
+
+    def peer_group_members(self, pull_client: str) -> set[str]:
+        """Return every client sharing any peer group with ``pull_client``."""
+        return {
+            member
+            for per_key in self.peer_groups.get(pull_client, {}).values()
+            for wanters in per_key.values()
+            for member in wanters
+        }
 
     def get_train_pull_plan(self, pull_client: str, key: str) -> dict[str, list[tuple[int, ...]]]:
         """Get read plan for specific PUSH_SIDE client and key"""
@@ -117,10 +140,11 @@ class NIXLCommPlan:
 class CommunicationPlanner:
     """Intelligent communication planning with load balancing"""
 
-    def __init__(self, restrict_client_group_comm: bool = False):
+    def __init__(self, restrict_client_group_comm: bool = False, peer_diffusion: bool = True):
         """Initialize the communication planner"""
         # NOTE(lhy): Restrict communication to matching client groups when enabled.
         self.restrict_client_group_comm = restrict_client_group_comm
+        self.peer_diffusion = peer_diffusion
 
     def make_comm_plan(self, clients: dict[str, NIXLClientInfo]) -> NIXLCommPlan:
         """
@@ -215,7 +239,7 @@ class CommunicationPlanner:
                 phase_name="train_pull_from_ps",
             )
 
-        # Generate PULL_SIDE <- PS_FOR_PULL read plan
+        # Generate PULL_SIDE <- PS_FOR_PULL read plan (or direct supply from PUSH_SIDE when no PS exists)
         if rollout_pull_client_groups and ps_for_rollout_pull_client_groups:
             self._make_pull_from_ps_plan(
                 clients,
@@ -224,12 +248,83 @@ class CommunicationPlanner:
                 rollout_pull_from_ps_plan,
                 phase_name="rollout_pull_from_ps",
             )
+        elif rollout_pull_client_groups and push_client_groups:
+            self._make_pull_from_ps_plan(
+                clients,
+                rollout_pull_client_groups,
+                push_client_groups,
+                rollout_pull_from_ps_plan,
+                phase_name="rollout_pull_direct",
+            )
+
+        peer_groups = self._make_peer_groups(clients, rollout_pull_from_ps_plan)
 
         return NIXLCommPlan(
             push_to_ps_plan=push_to_ps_plan,
             rollout_pull_from_ps_plan=rollout_pull_from_ps_plan,
             train_pull_from_ps_plan=train_pull_from_ps_plan,
+            peer_groups=peer_groups,
         )
+
+    def _make_peer_groups(
+        self,
+        clients: dict[str, NIXLClientInfo],
+        pull_plan: dict[str, dict[str, dict[str, list[tuple[int, ...]]]]],
+    ) -> dict[str, dict[str, dict[tuple[int, ...], tuple[str, ...]]]]:
+        """Group same-node pull clients needing identical remote shards, ordering designates first."""
+        if not self.peer_diffusion:
+            return {}
+        node_of = {name: info.node_ip for name, info in clients.items()}
+        wanted: dict[tuple[str, str, tuple[int, ...]], list[str]] = {}
+        key_bytes: dict[tuple[str, str, tuple[int, ...]], int] = {}
+        shard_source: dict[tuple[str, str, tuple[int, ...]], str] = {}
+        for pull_client, key_plans in pull_plan.items():
+            info = clients.get(pull_client)
+            if info is None:
+                continue
+            for key, per_source in key_plans.items():
+                tensor_info = info.tensor_infos[key]
+                positions = {s: i for i, s in enumerate(tensor_info.sharding.shard_indices)}
+                for source, shards in per_source.items():
+                    # Same-node sources are already read locally via IPC without a peer hop.
+                    if node_of.get(source) == node_of[pull_client]:
+                        continue
+                    for shard in shards:
+                        wanted.setdefault((node_of[pull_client], key, shard), []).append(pull_client)
+                        key_bytes[(pull_client, key, shard)] = tensor_info.get_shard_size_bytes(positions[shard])
+                        shard_source[(pull_client, key, shard)] = source
+
+        # Coalesce shards of one key that share the exact same wanter set into one election unit.
+        units: dict[tuple[str, str, tuple[str, ...]], list[tuple[int, ...]]] = {}
+        for (node, key, shard), wanters in wanted.items():
+            if len(wanters) >= 2:
+                units.setdefault((node, key, tuple(sorted(wanters))), []).append(shard)
+
+        upstream_load: dict[str, int] = {}
+        groups: dict[str, dict[str, dict[tuple[int, ...], tuple[str, ...]]]] = {}
+        for (_node, key, wanters), shards in sorted(
+            units.items(),
+            key=lambda item: -sum(key_bytes[(item[0][2][0], item[0][1], shard)] for shard in item[1]),
+        ):
+            priorities = {
+                c: max(
+                    (
+                        GLOBAL_TOPOLOGY.get_link_priority(c, shard_source[(c, key, shard)])
+                        if (c, key, shard) in shard_source
+                        else 0
+                    )
+                    for shard in shards
+                )
+                for c in wanters
+            }
+            ordered = tuple(sorted(wanters, key=lambda c: (-priorities[c], upstream_load.get(c, 0), c)))
+            upstream_load[ordered[0]] = upstream_load.get(ordered[0], 0) + sum(
+                key_bytes[(ordered[0], key, shard)] for shard in shards
+            )
+            for client in ordered:
+                for shard in shards:
+                    groups.setdefault(client, {}).setdefault(key, {})[shard] = ordered
+        return groups
 
     def _make_push_to_ps_plan(
         self,

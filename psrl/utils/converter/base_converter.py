@@ -1,4 +1,6 @@
+import logging
 import math
+import os
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 
@@ -13,7 +15,11 @@ from psrl.utils.converter.model_mappings import (
     reshape_q_to_5d,
     reshape_qkv_to_3d,
 )
+from psrl.utils.nixl.moe_grouping import group_expert_tensors
 from psrl.utils.nixl.nixl_spec import NIXLSharding
+
+psrl_logger = logging.getLogger(__file__)
+psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "INFO"))
 
 
 class BaseConverter(ABC):
@@ -29,6 +35,29 @@ class BaseConverter(ABC):
                 model_info is populated lazily by the subclass during conversion.
         """
         self.model_info = parameter_mapping.get_model_info() if parameter_mapping is not None else {}
+
+    def maybe_group_experts(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        sharding_dict: dict[str, NIXLSharding],
+    ) -> tuple[dict, dict[str, NIXLSharding]]:
+        """Collapse per-expert keys into grouped keys after canonical conversion."""
+        num_experts = self.model_info.get("num_experts")
+        if not isinstance(num_experts, int) or isinstance(num_experts, bool) or num_experts <= 0:
+            return state_dict, sharding_dict
+
+        grouping = group_expert_tensors(state_dict, sharding_dict, num_experts=num_experts)
+        if grouping.num_groups:
+            keys_before = len(state_dict)
+            keys_after = len(grouping.state_dict)
+            psrl_logger.info(
+                "MoE grouping reduced %s keys to %s (%.1fx) across %s expert groups.",
+                keys_before,
+                keys_after,
+                (keys_before / keys_after) if keys_after else 1.0,
+                grouping.num_groups,
+            )
+        return grouping.state_dict, grouping.sharding_dict
 
     def maybe_reshape_qkv_to_3d(
         self,

@@ -38,7 +38,7 @@ staleness_buffer_entries: 512
 # number of responses (i.e. num sample times). > 1 for grpo
 rollout_n: 1
 
-# Weight synchronization mode for parameter server: cpu_ref or nixl_cpu
+# Weight synchronization mode: cpu_ref, nixl_cpu, or nixl_direct
 ps_mode: cpu_ref
 
 # Logging path

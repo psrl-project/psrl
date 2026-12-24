@@ -1,5 +1,6 @@
 # Copyright (c) 2025, PSRL Authors.
 
+import functools
 import logging
 import os
 from contextlib import nullcontext
@@ -26,6 +27,7 @@ from psrl.trainer.distillation.data import align_teacher_targets
 from psrl.utils.common.patch_utils import apply_tms_patch
 from psrl.utils.converter import create_parameter_mapping
 from psrl.utils.converter.param_sync import ParamSyncPlan
+from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
 from psrl.workers.config import DistillationConfig
 
 # Set an architecture before guarded Megatron imports on CPU workers.
@@ -128,9 +130,7 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
             train_interface,
         )
 
-        # TODO(linsh): Remove this strategy-specific configuration patch.
-        if self.config.actor.strategy == "megatron":
-            self.config.actor.megatron.use_per_rank_checkpoint = not self.psrl_config.checkpoint.use_dcp_save
+        self._write_gate_open = False
 
         if self.psrl_config.tms.range in ["train", "all"]:
             if torch_memory_saver is None:
@@ -169,9 +169,10 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
 
     def init_nixl_client(self):
         """Initialize the NIXL GPU-to-GPU weight-streaming client."""
-        # DCP `all_gather_object` can corrupt UCX endpoint addresses read by the
-        # background progress thread, so disable that thread during DCP saves.
-        enable_prog_thread = not self.psrl_config.checkpoint.use_dcp_save
+        # Direct supply needs the progress thread because rollouts read train ranks while they compute.
+        # DCP `all_gather_object` can corrupt UCX endpoint addresses, so non-direct DCP saves keep the thread off.
+        serves_direct_reads = not has_ps_data_plane(self.psrl_config.ps_mode)
+        enable_prog_thread = serves_direct_reads or not self.psrl_config.checkpoint.use_dcp_save
         self.nixl_storage_client = NIXLStorageClient(
             client_name=train_client_name(self.rank),
             server_name=NIXL_META_SERVER_NAME,
@@ -182,6 +183,7 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
             worker_index=self.rank,
             logging_path=self.psrl_config.logging_path,
             enable_prog_thread=enable_prog_thread,
+            pairwise_descriptors=has_ps_data_plane(self.psrl_config.ps_mode),
         )
         psrl_logger.info(f"NIXL client initialized on port {self.nixl_storage_client.client_port}.")
 
@@ -212,6 +214,7 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
             conversion_result = convert_megatron_inplace(
                 parameter_mapping,
                 self.actor.engine.module,
+                resident_exposure=not has_ps_data_plane(self.psrl_config.ps_mode),
             )
             self.unified_state_dict = conversion_result.state_dict
             self.local_sharding_dict = conversion_result.sharding_dict
@@ -219,12 +222,15 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
         else:
             raise NotImplementedError(f"nixl_convert_params does not support strategy '{strategy}'.")
 
-    def nixl_protocol(self, mode: str = "full"):
+    def nixl_protocol(self, mode: str = "full", bootstrap_version: int | None = None):
         """Run the 8-step NIXL server handshake.
 
         Args:
             mode: `full` registers real tensors. `meta` registers only metadata before
                 parameter server weights arrive.
+            bootstrap_version: Version to stamp already-loaded weights with for direct
+                supply. The caller supplies it because asking `PSManager` here would
+                deadlock against `wait_for_client_infos`.
         """
         meta_only = mode == "meta"
         if self.unified_state_dict is None or self.local_sharding_dict is None:
@@ -236,9 +242,19 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
         psrl_logger.info("nixl client protocol step 3: wait_for_server_sharding")
         unified_sharding_dict = self.nixl_storage_client.wait_for_server_sharding()
         psrl_logger.info("nixl client protocol step 4: register_local_tensors")
+        nixl_config = self.psrl_config.nixl
+        if nixl_config.get("publish_rollout_dtype") is not None:
+            from verl.utils.torch_dtypes import PrecisionType
+
+            self.nixl_storage_client.set_publish_cast(
+                PrecisionType.to_dtype(nixl_config.publish_train_dtype),
+                PrecisionType.to_dtype(nixl_config.publish_rollout_dtype),
+            )
         self.nixl_storage_client.register_local_tensors(
             self.unified_state_dict, unified_sharding_dict, meta_only=meta_only
         )
+        if bootstrap_version is not None and not meta_only:
+            self.nixl_storage_client.publish_version(bootstrap_version)
         psrl_logger.info("nixl client protocol step 5: send_local_info")
         self.nixl_storage_client.send_local_info()
         psrl_logger.info("nixl client protocol step 6: wait_for_server_info")
@@ -288,8 +304,8 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
         arena_config = self.psrl_config.nixl.get("weight_arena", None)
         if arena_config is None or not arena_config.get("actor_enabled", False):
             return None
-        if self.psrl_config.ps_mode not in ("nixl_cpu", "nixl_gpu"):
-            raise RuntimeError("psrl.nixl.weight_arena.actor_enabled requires psrl.ps_mode=nixl_cpu or nixl_gpu.")
+        if not uses_nixl(self.psrl_config.ps_mode):
+            raise RuntimeError("psrl.nixl.weight_arena.actor_enabled requires a NIXL ps_mode.")
         if self.psrl_config.tms.range not in ("train", "all"):
             raise RuntimeError("psrl.nixl.weight_arena.actor_enabled requires psrl.tms.range=train or all.")
         if self.config.actor.strategy != "fsdp2":
@@ -629,6 +645,64 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
                         elif strategy == "megatron":
                             self.config.actor.megatron.load_weight = True
             self._materialize_actor_weight_arena()
+            self._maybe_install_per_rank_checkpoint_manager()
+
+    def _maybe_install_per_rank_checkpoint_manager(self) -> None:
+        """Replace verl's DCP manager when Megatron saves per-rank checkpoints."""
+        if self.config.actor.strategy != "megatron" or self.psrl_config.checkpoint.use_dcp_save:
+            return
+        engine = getattr(self.actor, "engine", None)
+        manager = getattr(engine, "checkpoint_mananager", None) if engine is not None else None
+        if manager is None:
+            return
+        from psrl.utils.checkpoint.megatron_manager import PSRL_PerRankMegatronCheckpointManager
+
+        if isinstance(manager, PSRL_PerRankMegatronCheckpointManager):
+            return
+        manager.__class__ = PSRL_PerRankMegatronCheckpointManager
+        psrl_logger.info("Installed per-rank Megatron checkpoint manager.")
+
+    def _install_optimizer_write_gate(self) -> None:
+        """Close the pulled version before the optimizer writes its parameters."""
+        if not (self._is_actor and self.actor is not None and self.psrl_config.nixl.get("await_write_gate") is True):
+            return
+        engine = self.actor.engine
+        if getattr(engine, "_psrl_write_gate_installed", False):
+            return
+        original = engine.optimizer_step
+
+        @functools.wraps(original)
+        def gated_optimizer_step(*args, **kwargs):
+            self._open_write_gate_once()
+            return original(*args, **kwargs)
+
+        engine.optimizer_step = gated_optimizer_step
+        engine._psrl_write_gate_installed = True
+        psrl_logger.info(f"{self.log_prefix}: installed the optimizer write gate.")
+
+    def _open_write_gate_once(self) -> None:
+        """Announce the upcoming write once per update, then synchronize actor ranks."""
+        if self._write_gate_open:
+            return
+        if self.is_train_representative_rank:
+            ray.get(self.train_interface.ps_manager_handle.begin_write.remote())
+        world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+        if world_size > 1:
+            torch.distributed.barrier()
+        self._write_gate_open = True
+
+    def _close_write_gate(self, published: bool) -> None:
+        """Finish the update. A publish reopens the version. An aborted update stays closed."""
+        if not self._write_gate_open:
+            return
+        self._write_gate_open = False
+        if published or not self.is_train_representative_rank:
+            return
+        psrl_logger.warning(
+            f"{self.log_prefix}: update finished without publishing. Keeping the version "
+            "closed so readers cannot serve the partially updated parameters."
+        )
+        ray.get(self.train_interface.ps_manager_handle.abort_write.remote())
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @gpu_memory_logger_decorator(log_only_rank_0=False)
@@ -639,22 +713,30 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
             use_topk = loss.loss_settings.use_topk
             vocab_size = self.actor.model_config.hf_config.get_text_config().vocab_size
             data = align_teacher_targets(data, int(loss.topk) if use_topk else 1, use_topk, vocab_size=vocab_size)
-        with log_dual_events("Train actor", psrl_logger, event_type=EventType.TRAIN):
-            output = ActorRolloutRefWorker.update_actor(self, data)
-        push_model = tu.pop(data, key="push_model", default=True)
-        if not push_model:
-            return output
+        self._write_gate_open = False
+        self._install_optimizer_write_gate()
+        published = False
+        try:
+            with log_dual_events("Train actor", psrl_logger, event_type=EventType.TRAIN):
+                output = ActorRolloutRefWorker.update_actor(self, data)
+            push_model = tu.pop(data, key="push_model", default=True)
+            if not push_model:
+                return output
 
-        torch.cuda.synchronize()
-        context_manager = (
-            exclusive_push_model_context(self.train_interface.ps_manager_handle)
-            if self.is_train_representative_rank
-            else nullcontext()
-        )
-        with context_manager:
-            with log_dual_events("Push model", psrl_logger, event_type=EventType.PUSH):
-                PSRL_BaseTrainWorker.push_model(self)
-        return output
+            torch.cuda.synchronize()
+            gate_enabled = self.psrl_config.nixl.get("await_write_gate") is True
+            context_manager = (
+                exclusive_push_model_context(self.train_interface.ps_manager_handle)
+                if self.is_train_representative_rank and not gate_enabled
+                else nullcontext()
+            )
+            with context_manager:
+                with log_dual_events("Push model", psrl_logger, event_type=EventType.PUSH):
+                    PSRL_BaseTrainWorker.push_model(self)
+            published = True
+            return output
+        finally:
+            self._close_write_gate(published)
 
     def reload_optimizer_after_pull(self):
         """Reload optimizer's fp32/bf16 master params from the model's current bf16 params after NIXL pull."""

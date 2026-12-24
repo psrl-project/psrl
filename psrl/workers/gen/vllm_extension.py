@@ -27,7 +27,7 @@ from vllm_patches.interfaces import supports_weight_layout
 
 from psrl.utils.common.nixl_metadata import ClientInfoUpdates
 from psrl.utils.common.nixl_names import NIXL_META_SERVER_NAME
-from psrl.utils.common.worker_naming import gen_client_name
+from psrl.utils.common.worker_naming import gen_client_instance, gen_client_name
 from psrl.utils.converter import create_parameter_mapping
 from psrl.utils.converter.param_sync import ParamSyncPlan
 from psrl.utils.converter.vllm_converter import convert_vllm_inplace
@@ -795,6 +795,7 @@ class vLLMWorkerExtension:
         nixl_config: DictConfig,
         replica_idx: int,
         logging_path: str | None = None,
+        pairwise_descriptors: bool = True,
     ):
         # NIXL attributes
         self.unified_state_dict = None
@@ -812,6 +813,7 @@ class vLLMWorkerExtension:
             replica_idx=replica_idx,
             worker_index=self.get_instance_local_rank(),
             logging_path=logging_path,
+            pairwise_descriptors=pairwise_descriptors,
         )
         psrl_logger.info(f"NIXL client initialized on port {self.nixl_storage_client.client_port}.")
 
@@ -1035,7 +1037,6 @@ class vLLMWorkerExtension:
             # self.nixl_storage_client.wait(key, "gen_pull", "READ", target_client=target_client_name)
         wait_elapsed_s = time.perf_counter() - wait_start
         finish_start = time.perf_counter()
-        self.nixl_storage_client.merge_and_finish_cached_xfer()
         self.cuda_synchronize()
         raw_fingerprint = self._capture_weight_fingerprint(
             stage="rollout_after_raw_pull",
@@ -1076,6 +1077,88 @@ class vLLMWorkerExtension:
         )
         # Return fingerprints to the outer Ray actor because EngineCore does not inherit its component file logger.
         return {
+            "model_version": model_version,
+            "raw_fingerprint": raw_fingerprint,
+            "final_fingerprint": final_fingerprint,
+        }
+
+    def nixl_direct_pull_model_core(
+        self,
+        epoch: int,
+        participant_instances: list[int] | None = None,
+        version_holders: frozenset[str] | None = None,
+        target_version: int = -1,
+        pull_epoch: int | None = None,
+        model_version: int = -1,
+        fingerprint_options: dict | None = None,
+    ) -> dict:
+        """Pull latest weights through the NIXL pull engine for direct supply."""
+        from psrl.utils.nixl.pull_engine import ChunkUnavailable, PullPreempted, TornPull
+
+        self.pull_times = getattr(self, "pull_times", 0) + 1
+        participants = None
+        if participant_instances is not None:
+            allowed = set(participant_instances)
+            plan = self.nixl_storage_client.comm_plan
+            members = plan.peer_group_members(self.nixl_storage_client.client_name) if plan is not None else set()
+            participants = {name for name in members if gen_client_instance(name) in allowed}
+            participants.add(self.nixl_storage_client.client_name)
+        try:
+            report = self.nixl_storage_client.pull_engine().pull(
+                epoch,
+                participants,
+                version_holders=version_holders,
+                target_version=target_version,
+                pull_epoch=pull_epoch,
+                on_preempt_ack=self.nixl_storage_client.send_pull_preempt_ack,
+            )
+        except ChunkUnavailable as unavailable:
+            psrl_logger.warning(
+                f"{self.nixl_storage_client.client_name}: pull {self.pull_times} skipped: {unavailable}."
+            )
+            if unavailable.dead:
+                self.nixl_storage_client.pull_engine().mark_unavailable(unavailable.dead)
+            return {"landed": False, "versions": frozenset(), "reason": "unavailable", "repaired": False}
+        except TornPull as torn:
+            psrl_logger.warning(f"{self.nixl_storage_client.client_name}: pull {self.pull_times} torn: {torn}.")
+            return {"landed": False, "versions": frozenset(), "reason": "torn", "repaired": False}
+        except PullPreempted as preempted:
+            psrl_logger.warning(
+                f"{self.nixl_storage_client.client_name}: pull {self.pull_times} could not be "
+                f"repaired after preemption: {preempted}."
+            )
+            return {"landed": False, "versions": frozenset(), "reason": "preempted", "repaired": False}
+        if report.failed_sources:
+            self.nixl_storage_client.pull_engine().mark_unavailable(report.failed_sources)
+        self.cuda_synchronize()
+        raw_fingerprint = self._capture_weight_fingerprint(
+            stage="rollout_after_raw_pull",
+            model_version=model_version,
+            options=fingerprint_options,
+        )
+        self.param_sync_plan.after_pull(self.unified_state_dict)
+        self.cuda_synchronize()
+        final_fingerprint = self._capture_weight_fingerprint(
+            stage="rollout_after_param_sync",
+            model_version=model_version,
+            options=fingerprint_options,
+        )
+        versions = frozenset(report.versions)
+        if len(versions) > 1:
+            psrl_logger.warning(
+                f"{self.nixl_storage_client.client_name}: pull {self.pull_times} assembled shards from "
+                f"versions {sorted(versions)}."
+            )
+            return {"landed": False, "versions": versions, "reason": "torn", "repaired": False}
+        psrl_logger.info(
+            f"{self.nixl_storage_client.client_name}: pull {self.pull_times} (epoch {epoch}) took "
+            f"{report.seconds:.3f}s."
+        )
+        return {
+            "landed": True,
+            "versions": versions,
+            "reason": None,
+            "repaired": report.repaired,
             "model_version": model_version,
             "raw_fingerprint": raw_fingerprint,
             "final_fingerprint": final_fingerprint,
