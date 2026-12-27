@@ -49,3 +49,32 @@ from transformers import AutoConfig
 config = AutoConfig.from_pretrained(model_path)
 param_mapping = create_parameter_mapping(YourModelClass, config)
 ```
+
+## vLLM get_dest backend
+
+Set `PSRL_VLLM_WEIGHT_BACKEND=get_dest` to build the rollout canonical state
+dict from the native vLLM Direct Reload API. This backend requires a vLLM build
+with the native LoadPlan and Direct Reload APIs, such as vLLM v0.34.1rc0, and
+`VLLM_RELOAD_MODE=direct`. It also expects raw HF metadata from the PS manager.
+The pipeline is:
+
+```text
+PS metadata -> checkpoint schema normalization -> vLLM plan_loads / get_dest
+-> generic tensor geometry and sharding validation -> direct or receive
+-> NIXL transfer -> reload finalization
+```
+
+`plan_metadata_adapter.py` owns checkpoint schema normalization and generic
+metadata expansion, including fused MoE per-expert metadata. `load_plan_converter.py`
+maps each `get_dest` box and target view to PSRL canonical keys, derives
+`NIXLSharding`, and validates coverage, overlaps, EP ownership, and transfer
+completeness. Local receive buffers are allocated for dtype casts, multi-target
+or multi-shard writes, or target views that cannot be registered directly.
+
+The backend fails closed on fallback entries, unsupported layouts, uncovered
+target bytes, EP ownership errors, and incomplete NIXL shard transfers. It
+never falls back to the legacy backend at runtime.
+
+The default `PSRL_VLLM_WEIGHT_BACKEND=legacy` keeps the previous layout plugin
+and parameter mapping path. The get_dest APIs are imported lazily and detected
+by capability, so the legacy path remains usable on vLLM v0.30.0.
