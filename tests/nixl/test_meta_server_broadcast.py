@@ -5,6 +5,7 @@ import time
 import pytest
 from psrl.utils.nixl.comm_plan import NIXLCommPlan  # noqa: E402
 from psrl.utils.nixl.nixl_spec import NIXLClientType  # noqa: E402
+from psrl.utils.nixl.notifications import NotifKind  # noqa: E402
 from psrl.utils.nixl.server import NIXLMetaServer  # noqa: E402
 
 pytestmark = pytest.mark.cpu_test
@@ -59,8 +60,10 @@ def _make_server(agent, *, agent_count: int = 8, max_workers: int = 4) -> NIXLMe
     server._client_temp_mappings = {name: {("weight", (0,)): name.encode()} for name in server.client_infos}
     server.comm_plan = NIXLCommPlan({}, {}, {})
     server.agent = agent
-    server._is_all_client_infos_recved = True
-    server._is_all_temp_mappings_recved = True
+    server._agents_reported = {
+        NotifKind.CLIENT_INFO: set(server.connected_clients),
+        NotifKind.TEMP_MAPPING: set(server.connected_clients),
+    }
     return server
 
 
@@ -112,8 +115,10 @@ def test_client_info_broadcast_includes_counterpart_types_and_per_agent_plan():
         train_pull_from_ps_plan={"push": {"weight": {"ps_1": [(1,)]}}},
     )
     server.agent = agent
-    server._is_all_client_infos_recved = True
-    server._is_all_temp_mappings_recved = True
+    server._agents_reported = {
+        NotifKind.CLIENT_INFO: set(server.connected_clients),
+        NotifKind.TEMP_MAPPING: set(server.connected_clients),
+    }
 
     server.notify_all_client_infos_and_comm_plan()
 

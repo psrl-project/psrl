@@ -76,6 +76,29 @@ class ZeroCenteredGammaSync:
 
 
 @dataclass
+class ResidentZeroCenteredGammaSync:
+    """Keep a separate exposed gamma correct at all times for direct supply."""
+
+    key: str
+    source_param: torch.Tensor
+
+    def before_push(self, state_dict: dict[str, torch.Tensor]) -> None:
+        """Refresh the exposed copy. Under direct supply this is the publish point."""
+        if self.key in state_dict:
+            exposed = state_dict[self.key]
+            exposed.copy_(self.source_param)
+            exposed.add_(1)
+
+    def after_push(self, state_dict: dict[str, torch.Tensor]) -> None:
+        """Leave the exposed copy correct between pulls."""
+
+    def after_pull(self, state_dict: dict[str, torch.Tensor]) -> None:
+        if self.key in state_dict:
+            self.source_param.copy_(state_dict[self.key])
+            self.source_param.sub_(1)
+
+
+@dataclass
 class DTypeCastSync:
     """Keep an externally exposed dtype copy synchronized with the real train parameter."""
 

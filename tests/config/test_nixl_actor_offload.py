@@ -18,7 +18,7 @@ def _config(ps_mode, strategy, **offload):
     )
 
 
-@pytest.mark.parametrize("ps_mode", ["nixl_cpu", "nixl_gpu"])
+@pytest.mark.parametrize("ps_mode", ["nixl_cpu", "nixl_gpu", "nixl_direct"])
 @pytest.mark.parametrize("strategy", ["fsdp", "fsdp2"])
 @pytest.mark.parametrize("option", ["param_offload", "offload_policy"])
 def test_nixl_rejects_fsdp_parameter_offloading(ps_mode, strategy, option):
@@ -26,7 +26,7 @@ def test_nixl_rejects_fsdp_parameter_offloading(ps_mode, strategy, option):
         validate_nixl_actor_offload(_config(ps_mode, strategy, **{option: True}))
 
 
-@pytest.mark.parametrize("ps_mode", ["nixl_cpu", "nixl_gpu"])
+@pytest.mark.parametrize("ps_mode", ["nixl_cpu", "nixl_gpu", "nixl_direct"])
 def test_nixl_allows_optimizer_offloading(ps_mode):
     validate_nixl_actor_offload(_config(ps_mode, "fsdp2", optimizer_offload=True))
 

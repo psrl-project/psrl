@@ -22,6 +22,10 @@ def _client(name):
     client._all_client_infos = {}
     client._all_temp_mappings = {}
     client._target_client_connected = {}
+    client._region_mapper = None
+    client._prepared_dlists = {}
+    client._full_meta_loaded = set()
+    client._pull_engine = None
     client.agent = Mock()
     return client
 

@@ -406,7 +406,6 @@ class TrainClientActor:
                     ps_client_name,
                     key,
                     "train_push",
-                    merge_and_cache_xfer=False,
                 )
                 if len(shards_to_transfer) > 0:
                     wait_operations.append((key, ps_client_name, shards_to_transfer))
@@ -609,13 +608,11 @@ class GenClientActor:
                     ps_client_name,
                     key,
                     "gen_pull",
-                    merge_and_cache_xfer=False,
                 )
                 if len(shards_to_transfer) > 0:
                     wait_operations.append((key, ps_client_name, shards_to_transfer))
         for key, ps_client_name, shards_to_transfer in wait_operations:
             self.client.wait(key, "gen_pull", "READ", target_client=ps_client_name)
-        self.client.merge_and_finish_cached_xfer()
         total_end_time = time.time()
         # torch.cuda.synchronize()
         self.print(f"Total pull from ps done: {total_end_time - total_start_time}s")

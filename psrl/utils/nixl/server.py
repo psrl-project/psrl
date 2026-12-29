@@ -1,5 +1,6 @@
 import copy
 import logging
+import math
 import os
 import pickle
 import time
@@ -8,12 +9,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from nixl._api import nixl_agent, nixl_agent_config
 from omegaconf import DictConfig
 
+from psrl.utils.common.worker_naming import gen_client_instance, gen_client_rank
 from psrl.utils.nixl.comm_plan import CommunicationPlanner, NIXLCommPlan
-from psrl.utils.nixl.nixl_spec import (
-    NIXLClientInfo,
-    NIXLClientType,
-    NIXLSharding,
-)
+from psrl.utils.nixl.nixl_spec import NIXLClientInfo, NIXLClientType, NIXLSharding
+from psrl.utils.nixl.notifications import NotifKind, decode
 
 psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "INFO"))
@@ -26,7 +25,9 @@ class NIXLMetaServer:
         self.server_port = nixl_config.server_port
         self.metadata_broadcast_max_workers = int(nixl_config.get("metadata_broadcast_max_workers", 8))
         if self.metadata_broadcast_max_workers < 1:
-            raise ValueError("nixl.metadata_broadcast_max_workers must be at least 1")
+            raise ValueError("nixl.metadata_broadcast_max_workers must be at least 1.")
+        self._peer_diffusion = bool(nixl_config.get("peer_diffusion", True))
+        self._handshake_timeout = float(nixl_config.get("handshake_timeout_s", 1800.0))
         psrl_logger.info(
             f"[nixl-handshake] Initializing server agent={self.server_name!r} "
             f"UCX_TLS={os.environ.get('UCX_TLS')!r} "
@@ -35,490 +36,252 @@ class NIXLMetaServer:
         self.agent = nixl_agent(
             self.server_name,
             nixl_agent_config(
-                True,
-                True,
-                self.server_port,
+                enable_prog_thread=True,
+                enable_listen_thread=True,
+                listen_port=self.server_port,
                 num_workers=self.metadata_broadcast_max_workers,
             ),
         )
-        self.connected_clients: dict[
-            str, list[str]
-        ] = {}  # agent_name -> [client_name1, client_name2, ...], one agent can bind to multiple clients
+        self.connected_clients: dict[str, list[str]] = {}
         self.client_sharding_dicts: dict[str, dict[str, NIXLSharding]] = {}
         self.client_infos: dict[str, NIXLClientInfo] = {}
         self.client_info_bytes: dict[str, bytes] = {}
-
         self.client_unified_sharding_dicts: dict[str, dict[str, NIXLSharding]] = {}
         self.comm_plan: NIXLCommPlan | None = None
         self._client_temp_mappings: dict[str, dict] = {}
-
-        self._is_all_client_shardings_recved = False
-        self._is_all_client_infos_recved = False
-        self._is_all_temp_mappings_recved = False
-
-        # NOTE(claude): Broadcast initialization makes PS workers direct peers, so
-        # each receives every PS GPU descriptor.
+        self._agents_reported: dict[NotifKind, set[str]] = {kind: set() for kind in NotifKind}
         self._broadcast_init_enabled = broadcast_init_enabled
 
-    def _add_client(self, agent_name: str, client_name: str):
-        if agent_name not in self.connected_clients:
-            self.connected_clients[agent_name] = []
-        if client_name not in self.connected_clients[agent_name]:
-            self.connected_clients[agent_name].append(client_name)
+    def _add_client(self, agent_name: str, client_name: str) -> None:
+        clients = self.connected_clients.setdefault(agent_name, [])
+        if client_name not in clients:
+            clients.append(client_name)
 
-    def _remote_metadata_ready(self, agent_name: str) -> bool:
-        """Return whether this server can address `agent_name` as a remote NIXL peer."""
-        try:
-            return bool(self.agent.check_remote_metadata(agent_name))
-        except Exception as e:
-            psrl_logger.warning(
-                f"[nixl-handshake] check_remote_metadata({agent_name}) raised {type(e).__name__}: {e}."
-            )
-            return False
-
-    def _log_remote_metadata_probe(self, stage: str) -> tuple[list[str], list[str]]:
-        """Probe remote metadata for every connected agent and log ready vs missing."""
-        ready_agents: list[str] = []
-        missing_agents: list[str] = []
-        for agent_name in self.connected_clients:
-            if self._remote_metadata_ready(agent_name):
-                ready_agents.append(agent_name)
+    def _route_notif(self, agent_name: str, notif) -> None:
+        """File one decoded handshake notification into its registry."""
+        for client_name, payload in notif.entries.items():
+            if notif.kind is NotifKind.SHARDING:
+                self.client_sharding_dicts[client_name] = payload
+            elif notif.kind is NotifKind.CLIENT_INFO:
+                self.client_info_bytes[client_name] = payload
+                self.client_infos[client_name] = NIXLClientInfo.deserialize(payload)
+            elif notif.kind is NotifKind.TEMP_MAPPING:
+                self._client_temp_mappings[client_name] = payload
             else:
-                missing_agents.append(agent_name)
-        psrl_logger.info(
-            f"[nixl-handshake] {stage}: remote_md_ready={ready_agents} "
-            f"remote_md_missing={missing_agents} "
-            f"connected_clients={dict(self.connected_clients)}."
-        )
-        return ready_agents, missing_agents
+                continue
+            self._add_client(agent_name, client_name)
+        self._agents_reported[notif.kind].add(agent_name)
 
-    def wait_for_client_shardings(self, expected_agents: int = 1, timeout: float = 600.0):
-        """
-        Wait for all agents to connect and send sharding.
-        """
-        psrl_logger.info(f"Waiting for {expected_agents} agents to connect and send sharding...")
-        if self._is_all_client_shardings_recved:
-            # TODO(lhy): Support elastic clients after initial registration.
-            return True
-        start = time.time()
-        already_recved_agents = set()
-        while len(already_recved_agents) < expected_agents:
-            notifs = self.agent.get_new_notifs()
-            for agent_name, notif_list in notifs.items():
-                for notif in notif_list:
-                    try:
-                        multi_shardings = pickle.loads(notif)
-                        assert isinstance(multi_shardings, dict), (
-                            f"Expected a dict of multi_shardings, but got {multi_shardings}"
-                        )
-                        is_new_agent = agent_name not in already_recved_agents
-                        for client_name, sharding_dict in multi_shardings.items():
-                            self.client_sharding_dicts[client_name] = sharding_dict
-                            self._add_client(agent_name, client_name)
-                            already_recved_agents.add(agent_name)
-                        if is_new_agent:
-                            # NOTE(yfzhao): A received sharding notif does not prove the
-                            # server loaded this agent's metadata for reverse send_notif.
-                            psrl_logger.info(
-                                f"[nixl-handshake] received sharding from agent={agent_name} "
-                                f"clients={list(multi_shardings)} "
-                                f"recv={len(already_recved_agents)}/{expected_agents} "
-                                f"elapsed={time.time() - start:.3f}s "
-                                f"remote_md_ready={self._remote_metadata_ready(agent_name)}."
-                            )
-                    except Exception:
-                        continue
-            if time.time() - start > timeout:
-                raise TimeoutError("Timeout waiting for agents.")
-            time.sleep(0.01)
-        self._is_all_client_shardings_recved = True
-        psrl_logger.info(
-            f"All {len(self.client_sharding_dicts)} clients of {expected_agents} agents "
-            f"sent sharding after {time.time() - start} seconds."
-        )
-        self._log_remote_metadata_probe("after wait_for_client_shardings")
+    def drain_pull_acks(self, on_ack) -> None:
+        """Deliver write-gate acknowledgements to `on_ack(instance, epoch)` while routing other mail."""
+        for agent_name, notif_list in self.agent.get_new_notifs().items():
+            for raw in notif_list:
+                notif = decode(raw)
+                if notif is None or notif.kind in (NotifKind.PULL_PREEMPT, NotifKind.CHUNK_DONE):
+                    continue
+                if notif.kind is NotifKind.PULL_PREEMPT_ACK:
+                    for client_name, payload in notif.entries.items():
+                        ack_epoch = int(payload.get("epoch", -1))
+                        on_ack((gen_client_instance(client_name), gen_client_rank(client_name)), ack_epoch)
+                    continue
+                self._route_notif(agent_name, notif)
 
-    def wait_for_client_infos(self, expected_agents: int = 1, timeout: float = 600.0):
-        """
-        Wait for all agents to connect and send client infos.
-        """
-        psrl_logger.info(f"Waiting for {expected_agents} agents to send client infos...")
-        if self._is_all_client_infos_recved:
-            # TODO(lhy): Support elastic clients after initial registration.
-            return True
-        start = time.time()
-        already_recved_agents = set()
-        while len(already_recved_agents) < expected_agents:
-            notifs = self.agent.get_new_notifs()
-            for agent_name, notif_list in notifs.items():
-                for notif in notif_list:
-                    try:
-                        multi_infos = pickle.loads(notif)
-                        assert isinstance(multi_infos, dict), f"Expected a dict of multi_infos, but got {multi_infos}"
-                        for client_name, info in multi_infos.items():
-                            self.client_infos[client_name] = NIXLClientInfo.deserialize(info)
-                            self.client_info_bytes[client_name] = info
-                            self._add_client(agent_name, client_name)
-                            already_recved_agents.add(agent_name)
-                    except Exception:
-                        continue
-            if time.time() - start > timeout:
-                raise TimeoutError("Timeout waiting for agents.")
+    def _wait_for(self, kind: NotifKind, expected_agents: int, timeout: float | None, what: str) -> None:
+        """Block until `expected_agents` have reported `kind`."""
+        budget = self._handshake_timeout if timeout is None else timeout
+        start = time.monotonic()
+        reported = self._agents_reported[kind]
+        psrl_logger.info(f"Waiting for {expected_agents} agents to send {what}...")
+        while len(reported) < expected_agents:
+            for agent_name, notif_list in self.agent.get_new_notifs().items():
+                for raw in notif_list:
+                    notif = decode(raw)
+                    if notif is not None and notif.kind in (
+                        NotifKind.SHARDING,
+                        NotifKind.CLIENT_INFO,
+                        NotifKind.TEMP_MAPPING,
+                    ):
+                        self._route_notif(agent_name, notif)
+            if len(reported) >= expected_agents:
+                break
+            elapsed = time.monotonic() - start
+            if elapsed > budget:
+                raise TimeoutError(
+                    f"Timeout waiting for {expected_agents} agents to send {what}, "
+                    f"{len(reported)} reported in {elapsed:.1f}s."
+                )
             time.sleep(0.01)
-        self._is_all_client_infos_recved = True
-        psrl_logger.info(
-            f"All {len(self.client_infos)} clients of {expected_agents} agents "
-            f"sent client infos after {time.time() - start} seconds."
-        )
+        psrl_logger.info(f"{len(reported)} agents sent {what} after {time.monotonic() - start:.1f} seconds.")
 
-    def wait_for_client_temp_mappings(self, expected_agents: int = 1, timeout: float = 600.0):
-        """
-        Wait for all agents to send temporary mappings.
-        """
-        psrl_logger.info(f"Waiting for {expected_agents} agents to send temp mappings...")
-        if self._is_all_temp_mappings_recved:
-            return True
-        start = time.time()
-        already_recved_agents = set()
-        while len(already_recved_agents) < expected_agents:
-            notifs = self.agent.get_new_notifs()
-            for agent_name, notif_list in notifs.items():
-                for notif in notif_list:
-                    try:
-                        multi_temp_mappings = pickle.loads(notif)
-                        assert isinstance(multi_temp_mappings, dict), (
-                            f"Expected a dict of multi_temp_mappings, but got {multi_temp_mappings}"
-                        )
-                        for client_name, temp_mapping in multi_temp_mappings.items():
-                            self._client_temp_mappings[client_name] = temp_mapping
-                            self._add_client(agent_name, client_name)
-                            already_recved_agents.add(agent_name)
-                    except Exception:
-                        continue
-            if time.time() - start > timeout:
-                raise TimeoutError("Timeout waiting for agents temp mappings.")
-            time.sleep(0.01)
-        self._is_all_temp_mappings_recved = True
-        psrl_logger.info(
-            f"All {len(self._client_temp_mappings)} clients of {expected_agents} agents "
-            f"sent temp mappings after {time.time() - start} seconds."
-        )
+    def wait_for_client_shardings(self, expected_agents: int = 1, timeout: float | None = None):
+        self._wait_for(NotifKind.SHARDING, expected_agents, timeout, "sharding")
+
+    def wait_for_client_infos(self, expected_agents: int = 1, timeout: float | None = None):
+        self._wait_for(NotifKind.CLIENT_INFO, expected_agents, timeout, "client infos")
+
+    def wait_for_client_temp_mappings(self, expected_agents: int = 1, timeout: float | None = None):
+        self._wait_for(NotifKind.TEMP_MAPPING, expected_agents, timeout, "temp mappings")
 
     def make_unified_sharding(self):
-        """
-        Make unified sharding for all clients.
-        """
-        assert self._is_all_client_shardings_recved, "Not all clients sent sharding yet."
+        """Build unified finest-mesh shardings across all connected clients."""
+        assert self._agents_reported[NotifKind.SHARDING], "No client has sent sharding yet."
         assert not self.client_unified_sharding_dicts, "Unified sharding already made."
-        _t_start = time.time()
-        # We first need to guarantee that all client shardings have the same keys
-        all_keys = set()
-        for client_name, sharding_dict in self.client_sharding_dicts.items():
+        started = time.monotonic()
+        all_keys: set[str] = set()
+        for sharding_dict in self.client_sharding_dicts.values():
             all_keys.update(sharding_dict.keys())
-        _t_keys = time.time()
-        # Build each key's finest common sharding representation.
+        finest_meshes: dict[str, dict[int, int]] = {}
         for key in all_keys:
             shard_mesh_list = []
-            for client_name, sharding_dict in self.client_sharding_dicts.items():
+            for sharding_dict in self.client_sharding_dicts.values():
                 if key not in sharding_dict:
-                    # Pipeline stages may omit keys but still need an empty shard descriptor.
                     sharding_dict[key] = NIXLSharding.empty()
                 shard_mesh_list.append(sharding_dict[key].shard_mesh)
             finest_shard_mesh = NIXLSharding.find_finest_shard_mesh(shard_mesh_list)
+            finest_meshes[key] = dict(finest_shard_mesh)
             for client_name, sharding_dict in self.client_sharding_dicts.items():
-                if client_name not in self.client_unified_sharding_dicts:
-                    self.client_unified_sharding_dicts[client_name] = {}
                 # Split parameters may share their input descriptor, so each key needs its own refinement.
                 sharding = copy.deepcopy(sharding_dict[key])
                 sharding.refactor_based_on_finer_shard_mesh(finest_shard_mesh)
-                self.client_unified_sharding_dicts[client_name][key] = sharding
+                self.client_unified_sharding_dicts.setdefault(client_name, {})[key] = sharding
         psrl_logger.info(
-            f"[timing] make_unified_sharding done: total={time.time() - _t_start:.3f}s, "
-            f"collect_keys={_t_keys - _t_start:.3f}s, "
-            f"refactor={time.time() - _t_keys:.3f}s, "
-            f"n_clients={len(self.client_sharding_dicts)}, n_keys={len(all_keys)}"
+            f"[timing] make_unified_sharding done: total={time.monotonic() - started:.3f}s, "
+            f"n_clients={len(self.client_sharding_dicts)}, n_keys={len(finest_meshes)}."
         )
+        if finest_meshes:
+            worst = sorted(finest_meshes.items(), key=lambda kv: -math.prod(kv[1].values()))[:5]
+            total_shards = sum(math.prod(m.values()) for m in finest_meshes.values())
+            psrl_logger.info(
+                "[finest mesh] n_keys=%d total_shards=%d, largest: %s.",
+                len(finest_meshes),
+                total_shards,
+                ", ".join(f"{k}={dict(m)} ({math.prod(m.values())} shards)" for k, m in worst),
+            )
 
     def make_comm_plan(self):
-        """
-        Make communication plan for all clients.
-        """
-        assert self._is_all_client_infos_recved, "Not all clients sent client infos yet."
+        """Build the communication plan across all registered clients."""
+        assert self._agents_reported[NotifKind.CLIENT_INFO], "No client has sent client infos yet."
         assert not self.comm_plan, "Communication plan already made."
-
-        psrl_logger.info("Making communication plan...")
-        start = time.time()
-        try:
-            self.comm_plan = CommunicationPlanner().make_comm_plan(self.client_infos)
-        except Exception:
-            client_type_counts: dict[str, int] = {}
-            for client_info in self.client_infos.values():
-                client_type = client_info.type.value
-                client_type_counts[client_type] = client_type_counts.get(client_type, 0) + 1
-            psrl_logger.exception(
-                "Failed to make communication plan after %.3f seconds: clients=%d, "
-                "key_refs=%d, shard_refs=%d, client_types=%s",
-                time.time() - start,
-                len(self.client_infos),
-                sum(len(client.tensor_infos) for client in self.client_infos.values()),
-                sum(
-                    len(tensor_info.sharding.shard_indices)
-                    for client in self.client_infos.values()
-                    for tensor_info in client.tensor_infos.values()
-                ),
-                client_type_counts,
-            )
-            raise
-        psrl_logger.info(f"Communication plan made after {time.time() - start} seconds.")
+        started = time.monotonic()
+        planner = CommunicationPlanner(peer_diffusion=self._peer_diffusion)
+        self.comm_plan = planner.make_comm_plan(self.client_infos)
+        psrl_logger.info(f"Communication plan made after {time.monotonic() - started:.3f} seconds.")
 
     def notify_all_client_shardings(self):
-        """
-        Notify all connected clients with their sharding.
-        """
-        assert self._is_all_client_shardings_recved, "Not all clients sent sharding yet."
+        """Notify all connected agents with their unified sharding dicts."""
+        assert self._agents_reported[NotifKind.SHARDING], "No client has sent sharding yet."
         assert self.client_unified_sharding_dicts, "Unified sharding not made yet."
-        agent_items = list(self.connected_clients.items())
-        self._log_remote_metadata_probe("before notify_all_client_shardings")
-        already_sent: list[str] = []
-        for idx, (agent_name, client_names) in enumerate(agent_items, start=1):
+        for agent_name, client_names in self.connected_clients.items():
             client_sharding_dicts = {}
             for client_name in client_names:
                 assert client_name in self.client_unified_sharding_dicts, (
                     f"Client {client_name} not found in unified sharding dicts."
                 )
-                sharding_dict = self.client_unified_sharding_dicts[client_name]
-                client_sharding_dicts[client_name] = sharding_dict
-            payload = pickle.dumps(client_sharding_dicts)
-            md_ready = self._remote_metadata_ready(agent_name)
-            remaining = [name for name, _ in agent_items[idx:]]
-            psrl_logger.info(
-                f"[nixl-handshake] notify sharding {idx}/{len(agent_items)}: "
-                f"agent={agent_name} clients={client_names} "
-                f"payload_bytes={len(payload)} remote_md_ready={md_ready}."
-            )
-            try:
-                send_start = time.monotonic()
-                self.agent.send_notif(agent_name, payload)
-                psrl_logger.info(
-                    f"[nixl-handshake] notify sharding ok: agent={agent_name} "
-                    f"send={time.monotonic() - send_start:.3f}s."
-                )
-            except Exception:
-                psrl_logger.exception(
-                    f"[nixl-handshake] notify sharding FAILED: agent={agent_name} "
-                    f"clients={client_names} payload_bytes={len(payload)} "
-                    f"remote_md_ready={md_ready} already_sent={already_sent} "
-                    f"remaining={remaining}."
-                )
-                raise
-            already_sent.append(agent_name)
+                client_sharding_dicts[client_name] = self.client_unified_sharding_dicts[client_name]
+            self.agent.send_notif(agent_name, pickle.dumps(client_sharding_dicts))
 
     def _get_relevant_client_names_for_agent(self, agent_name: str) -> set[str]:
-        """
-        Return this agent's clients plus the exact remote clients referenced by its plan.
-
-        Only the initiating side needs the remote descriptors, so the rules are:
-          - PUSH_SIDE needs: all PS_FOR_PUSH (train pushes to PS)
-          - PULL_SIDE needs: all PS_FOR_PULL (gen pulls from PS)
-          - PS clients do not initiate transfers and need no remote infos beyond their own,
-            unless broadcast_init is enabled. In that case PS workers write to each other
-            and therefore need every other PS worker's descriptors.
-
-        PS clients are passive transfer targets, so they only retain their own infos.
-        PUSH_SIDE and PULL_SIDE clients receive descriptors only for PS clients that
-        occur in their per-key communication plans.
-        """
-
+        """Return the client names whose descriptors `agent_name` actually needs."""
         my_clients: set[str] = set(self.connected_clients[agent_name])
-        relevant: set[str] = set(my_clients)  # always include own clients
-
-        # Determine which types this agent's clients have.
+        relevant: set[str] = set(my_clients)
         my_types: set[NIXLClientType] = {self.client_infos[c].type for c in my_clients if c in self.client_infos}
 
-        # Initiating side → counterpart type mapping.
         type_needs: dict[NIXLClientType, NIXLClientType] = {
             NIXLClientType.PUSH_SIDE: NIXLClientType.PS_FOR_PUSH,
             NIXLClientType.PULL_SIDE: NIXLClientType.PS_FOR_PULL,
         }
-        needed_types: set[NIXLClientType] = {dst for src, dst in type_needs.items() if src in my_types}
+        if not any(info.type is NIXLClientType.PS_FOR_PULL for info in self.client_infos.values()):
+            type_needs[NIXLClientType.PULL_SIDE] = NIXLClientType.PUSH_SIDE
 
+        needed_types = {dst for src, dst in type_needs.items() if src in my_types}
         for client_name, client_info in self.client_infos.items():
             if client_info.type in needed_types:
                 relevant.add(client_name)
 
-        # Broadcast initialization uses direct PS writes, so include every PS
-        # descriptor in the existing info exchange.
+        if self.comm_plan is not None:
+            for client_name in my_clients:
+                relevant.update(self.comm_plan.peer_group_members(client_name))
+
         if self._broadcast_init_enabled:
             ps_types = {NIXLClientType.PS_FOR_PUSH, NIXLClientType.PS_FOR_PULL}
             if my_types & ps_types:
                 for client_name, client_info in self.client_infos.items():
                     if client_info.type in ps_types:
                         relevant.add(client_name)
-
         return relevant
 
     def notify_all_client_infos_and_comm_plan(self):
-        """
-        Notify all connected agents with relevant client infos and the comm plan.
-
-        Each agent receives only the client infos and communication-plan entries it uses.
-        """
-        assert self._is_all_client_infos_recved, "Not all clients sent client infos yet."
+        """Send each connected agent only its relevant client infos and scoped comm plan."""
+        assert self._agents_reported[NotifKind.CLIENT_INFO], "No client has sent client infos yet."
         assert self.comm_plan, "Communication plan not made yet."
-
-        # Reuse the original bytes received in step 4. The fallback keeps tests and
-        # programmatically constructed servers compatible.
-        cached_info_bytes = getattr(self, "client_info_bytes", {})
-        all_serialized: dict[str, bytes] = {
-            name: cached_info_bytes.get(name) or info.serialize() for name, info in self.client_infos.items()
+        all_serialized = {
+            name: self.client_info_bytes.get(name) or info.serialize() for name, info in self.client_infos.items()
         }
-
-        agent_names = list(self.connected_clients)
-        if not agent_names:
-            return
-        max_workers = min(self.metadata_broadcast_max_workers, len(agent_names))
-
-        def send_to_agent(agent_name: str) -> tuple[int, int, int, float, float]:
-            serialize_start = time.monotonic()
-            relevant = self._get_relevant_client_names_for_agent(agent_name)
-            missing_infos = relevant.difference(all_serialized)
-            if missing_infos:
-                raise RuntimeError(f"Communication plan references missing client infos: {sorted(missing_infos)}")
-            agent_comm_plan = self.comm_plan.for_clients(self.connected_clients[agent_name])
-            comm_plan_bytes = agent_comm_plan.serialize()
-            payload = pickle.dumps(
-                {
-                    "client_infos": {n: all_serialized[n] for n in relevant},
-                    "comm_plan": comm_plan_bytes,
-                }
-            )
-            serialize_elapsed = time.monotonic() - serialize_start
-            send_start = time.monotonic()
-            self.agent.send_notif(agent_name, payload)
-            send_elapsed = time.monotonic() - send_start
-            return len(payload), len(relevant), len(comm_plan_bytes), serialize_elapsed, send_elapsed
-
-        start = time.monotonic()
-        completed = 0
-        total_payload_bytes = 0
-        total_comm_plan_bytes = 0
-        min_relevant_infos: int | None = None
-        max_relevant_infos = 0
-        last_progress = start
-        psrl_logger.info(
-            "[timing] notify client infos start: agents=%d workers=%d cached_client_infos=%d",
-            len(agent_names),
-            max_workers,
-            len(cached_info_bytes),
-        )
-        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="nixl-meta-notify") as executor:
-            futures = {executor.submit(send_to_agent, agent_name): agent_name for agent_name in agent_names}
-            for future in as_completed(futures):
-                agent_name = futures[future]
-                try:
-                    payload_bytes, relevant_infos, comm_plan_bytes, serialize_elapsed, send_elapsed = future.result()
-                except Exception:
-                    for pending in futures:
-                        pending.cancel()
-                    psrl_logger.exception("Failed to notify NIXL agent %s", agent_name)
-                    raise
-
-                completed += 1
-                total_payload_bytes += payload_bytes
-                total_comm_plan_bytes += comm_plan_bytes
-                min_relevant_infos = (
-                    relevant_infos if min_relevant_infos is None else min(min_relevant_infos, relevant_infos)
-                )
-                max_relevant_infos = max(max_relevant_infos, relevant_infos)
-                now = time.monotonic()
-                psrl_logger.debug(
-                    "[timing] notified agent=%s payload_bytes=%d relevant_infos=%d "
-                    "comm_plan_bytes=%d serialize=%.3fs send=%.3fs",
-                    agent_name,
-                    payload_bytes,
-                    relevant_infos,
-                    comm_plan_bytes,
-                    serialize_elapsed,
-                    send_elapsed,
-                )
-                if completed == len(agent_names) or now - last_progress >= 5.0:
-                    psrl_logger.info(
-                        "[timing] notify client infos progress: completed=%d/%d elapsed=%.3fs "
-                        "submitted_payload_bytes=%d avg_payload_bytes=%d relevant_infos_range=%d-%d "
-                        "avg_comm_plan_bytes=%d",
-                        completed,
-                        len(agent_names),
-                        now - start,
-                        total_payload_bytes,
-                        total_payload_bytes // completed,
-                        min_relevant_infos,
-                        max_relevant_infos,
-                        total_comm_plan_bytes // completed,
-                    )
-                    last_progress = now
-
-    def notify_all_client_temp_mappings(self):
-        """
-        Notify each connected agent with only its local clients' temp mappings.
-
-        Temporary descriptors are used only for the initiating client's local
-        non-contiguous tensors, so remote-client mappings must not be broadcast.
-        """
-        assert self._is_all_temp_mappings_recved, "Not all clients sent temp mappings yet."
         agent_names = list(self.connected_clients)
         if not agent_names:
             return
         max_workers = min(self.metadata_broadcast_max_workers, len(agent_names))
 
         def send_to_agent(agent_name: str) -> int:
+            relevant = self._get_relevant_client_names_for_agent(agent_name)
+            missing = relevant.difference(all_serialized)
+            if missing:
+                raise RuntimeError(f"Communication plan references missing client infos: {sorted(missing)}.")
+            agent_plan = self.comm_plan.for_clients(self.connected_clients[agent_name])
             payload = pickle.dumps(
                 {
-                    client_name: self._client_temp_mappings[client_name]
-                    for client_name in self.connected_clients[agent_name]
+                    "client_infos": {n: all_serialized[n] for n in relevant},
+                    "comm_plan": agent_plan.serialize(),
                 }
             )
             self.agent.send_notif(agent_name, payload)
             return len(payload)
 
         start = time.monotonic()
-        completed = 0
-        total_payload_bytes = 0
-        last_progress = start
-        psrl_logger.info(
-            "[timing] notify temp mappings start: agents=%d workers=%d",
-            len(agent_names),
-            max_workers,
-        )
-        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="nixl-meta-temp-notify") as executor:
+        total_bytes = 0
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="nixl-meta-notify") as executor:
             futures = {executor.submit(send_to_agent, agent_name): agent_name for agent_name in agent_names}
             for future in as_completed(futures):
-                agent_name = futures[future]
                 try:
-                    payload_bytes = future.result()
+                    total_bytes += future.result()
                 except Exception:
                     for pending in futures:
                         pending.cancel()
-                    psrl_logger.exception("Failed to notify NIXL temp mappings to agent %s", agent_name)
+                    psrl_logger.exception("Failed to notify NIXL agent %s.", futures[future])
+                    raise
+        psrl_logger.info(
+            "[timing] notify client infos done: agents=%d total_bytes=%d elapsed=%.3fs.",
+            len(agent_names),
+            total_bytes,
+            time.monotonic() - start,
+        )
+
+    def notify_all_client_temp_mappings(self):
+        """Send each connected agent only its local clients' temp mappings."""
+        assert self._agents_reported[NotifKind.TEMP_MAPPING], "No client has sent temp mappings yet."
+        agent_names = list(self.connected_clients)
+        if not agent_names:
+            return
+        max_workers = min(self.metadata_broadcast_max_workers, len(agent_names))
+
+        def send_to_agent(agent_name: str) -> int:
+            payload = pickle.dumps({c: self._client_temp_mappings[c] for c in self.connected_clients[agent_name]})
+            self.agent.send_notif(agent_name, payload)
+            return len(payload)
+
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="nixl-meta-temp-notify") as executor:
+            futures = {executor.submit(send_to_agent, agent_name): agent_name for agent_name in agent_names}
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception:
+                    for pending in futures:
+                        pending.cancel()
+                    psrl_logger.exception("Failed to notify NIXL temp mappings to agent %s.", futures[future])
                     raise
 
-                completed += 1
-                total_payload_bytes += payload_bytes
-                now = time.monotonic()
-                if completed == len(agent_names) or now - last_progress >= 5.0:
-                    psrl_logger.info(
-                        "[timing] notify temp mappings progress: completed=%d/%d elapsed=%.3fs "
-                        "submitted_payload_bytes=%d",
-                        completed,
-                        len(agent_names),
-                        now - start,
-                        total_payload_bytes,
-                    )
-                    last_progress = now
-
     def shutdown(self):
-        """
-        Shutdown the meta server.
-        """
+        """Shutdown the meta server."""
         for agent_name in self.connected_clients:
             self.agent.remove_remote_agent(agent_name)
         self.agent.invalidate_local_metadata(self.server_ip, self.server_port)

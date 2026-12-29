@@ -63,8 +63,12 @@ psrl = "psrl.trainer.config.hydra_plugins.psrl_searchpath:PSRLSearchPathPlugin"
 [tool.ruff]
 line-length = 119
 src = ["psrl"]
-# Archived pre-SMG code is kept for reference and never imported by live code.
-extend-exclude = ["deprecated"]
+force-exclude = true
+# Exclude archived code and vendored third-party parsers from ruff.
+extend-exclude = [
+    "deprecated",
+    "examples/mini_swe/grading/_vendor",
+]
 
 [tool.ruff.lint]
 select = [

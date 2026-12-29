@@ -75,8 +75,13 @@ class NetworkTopology:
         }
 
     def register_client(self, client_name: str, node_ip: str, node_gpu_id: int):
-        """Register client and its node location"""
-        self._client_positions[client_name] = (node_ip, node_gpu_id)
+        """Register client position and invalidate cached links when it moves."""
+        position = (node_ip, node_gpu_id)
+        previous = self._client_positions.get(client_name)
+        self._client_positions[client_name] = position
+        if previous is not None and previous != position:
+            for key in [k for k in self._links if client_name in k]:
+                del self._links[key]
 
     def get_link(self, client1: str, client2: str) -> NetworkLink:
         """Get network connection information between two clients"""

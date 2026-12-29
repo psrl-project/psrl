@@ -18,6 +18,7 @@ from ray.actor import ActorHandle
 
 from psrl.utils.common.http_utils import find_available_port
 from psrl.utils.logger import DualOutputHandler
+from psrl.utils.ps_mode import uses_nixl
 from psrl.workers.gen.stats_recorder import StatsRecorder
 from psrl.workers.gen.utils import RolloutInstanceId
 from psrl.workers.gen.zmq_queue import ZMQPullQueue
@@ -48,7 +49,7 @@ class GlobalCoordinator:
     ) -> None:
         self.config = config
         self.gateway = GatewayClient()
-        self.lifecycle = ReplicaLifecycle(self.gateway, config.psrl.ps_mode in ("nixl_cpu", "nixl_gpu"))
+        self.lifecycle = ReplicaLifecycle(self.gateway, uses_nixl(config.psrl.ps_mode), config.psrl.ps_mode)
         self.commands = CommandService(config, self.gateway, self.lifecycle)
         self.telemetry = TelemetryService(config, self.gateway, ps_manager)
         self.weights = WeightSynchronization(config, ps_manager, self.gateway, self.lifecycle, self.commands)

@@ -76,12 +76,24 @@ class CommandService:
             instances = await self.lifecycle.awake(model, instances)
             async with await model.reserve([iid[0] for iid in instances]):
                 instances = await self.lifecycle.awake(model, instances)
-                await asyncio.gather(
-                    *(
-                        model.replicas[rid].server.sync_with_ps.remote(version, pause_generation=True)
-                        for rid in sorted({iid[0] for iid in instances})
+                replica_ids = sorted({iid[0] for iid in instances})
+                if self.config.psrl.ps_mode == "nixl_direct":
+                    epoch, participants = model.next_sync_scope(replica_ids)
+                    await asyncio.gather(
+                        *(
+                            model.replicas[rid].server.sync_with_ps.remote(
+                                version, pause_generation=True, epoch=epoch, participants=participants
+                            )
+                            for rid in replica_ids
+                        )
                     )
-                )
+                else:
+                    await asyncio.gather(
+                        *(
+                            model.replicas[rid].server.sync_with_ps.remote(version, pause_generation=True)
+                            for rid in replica_ids
+                        )
+                    )
             return None
         raise ValueError(f"Unsupported inference command: {command.type!r}.")
 

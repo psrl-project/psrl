@@ -20,6 +20,7 @@ from psrl.utils.nixl import (
     resolve_weight_fingerprint_options,
     weight_fingerprint_flow_enabled,
 )
+from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
 
 psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "INFO"))
@@ -90,7 +91,7 @@ class PSRL_BaseTrainWorker:
     def init_nixl_client(self):
         pass
 
-    def nixl_protocol(self, mode: str = "full"):
+    def nixl_protocol(self, mode: str = "full", bootstrap_version: int | None = None):
         pass
 
     def nixl_sleep(self, mode: str = "full"):
@@ -124,9 +125,8 @@ class PSRL_BaseTrainWorker:
             print(f"Thread alive: {status.get('alive', False)}")
         """
         assert self.nixl_storage_client is not None, "nixl_storage_client is not initialized."
-        assert self.psrl_config.ps_mode in ("nixl_cpu", "nixl_gpu"), (
-            "push_model_state_dict_nixl should only be used in 'nixl_cpu' or 'nixl_gpu' mode, "
-            f"got: {self.psrl_config.ps_mode!r}."
+        assert has_ps_data_plane(self.psrl_config.ps_mode), (
+            f"nixl_push_model is only used when a PS holds the weights, got ps_mode={self.psrl_config.ps_mode!r}."
         )
         ps_manager_handle = self.train_interface.ps_manager_handle
         psrl_logger.debug("Getting the current PS model version...")
@@ -322,18 +322,32 @@ class PSRL_BaseTrainWorker:
     def push_model(self):
         if self.psrl_config.ps_mode == "cpu" or self.psrl_config.ps_mode == "cpu_ref":
             self.ray_push_model()
-        elif self.psrl_config.ps_mode == "nixl_cpu" or self.psrl_config.ps_mode == "nixl_gpu":
+        elif has_ps_data_plane(self.psrl_config.ps_mode):
             self.param_sync_plan.before_push(self.unified_state_dict)
-
-            # ---- DEBUG: log train info BEFORE push ----
-            # self._debug_log_train_info(label=f"TRAIN_BEFORE_PUSH_R{self.worker_rank}")
             self.nixl_push_model()
             self.wait_for_nixl_push_completion()
             self.param_sync_plan.after_push(self.unified_state_dict)
-            # ---- DEBUG: log PS info AFTER push completes ----
-            # self._debug_log_ps_info(label=f"PS_AFTER_PUSH_R{self.worker_rank}")
+        elif uses_nixl(self.psrl_config.ps_mode):
+            self.direct_supply_publish()
         else:
             raise NotImplementedError(f"PSRL TrainWorker does not support PS mode '{self.psrl_config.ps_mode}' yet.")
+
+    def direct_supply_publish(self):
+        """Make this step's weights readable and announce the new version."""
+        self.param_sync_plan.before_push(self.unified_state_dict)
+        assert dist.is_initialized(), "Pytorch distributed is not initialized."
+        dist.barrier()
+        next_version = (
+            ray.get(
+                self.train_interface.ps_manager_handle.get_ps_model_version.remote(debug_info="direct_supply_publish")
+            )
+            + 1
+        )
+        self.nixl_storage_client.publish_version(next_version)
+        dist.barrier()
+        if self.worker_rank == 0:
+            ray.get(self.train_interface.ps_manager_handle.push_model_state_dict_nixl.remote(next_version))
+            psrl_logger.debug(f"Direct supply published model version {next_version}.")
 
     def nixl_get_local_client_info(self) -> ClientInfoUpdates:
         """
@@ -349,8 +363,8 @@ class PSRL_BaseTrainWorker:
 
     def nixl_pull_model(self):
         """Pull the model from the NIXL storage client."""
-        assert self.psrl_config.ps_mode == "nixl_cpu" or self.psrl_config.ps_mode == "nixl_gpu", (
-            "pull_model_state_dict_nixl should only be used in 'nixl_cpu' or 'nixl_gpu' mode."
+        assert has_ps_data_plane(self.psrl_config.ps_mode) and uses_nixl(self.psrl_config.ps_mode), (
+            f"Trainer NIXL pull is only used when a PS holds the weights, got ps_mode={self.psrl_config.ps_mode!r}."
         )
         ps_manager_handle = self.train_interface.ps_manager_handle
         verify_sleep_wake = weight_fingerprint_flow_enabled(
@@ -432,7 +446,6 @@ class PSRL_BaseTrainWorker:
             self.nixl_storage_client.wait(
                 key, f"train_pull_{self.pull_times}", "READ", target_client=target_client_name
             )
-        self.nixl_storage_client.merge_and_finish_cached_xfer()
         torch.cuda.synchronize()
         self.nixl_storage_client.clear_intermediate_cached_data()
         psrl_logger.info(
@@ -447,16 +460,17 @@ class PSRL_BaseTrainWorker:
         """
         if self.psrl_config.ps_mode == "cpu" or self.psrl_config.ps_mode == "cpu_ref":
             raise RuntimeError("ray_pull_model is not supported for TrainWorker in 'cpu' or 'cpu_ref' mode.")
-        elif self.psrl_config.ps_mode == "nixl_cpu" or self.psrl_config.ps_mode == "nixl_gpu":
-            # ---- DEBUG: log PS info BEFORE pull ----
-            # self._debug_log_ps_info(label=f"PS_BEFORE_PULL_R{self.worker_rank}")
+        elif has_ps_data_plane(self.psrl_config.ps_mode) and uses_nixl(self.psrl_config.ps_mode):
             fingerprint_result = self.nixl_pull_model()
             # NOTE(linsh): Reload optimizer master parameters after the first pull from empty initialization.
             if self.pull_times == 1:
                 self.reload_optimizer_after_pull()
+        elif uses_nixl(self.psrl_config.ps_mode):
+            fingerprint_result = None
         else:
             raise NotImplementedError(f"PSRL GenWorker does not support PS mode '{self.psrl_config.ps_mode}' yet.")
-        self._restore_non_persistent_buffers_from_ps()
+        if has_ps_data_plane(self.psrl_config.ps_mode):
+            self._restore_non_persistent_buffers_from_ps()
         return fingerprint_result
 
     def _restore_non_persistent_buffers_from_ps(self) -> None:

@@ -36,6 +36,7 @@ from psrl.utils.converter.param_sync import (
     ConversionResult,
     DTypeCastSync,
     ParamSyncPlan,
+    ResidentZeroCenteredGammaSync,
     ZeroCenteredGammaSync,
 )
 from psrl.utils.converter.utils.parallel_states import ParallelStates
@@ -45,10 +46,17 @@ from psrl.utils.nixl.nixl_spec import NIXLSharding
 class MegatronConverter(BaseConverter):
     """Convert Megatron model to a unified format (i.e., HuggingFace) and generate sharding info."""
 
-    def __init__(self, parameter_mapping: ParameterMapping, mpu: ParallelStates | None = None):
+    def __init__(
+        self,
+        parameter_mapping: ParameterMapping,
+        mpu: ParallelStates | None = None,
+        *,
+        resident_exposure: bool = False,
+    ):
         super().__init__(parameter_mapping)
         self.parameter_mapping = parameter_mapping
         self.sync_plan = ParamSyncPlan()
+        self.resident_exposure = resident_exposure
 
         self.parameter_mapping.disable_tie_word_embeddings()
         self.bridge = AutoBridge.from_hf_config(self.parameter_mapping.config)
@@ -169,17 +177,24 @@ class MegatronConverter(BaseConverter):
                 )
 
         self._register_param_sync_actions(converted_state_dict)
-        return converted_state_dict, sharding_dict
+        return self.maybe_group_experts(converted_state_dict, sharding_dict)
 
     def _register_param_sync_actions(self, converted_state_dict: dict[str, torch.Tensor]) -> None:
         """Register Megatron-only representation transforms at the PS boundary."""
         registered_gamma = {
-            action.key for action in self.sync_plan.actions if isinstance(action, ZeroCenteredGammaSync)
+            action.key
+            for action in self.sync_plan.actions
+            if isinstance(action, (ZeroCenteredGammaSync, ResidentZeroCenteredGammaSync))
         }
         fp32_patterns = self.parameter_mapping.get_external_fp32_param_patterns()
-        for key, tensor in converted_state_dict.items():
+        for key, tensor in list(converted_state_dict.items()):
             if key.endswith("linear_attn.norm.weight") and key not in registered_gamma:
-                self.sync_plan.add(ZeroCenteredGammaSync(key=key))
+                if self.resident_exposure:
+                    exposed = torch.empty_like(tensor)
+                    self.sync_plan.add(ResidentZeroCenteredGammaSync(key=key, source_param=tensor))
+                    converted_state_dict[key] = exposed
+                else:
+                    self.sync_plan.add(ZeroCenteredGammaSync(key=key))
             if tensor.dtype != torch.float32 and any(pattern in key for pattern in fp32_patterns):
                 self.sync_plan.add(DTypeCastSync(key=key, source_param=tensor))
                 converted_state_dict[key] = tensor.float()
@@ -231,6 +246,10 @@ class MegatronConverter(BaseConverter):
                 f"RMSNorm2ZeroCenteredRMSNormMapping hf_param must be a resolved string, "
                 f"got {type(mapping.hf_param)} for {full_name}"
             )
+            if self.resident_exposure:
+                exposed = torch.empty_like(param)
+                self.sync_plan.add(ResidentZeroCenteredGammaSync(key=mapping.hf_param, source_param=param))
+                return {mapping.hf_param: exposed}
             self.sync_plan.add(ZeroCenteredGammaSync(mapping.hf_param))
             return {mapping.hf_param: param}
 
@@ -546,6 +565,8 @@ def convert_megatron_inplace(
     parameter_mapping: ParameterMapping,
     model,
     mpu: ParallelStates | None = None,
+    *,
+    resident_exposure: bool = False,
 ) -> ConversionResult:
     """
     Convenience function to convert Megatron model to unified state dict and sharding info.
@@ -553,10 +574,12 @@ def convert_megatron_inplace(
         parameter_mapping: Parameter mapping instance for the specific model
         model: The Megatron model instance
         mpu: Megatron parallel states, if None, use current Megatron parallel state
+        resident_exposure: Keep exposed tensors correct at all times rather than only
+            across a push. Required under direct supply.
     Returns:
         ConversionResult containing the unified state dict, local sharding dict, and a
         synchronization plan for canonical tensors that are not plain aliases of train parameters.
     """
-    converter = MegatronConverter(parameter_mapping, mpu=mpu)
+    converter = MegatronConverter(parameter_mapping, mpu=mpu, resident_exposure=resident_exposure)
     state_dict, sharding_dict = converter.convert_state_and_sharding_dict(model)
     return ConversionResult(state_dict=state_dict, sharding_dict=sharding_dict, sync_plan=converter.sync_plan)

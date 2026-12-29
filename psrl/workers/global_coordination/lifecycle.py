@@ -76,9 +76,10 @@ class GatewayClient:
 
 
 class ReplicaLifecycle:
-    def __init__(self, gateway: GatewayClient, use_nixl: bool = True) -> None:
+    def __init__(self, gateway: GatewayClient, use_nixl: bool = True, ps_mode: str = "nixl_cpu") -> None:
         self.gateway = gateway
         self.use_nixl = use_nixl
+        self.ps_mode = ps_mode
 
     async def awake(self, model: ModelState, instance_ids: list) -> list:
         instance_ids = model.expand_instances(instance_ids)
@@ -139,7 +140,13 @@ class ReplicaLifecycle:
                 if model.dynamic_weights:
                     method = replica.server.nixl_wake_up if self.use_nixl else replica.server.wake_up
                     await method.remote()
-                    version = await replica.server.pull_model_for_sync.remote(model.ps_version)
+                    if self.ps_mode == "nixl_direct":
+                        epoch, participants = model.next_sync_scope([rid])
+                        version = await replica.server.pull_model_for_sync.remote(
+                            model.ps_version, epoch, participants
+                        )
+                    else:
+                        version = await replica.server.pull_model_for_sync.remote(model.ps_version)
                     instances = [iid for iid in model.versions if iid[0] == rid]
                     await self.gateway.publish_versions(model, build_weight_version_updates(instances, version))
                     for iid in instances:

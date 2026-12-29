@@ -82,12 +82,12 @@ def exclusive_push_model_context(ps_manager):
     return _ExclusivePushModelContext(ps_manager)
 
 
-def shared_pull_model_context(ps_manager):
+def shared_pull_model_context(ps_manager, reader=None):
     """
     A context manager that ensures shared access during model pull.
     Allows multiple pull operations to run concurrently, but blocks if a push is in progress.
     """
-    return _SharedPullModelContext(ps_manager)
+    return _SharedPullModelContext(ps_manager, reader=reader)
 
 
 def exclusive_push_model_context_async(ps_manager, poll_interval=0.01):
@@ -98,12 +98,17 @@ def exclusive_push_model_context_async(ps_manager, poll_interval=0.01):
     return _AsyncExclusivePushModelContext(ps_manager, poll_interval)
 
 
-def shared_pull_model_context_async(ps_manager, poll_interval=0.01):
+def shared_pull_model_context_async(ps_manager, poll_interval=0.01, commit_instance_ids=None, reader=None):
     """
     An async context manager that ensures shared access during model pull.
     Allows multiple pull operations to run concurrently, but blocks if a push is in progress.
+
+    Pass `commit_instance_ids` to commit those instances' version as part of releasing
+    the lock. Pass `reader`, the instance id of the rank performing the pull, to
+    participate in the write gate. Admission succeeds when the returned epoch is not
+    `None`, including epoch `0` and the gate-off sentinel `-1`.
     """
-    return _AsyncSharedPullModelContext(ps_manager, poll_interval)
+    return _AsyncSharedPullModelContext(ps_manager, poll_interval, commit_instance_ids, reader)
 
 
 class RayLock:
@@ -270,28 +275,32 @@ class _SharedPullModelContext:
     Allows multiple pull operations to run concurrently, but blocks if a push is in progress.
     """
 
-    def __init__(self, ps_manager, poll_interval=0.01):
+    def __init__(self, ps_manager, poll_interval=0.01, reader=None):
         """
         Initialize the shared pull model context.
 
         Args:
             ps_manager: The PSManager instance
             poll_interval: The interval (in seconds) between polling checks. Default is 0.01 seconds.
+            reader: Instance id of the rank pulling when the write gate is enabled.
         """
         self.ps_manager = ps_manager
         self.poll_interval = poll_interval
+        self.reader = reader
+        self.start_epoch: int | None = None
 
     def __enter__(self):
         """Enter the context, acquiring shared lock."""
         while True:
-            can_acquire = ray.get(self.ps_manager._try_acquire_shared_pull_lock.remote())
-            if can_acquire:
+            admitted = ray.get(self.ps_manager._try_acquire_shared_pull_lock.remote(self.reader))
+            if admitted is not None:
+                self.start_epoch = admitted
                 return self
             time.sleep(self.poll_interval)
 
     def __exit__(self, exc_type, exc, exc_tb):
         """Exit the context, releasing shared lock."""
-        ray.get(self.ps_manager._release_shared_pull_lock.remote())
+        ray.get(self.ps_manager._release_shared_pull_lock.remote(self.reader))
         return False
 
 
@@ -333,26 +342,49 @@ class _AsyncSharedPullModelContext:
     Allows multiple pull operations to run concurrently, but blocks if a push is in progress.
     """
 
-    def __init__(self, ps_manager, poll_interval=0.01):
+    def __init__(self, ps_manager, poll_interval=0.01, commit_instance_ids=None, reader=None):
         """
         Initialize the async shared pull model context.
 
         Args:
             ps_manager: The PSManager instance
             poll_interval: The interval (in seconds) between polling checks. Default is 0.01 seconds.
+            commit_instance_ids: Rollout instances whose version should be committed as
+                part of releasing the lock. The committed version is then available as
+                `committed_version`.
+            reader: Instance id of the rank pulling. Required by the write gate, which
+                admits the pull and validates its commit against the writer's epoch.
         """
         self.ps_manager = ps_manager
         self.poll_interval = poll_interval
+        self.commit_instance_ids = commit_instance_ids
+        self.reader = reader
+        self.repaired = False
+        self.committed_version = None
+        self.start_epoch: int | None = None
+        self.pull_epoch: int | None = None
+        self.landed_version: int | None = None
 
     async def __aenter__(self):
         """Enter the context, acquiring shared lock."""
         while True:
-            can_acquire = await self.ps_manager._try_acquire_shared_pull_lock.remote()
-            if can_acquire:
+            admitted = await self.ps_manager._try_acquire_shared_pull_lock.remote(self.reader)
+            if admitted is not None:
+                self.start_epoch = admitted
                 return self
             await asyncio.sleep(self.poll_interval)
 
     async def __aexit__(self, exc_type, exc, exc_tb):
-        """Exit the context, releasing shared lock."""
-        await self.ps_manager._release_shared_pull_lock.remote()
+        """Exit the context, releasing the shared lock and optionally committing."""
+        if self.commit_instance_ids is not None and exc_type is None:
+            self.committed_version = await self.ps_manager.finish_shared_pull.remote(
+                self.commit_instance_ids,
+                repaired=self.repaired,
+                reader=self.reader,
+                pull_epoch=self.pull_epoch,
+                landed_version=self.landed_version,
+            )
+            return False
+
+        await self.ps_manager._release_shared_pull_lock.remote(self.reader)
         return False

@@ -96,6 +96,7 @@ from psrl.utils.post_processor import (
     load_buffer_post_processor,
     load_group_post_processor,
 )
+from psrl.utils.ps_mode import has_ps_data_plane, requires_ps_workers, uses_nixl
 from psrl.utils.transfer_queue.payload import (
     RESPONSE_ALIGNED_FIELDS,
     PayloadState,
@@ -1484,7 +1485,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         self._run_all(init_tasks)
         # The first sleep requires NIXL clients and parameter views while model memory is still mapped.
         servers = [replica._server_handle for replica in rollout_replicas]
-        if self.config.psrl.ps_mode in ("nixl_cpu", "nixl_gpu"):
+        if uses_nixl(self.config.psrl.ps_mode):
             ray.get([server.init_nixl_client.remote() for server in servers])
             ray.get([server.nixl_convert_params.remote() for server in servers])
         if tag not in self.tag_to_server_handles:
@@ -1560,9 +1561,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             tag = "all" if self.is_rollout_mode_in_actor else "rollout"
             ray.get(self.rollout_coordinator.initial_pull_from_ps.remote(tag))
         elif self.is_rollout_mode_in_actor:
-            assert self.config.psrl.ps_mode == "nixl_cpu" or self.config.psrl.ps_mode == "nixl_gpu", (
-                "Fused trainer and validator only support NIXL PS mode."
-            )
+            assert uses_nixl(self.config.psrl.ps_mode), "Fused trainer and validator only support a NIXL ps_mode."
             # init actor wg -> offload -> init validate wg
             psrl_logger.info("Initializing actor model")
             self.actor_wg = all_wg["actor"]
@@ -1570,7 +1569,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             # so actor cold-boot overlapped with gateway boot).
             ray.get(actor_nixl_futures)
             psrl_logger.info("Initialized NIXL client in actor worker group")
-            self.actor_wg.init_model("empty")
+            self.actor_wg.init_model("empty" if has_ps_data_plane(self.config.psrl.ps_mode) else "full")
             ray.get(self.actor_wg.execute_all_async("nixl_convert_params"))
             ray.get(self.actor_wg.execute_all_async("nixl_sleep", "meta"))
 
@@ -1594,7 +1593,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
 
             psrl_logger.info("Initializing actor model")
             self.actor_wg = all_wg["actor"]
-            self.actor_wg.init_model("empty")
+            self.actor_wg.init_model("empty" if has_ps_data_plane(self.config.psrl.ps_mode) else "full")
             actor_nixl_futures = self.actor_wg.execute_all_async("init_nixl_client")
             ray.get(actor_nixl_futures)
             ray.get(self.actor_wg.execute_all_async("nixl_convert_params"))
@@ -1872,11 +1871,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             ]
 
         # Dispatch actor NIXL early only when actor initialization precedes validation on shared GPUs.
-        if (
-            self.is_rollout_mode_in_actor
-            and not self.elastic_mode
-            and self.config.psrl.ps_mode in ("nixl_cpu", "nixl_gpu")
-        ):
+        if self.is_rollout_mode_in_actor and not self.elastic_mode and uses_nixl(self.config.psrl.ps_mode):
             actor_nixl_futures = all_wg["actor"].execute_all_async("init_nixl_client")
             psrl_logger.info("Dispatched actor NIXL init early (overlapping with router wait)")
         else:
@@ -1971,7 +1966,9 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             # PSManager is used to store the model state dict
             # No need to create PS WorkerGroup
             pass
-        elif self.config.psrl.ps_mode == "nixl_cpu" or self.config.psrl.ps_mode == "nixl_gpu":
+        elif self.config.psrl.ps_mode == "nixl_direct":
+            psrl_logger.info("ps_mode=nixl_direct. No PS workers. Rollouts read train ranks.")
+        elif requires_ps_workers(self.config.psrl.ps_mode):
             # PSManager hosts metadata while colocated PS workers store model state.
             assert self.config.psrl.nixl.server_ip == self.config.psrl.ps_manager_ip, (
                 "PSManager IP and NIXL server IP must be the same"
@@ -2039,7 +2036,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
                         psrl_config=self.config.psrl,
                     ),
                 )
-                if self.config.psrl.ps_mode == "nixl_cpu" or self.config.psrl.ps_mode == "nixl_gpu":
+                if requires_ps_workers(self.config.psrl.ps_mode):
                     ps_nixl_futures = self.ps_wg.execute_all_async("init_nixl_client")
                 # Initialize the model skeleton on meta device. Load weights after NIXL setup.
                 model_init_futures.extend(self.ps_wg.execute_all_async("init_model"))
@@ -2091,24 +2088,37 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         psrl_logger.info("All workers' models initialized successfully!")
 
         # initialize NIXL
-        if self.config.psrl.ps_mode == "nixl_cpu" or self.config.psrl.ps_mode == "nixl_gpu":
+        if uses_nixl(self.config.psrl.ps_mode):
             if ps_nixl_futures:
                 ray.get(ps_nixl_futures)
             rollout_world_size = ray.get(self.rollout_coordinator.world_size.remote())
+            ps_world_size = self.ps_wg.world_size if requires_ps_workers(self.config.psrl.ps_mode) else 0
             psrl_logger.info(
-                f"Initializing NIXL server with {self.ps_wg.world_size} PS workers, "
+                f"Initializing NIXL server with {ps_world_size} PS workers, "
                 f"{self.actor_wg.world_size} actor workers, {rollout_world_size} rollout workers"
             )
-            expected_nixl_client_agents = self.ps_wg.world_size + self.actor_wg.world_size + rollout_world_size
+            expected_nixl_client_agents = ps_world_size + self.actor_wg.world_size + rollout_world_size
             ray.get(self.ps_manager_handle.init_nixl_server.remote(expected_nixl_client_agents))
             actor_protocol_mode = "meta" if self.elastic_mode or self.is_rollout_mode_in_actor else "full"
             rollout_full_tag = "meta" if self.elastic_mode else ("all" if self.is_rollout_mode_in_actor else "rollout")
+            # Direct supply must read the bootstrap version before the meta server handshake serializes actor RPCs.
+            bootstrap_version = (
+                None
+                if has_ps_data_plane(self.config.psrl.ps_mode)
+                else ray.get(self.ps_manager_handle.get_ps_model_version.remote())
+            )
 
             with log_dual_events("Executing NIXL protocol", psrl_logger, event_type=EventType.INIT):
                 futures = []
                 futures.append(self.ps_manager_handle.nixl_protocol.remote())
-                futures.extend(self.ps_wg.execute_all_async("nixl_protocol"))
-                futures.extend(self.actor_wg.execute_all_async("nixl_protocol", actor_protocol_mode))
+                if requires_ps_workers(self.config.psrl.ps_mode):
+                    futures.extend(self.ps_wg.execute_all_async("nixl_protocol"))
+                if bootstrap_version is None:
+                    futures.extend(self.actor_wg.execute_all_async("nixl_protocol", actor_protocol_mode))
+                else:
+                    futures.extend(
+                        self.actor_wg.execute_all_async("nixl_protocol", actor_protocol_mode, bootstrap_version)
+                    )
                 futures.append(self.rollout_coordinator.nixl_protocol.remote(rollout_full_tag))
                 pending_futures = list(futures)
                 while pending_futures:
@@ -2117,46 +2127,52 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
                     # task is surfaced instead of being hidden behind other 600s waits.
                     ray.get(ready_futures)
 
-            # Bind the PS worker group to PSManager before initial pull, so that PSManager's
-            # ps_nixl_agent_names are populated and gen workers can call get_ps_nixl_agent_names.
-            psrl_logger.info("Binding PS worker group")
-            ray.get(self.ps_manager_handle.bind_ps_worker_group.remote(self.ps_wg))
-            psrl_logger.info("PS worker group bound successfully!")
-            if (
-                resolve_weight_fingerprint_options(
-                    self.config.psrl,
-                    flow="transfer_chain",
-                    model_version=0,
-                )
-                is not None
-            ):
-                ray.get(self.ps_wg.execute_all_async("log_weight_fingerprints", 0))
-
-            if self.elastic_mode:
-                ray.get(
-                    self.elastic_executor.configure_trainer_pool_clients.remote(
-                        self.ps_wg,
-                        self.tag_to_server_handles,
-                    )
-                )
-
-            # NOTE(lhy): New runs load PS directly, while resumed runs load the actor and push to PS.
-            if self._resolve_resume_checkpoint_paths() is None:
-                # Now that all NIXL buffers are allocated (meta tensors replaced),
-                # write the preloaded checkpoint tensors into the PS registered buffers.
-                with log_dual_events("Loading PS checkpoint weights", psrl_logger, event_type=EventType.INIT):
-                    # Wait only if checkpoint prefetch outlasted the NIXL protocol.
-                    ray.get(preload_futures)
-                    ray.get(self.ps_wg.execute_all_async("write_checkpoint_to_registered_tensors"))
-                # Broadcast rank zero weights to avoid independent checkpoint reads on every PS worker.
-                if self.config.psrl.broadcast_init.enabled:
-                    with log_dual_events(
-                        "Broadcast init: PS rank-0 → all workers", psrl_logger, event_type=EventType.INIT
-                    ):
-                        ray.get(self.ps_manager_handle._coordinate_broadcast_init.remote())
+            if not has_ps_data_plane(self.config.psrl.ps_mode):
+                psrl_logger.info("Binding direct-supply sources to the train ranks.")
+                ray.get(self.ps_manager_handle.bind_direct_supply_sources.remote(self.actor_wg.world_size))
+                if self._resolve_resume_checkpoint_paths() is not None:
+                    self._resume_load_and_push_to_ps()
             else:
-                # Push resumed actor weights before the initial pull so all workers receive them first.
-                self._resume_load_and_push_to_ps()
+                # Bind the PS worker group to PSManager before initial pull, so that PSManager's
+                # ps_nixl_agent_names are populated and gen workers can call get_ps_nixl_agent_names.
+                psrl_logger.info("Binding PS worker group")
+                ray.get(self.ps_manager_handle.bind_ps_worker_group.remote(self.ps_wg))
+                psrl_logger.info("PS worker group bound successfully!")
+                if (
+                    resolve_weight_fingerprint_options(
+                        self.config.psrl,
+                        flow="transfer_chain",
+                        model_version=0,
+                    )
+                    is not None
+                ):
+                    ray.get(self.ps_wg.execute_all_async("log_weight_fingerprints", 0))
+
+                if self.elastic_mode:
+                    ray.get(
+                        self.elastic_executor.configure_trainer_pool_clients.remote(
+                            self.ps_wg,
+                            self.tag_to_server_handles,
+                        )
+                    )
+
+                # NOTE(lhy): New runs load PS directly, while resumed runs load the actor and push to PS.
+                if self._resolve_resume_checkpoint_paths() is None:
+                    # Now that all NIXL buffers are allocated (meta tensors replaced),
+                    # write the preloaded checkpoint tensors into the PS registered buffers.
+                    with log_dual_events("Loading PS checkpoint weights", psrl_logger, event_type=EventType.INIT):
+                        # Wait only if checkpoint prefetch outlasted the NIXL protocol.
+                        ray.get(preload_futures)
+                        ray.get(self.ps_wg.execute_all_async("write_checkpoint_to_registered_tensors"))
+                    # Broadcast rank zero weights to avoid independent checkpoint reads on every PS worker.
+                    if self.config.psrl.broadcast_init.enabled:
+                        with log_dual_events(
+                            "Broadcast init: PS rank-0 → all workers", psrl_logger, event_type=EventType.INIT
+                        ):
+                            ray.get(self.ps_manager_handle._coordinate_broadcast_init.remote())
+                else:
+                    # Push resumed actor weights before the initial pull so all workers receive them first.
+                    self._resume_load_and_push_to_ps()
 
             # Pull initial PS weights now. A sleeping colocated actor pulls later in `switch_to_trainer_mode`.
             with log_dual_events("Initial pull: PS → gen/actor workers", psrl_logger, event_type=EventType.INIT):
@@ -2173,7 +2189,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             return
         tag = "all" if self.is_rollout_mode_in_actor else "rollout"
         futures = [self.rollout_coordinator.initial_pull_from_ps.remote(tag)]
-        if not self.is_rollout_mode_in_actor:
+        if not self.is_rollout_mode_in_actor and has_ps_data_plane(self.config.psrl.ps_mode):
             futures.extend(self.actor_wg.execute_all_async("pull_model"))
         ray.get(futures)
 
@@ -2206,7 +2222,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         # actor_wg nixl client deregister weight memory
         release_futures = (
             self.actor_wg.execute_all_async("nixl_sleep", "full")
-            if self.config.psrl.ps_mode in ("nixl_cpu", "nixl_gpu")
+            if uses_nixl(self.config.psrl.ps_mode)
             else self.actor_wg.execute_all_async("sleep_for_validation")
         )
         ray.get(release_futures)
@@ -2272,9 +2288,9 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         psrl_logger.info("Step 4: Installing updated trainer NIXL descriptors...")
         self._broadcast_updated_client_infos(updates)
 
-        psrl_logger.info("Step 5: Pulling actor model from PS...")
-        # pull actor model
-        ray.get(self.actor_wg.execute_all_async("pull_model"))
+        if has_ps_data_plane(self.config.psrl.ps_mode):
+            psrl_logger.info("Step 5: Pulling actor model from PS...")
+            ray.get(self.actor_wg.execute_all_async("pull_model"))
 
         # Apply a deferred checkpoint after actor wakeup and NIXL reconnection.
         deferred_path = getattr(self, "_deferred_actor_ckpt_path", None)
@@ -2314,7 +2330,11 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         """
         Wait for every PS, inference and trainer worker to install the new descriptors.
         """
-        futures = self.ps_wg.execute_all_async("nixl_update_client_infos", updates)
+        futures = (
+            self.ps_wg.execute_all_async("nixl_update_client_infos", updates)
+            if requires_ps_workers(self.config.psrl.ps_mode)
+            else []
+        )
         futures.extend(
             server.nixl_update_client_infos.remote(updates)
             for servers in self.tag_to_server_handles.values()
@@ -2450,7 +2470,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         Sets self._actor_resume_loaded = True when a checkpoint was applied, which
         causes _load_checkpoint() to skip the actor re-load.
         """
-        is_nixl_mode = self.config.psrl.ps_mode in ["nixl_cpu", "nixl_gpu"]
+        is_nixl_mode = uses_nixl(self.config.psrl.ps_mode)
         if not is_nixl_mode:
             return
 
@@ -2549,7 +2569,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         else:
             # Defer loading while the NIXL actor is in meta sleep because its CUDA storage is unavailable.
             # Apply the checkpoint after `switch_to_trainer_mode` restores NIXL connections.
-            is_nixl_mode = self.config.psrl.ps_mode in ["nixl_cpu", "nixl_gpu"]
+            is_nixl_mode = uses_nixl(self.config.psrl.ps_mode)
             need_nixl_resume = is_nixl_mode and (self.is_rollout_mode_in_actor or self.elastic_mode)
             if need_nixl_resume:
                 psrl_logger.info("Resume (NIXL): deferring actor checkpoint load until after switch_to_trainer_mode.")
