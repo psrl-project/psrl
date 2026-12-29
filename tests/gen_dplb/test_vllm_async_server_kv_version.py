@@ -18,14 +18,7 @@ pytestmark = pytest.mark.cpu_test
 
 @asynccontextmanager
 async def _pull_context(*_args, **_kwargs):
-    yield SimpleNamespace(
-        start_epoch=-1,
-        commit_instance_ids=None,
-        pull_epoch=None,
-        landed_version=None,
-        repaired=False,
-        committed_version=None,
-    )
+    yield
 
 
 def _make_server(current_version: int, actual_version: int):

@@ -18,7 +18,7 @@ from psrl.utils.common.nixl_metadata import ClientInfoUpdates
 from psrl.utils.common.patch_utils import apply_tms_patch
 from psrl.utils.logger import DualOutputHandler, get_worker_info, log_tensor
 from psrl.utils.nixl.comm_plan import NIXLCommPlan
-from psrl.utils.nixl.device_ipc import RegionMapper, device_uuid, export_region
+from psrl.utils.nixl.device_ipc import RegionMapper, device_uuid, export_region, local_device
 from psrl.utils.nixl.fingerprint import fingerprint_tensor_mapping, tensor_mapping_signature
 from psrl.utils.nixl.meta_buffer import MetaBuffer
 from psrl.utils.nixl.moe_grouping import GroupedShards, entry_is_empty, local_shards_of
@@ -45,6 +45,13 @@ from psrl.utils.nixl.read_geometry import (
     describe_shard,
     run_count,
     strided_is_cheaper_than_staging,
+)
+from psrl.utils.nixl.registration_policy import (
+    all_sources_copyable,
+    descriptor_readers_by_source,
+    missing_exports_block_readers,
+    needs_rdma_registration,
+    sources_by_reader,
 )
 
 if TYPE_CHECKING:
@@ -88,12 +95,7 @@ def make_xfer_tag(
     Encodes as UTF-8 with a NUL separator rather than pickling. NUL cannot appear in
     client names, keys, or decimal shard indices, so the join is injective. The
     single-element shard tuple gets a dedicated f-string path because that is the
-    overwhelmingly common case (one shard index per descriptor) and it avoids both
-    the list build and ``map(str, ...)``.
-
-    Measured over 140k descriptors (MoE scale): pickle 55ms, this 20ms. The gain is
-    real but modest -- the dominant per-descriptor cost at that scale is NIXL's own
-    descriptor handling, not tag construction.
+    common case and avoids building a list and calling `map(str, ...)`.
 
     `target_client` is optional because `wait()` accepts it that way. None and the
     empty string must not collide, hence the explicit sentinel.
@@ -251,10 +253,9 @@ class NIXLStorageClient:
         #: Every distinct tensor allocation seen, for the registration report.
         self._storage_bases: set[int] = set()
 
-        # Mapping from (key, shard_idx) to registered desc slice info
+        # Mapping from (key, shard_idx) to registered desc slice info.
         self.contig_desc_slice_map: dict[tuple[str, tuple[int, ...]], tuple[int, int, int, str]] = {}
-        # Shards that are non-contiguous but regularly strided (item A2): addressed
-        # in place via an Nx5 descriptor instead of being staged through a copy.
+        # Non-contiguous shards with constant stride are addressed in place without staging.
         self.strided_desc_slice_map: dict[tuple[str, tuple[int, ...]], tuple[StridedLayout, str]] = {}
         self.temp_desc_slice_map: dict[tuple[str, tuple[int, ...]], tuple[int, int, int, str]] = {}
 
@@ -298,15 +299,14 @@ class NIXLStorageClient:
         self.strided_desc_slice_map = {}
 
     def _intern_shard_meta(self, meta: NIXLShardMetaInfo) -> NIXLShardMetaInfo:
-        """Return a canonical instance for metadata equal to ``meta``.
+        """Return a canonical instance for metadata equal to `meta`.
 
         Pickle memoises by object identity, not by equality, so N equal-but-distinct
         metadata objects cost N copies on the wire. Returning a shared instance collapses
-        them to one back-reference each -- the difference between a 2.5x and a 10.7x
-        handshake reduction on a 128-expert model.
+        them to one back-reference each.
 
         The cache key is every field, so any genuine difference still yields a distinct
-        object. What is deliberately *not* in the metadata is the address: that lives in
+        object. What is deliberately not in the metadata is the address: that lives in
         the descriptor, which is why experts of one projection can share this at all.
         """
         cache_key = (
@@ -339,7 +339,7 @@ class NIXLStorageClient:
             self._publish_casts[train_dtype] = rollout_dtype
 
     def region_mapper(self) -> RegionMapper:
-        """Regions imported from sources this process can reach without a NIC (3.7.2.1, 3.7.4)."""
+        """Return regions imported from sources this process can reach without a NIC."""
         if self._region_mapper is None:
             self._region_mapper = RegionMapper(self.device)
         return self._region_mapper
@@ -379,16 +379,14 @@ class NIXLStorageClient:
         return self._all_client_infos
 
     def chunk_completion_channel(self) -> tuple[ChunkCompletionPublisher, ChunkCompletionWaiter]:
-        """Build the per-chunk signalling pair bound to this client's NIXL agent (item D1).
+        """Build the per-chunk signalling pair bound to this client's NIXL agent.
 
         Both ends are created together because a client is usually both: a designate for
         one set of keys and a follower for another. Handing out one without the other
         invites a caller to publish without ever absorbing, which strands its own peers.
 
-        Foreign payloads are pushed back into the agent's own pending list rather than
-        dropped. The notification stream is shared with the handshake, and this channel
-        runs *after* the handshake but concurrently with other clients still finishing
-        theirs -- so a drain here can legitimately pick up another subsystem's message.
+        Foreign payloads are stashed rather than dropped because the notification stream
+        is shared with the handshake and write-gate control messages.
         """
         if self._chunk_channel is None:
             publisher = ChunkCompletionPublisher(
@@ -549,10 +547,10 @@ class NIXLStorageClient:
     def _record_region_registration(self, tensor: torch.Tensor) -> tuple[int, int, int, str]:
         """Record the registration covering a tensor view.
 
-        Returns the **allocation** key ``(base_addr, nbytes, device_id, mem_type)``:
-        `read_bases` and IPC handles are per allocation and must keep pointing at the
-        tensor's own storage. The extent actually handed to NIXL may be larger -- the
-        whole allocator segment -- and is deduplicated separately.
+        Returns the allocation key `(base_addr, nbytes, device_id, mem_type)` because
+        `read_bases` and IPC handles are per allocation and must point at the tensor's
+        own storage. The extent handed to NIXL may be the containing allocator segment
+        and is deduplicated separately.
         """
         storage = tensor.untyped_storage()
         base_addr = storage.data_ptr()
@@ -586,18 +584,10 @@ class NIXLStorageClient:
     def _align_desc_counts(self, local_desc, remote_desc):
         """Split whichever side has one descriptor so both sides have the same count.
 
-        NIXL pairs transfer descriptors element-wise, so a strided shard -- which
-        expands to one descriptor per row (item A2) -- cannot be paired against a single
-        contiguous descriptor on the other side. The transfer is rejected with
-        NIXL_ERR_INVALID_PARAM rather than being split automatically.
-
-        The contiguous side is cut into the same number of equal, consecutive pieces.
-        That is exactly the layout the strided rows land in, because the rows carry
-        equal `row_bytes` and the receiver's buffer is dense: row i of the source
-        corresponds to bytes [i*row_bytes, (i+1)*row_bytes) of the destination.
-
-        Returns the pair unchanged when the counts already agree, so the contiguous
-        path keeps its single-descriptor fast case.
+        NIXL pairs transfer descriptors element-wise, so a strided shard expanding to
+        one descriptor per row cannot be paired against a single contiguous descriptor
+        on the other side. The contiguous side is cut into equal consecutive pieces.
+        Returns the pair unchanged when counts already agree.
         """
         n_local, n_remote = local_desc.descCount(), remote_desc.descCount()
         if n_local == n_remote:
@@ -609,16 +599,16 @@ class NIXLStorageClient:
             single, count, other = remote_desc, n_local, "remote"
         else:
             raise RuntimeError(
-                f"{self.client_name}: cannot pair {n_local} local descriptors with "
-                f"{n_remote} remote ones; neither side is a single contiguous descriptor"
+                f"{self.client_name}: Cannot pair {n_local} local descriptors with "
+                f"{n_remote} remote ones because neither side is a single contiguous descriptor."
             )
 
         addr, length, dev_id = single[0]
         if length % count != 0:
             raise RuntimeError(
-                f"{self.client_name}: contiguous {other} descriptor of {length} bytes does "
+                f"{self.client_name}: Contiguous {other} descriptor of {length} bytes does "
                 f"not divide into {count} equal rows, so it cannot be paired with a "
-                "strided descriptor"
+                "strided descriptor."
             )
         row = length // count
         rows = [(addr + i * row, row, dev_id) for i in range(count)]
@@ -670,12 +660,8 @@ class NIXLStorageClient:
     def _serialize_strided_descs(self, tensor_infos, shard_pos_cache) -> int:
         """Serialize strided shards into `desc_bytes_list`, returning how many were written.
 
-        A strided shard is written as the Nx3 rows it expands to, not as one Nx5 row:
-        `nixlXferDList` accepts only Nx3 in every NIXL version, and Nx5 is reachable
-        solely through `prep_xfer_dlist` (design 3.6.3). The win is still real -- no
-        staging buffer is allocated and no copy-back happens -- and the prepped hot path
-        (item A1) collapses these rows into a single strided descriptor when it preps the
-        dlist.
+        A strided shard is written as the Nx3 rows it expands to because `nixlXferDList`
+        accepts only Nx3 rows. Avoiding a staging buffer still eliminates the copy-back.
         """
         written = 0
         for (key, shard_idx), (layout, mem_type) in self.strided_desc_slice_map.items():
@@ -835,7 +821,7 @@ class NIXLStorageClient:
                 self._rdma_registered = True
             else:
                 self._rdma_registered = False
-                psrl_logger.info(f"{self.client_name}: skipping RDMA registration (no edge needs NIXL)")
+                psrl_logger.info(f"{self.client_name}: Skipping RDMA registration (no edge needs NIXL).")
 
             if self._pairwise_descriptors:
                 reregister_shard_pos_cache: dict[str, dict] = {
@@ -964,8 +950,8 @@ class NIXLStorageClient:
                 read_bases: list[int | None] = []
                 tensor_mem_type, tensor_device_id = "cuda" if self.device.type == "cuda" else "cpu", 0
 
-                # A grouped MoE key (item C1) has no single tensor to slice: its experts
-                # are separate storages, so the shards arrive pre-split.
+                # A grouped MoE key has no single tensor to slice because its experts
+                # live in separate storages and arrive pre-split.
                 local_sharded_tensors = local_shards_of(tensor, sharding)
 
                 for local_pos, tbd_local_sharded_tensor in enumerate(local_sharded_tensors):
@@ -1187,7 +1173,7 @@ class NIXLStorageClient:
             register_rdma = not meta_only and self._should_register_rdma()
             self._rdma_registered = register_rdma or meta_only or not self._mtype_to_reg_region_lists
             if not register_rdma and not meta_only:
-                psrl_logger.info(f"{self.client_name}: skipping RDMA registration (no edge needs NIXL)")
+                psrl_logger.info(f"{self.client_name}: Skipping RDMA registration (no edge needs NIXL).")
             if register_rdma and self._mtype_to_reg_region_lists:
                 _t_registration = time.time()
                 n_regions = 0
@@ -1242,15 +1228,13 @@ class NIXLStorageClient:
                 psrl_logger.info(
                     f"{self.client_name}: {len(ipc_missing)}/{len(ipc_bases)} readable allocation(s) have no IPC "
                     f"handle. Same-node readers of those shards register with NIXL. "
-                    f"First error: {self._ipc_export_errors[0] if self._ipc_export_errors else 'unknown'}"
+                    f"First error: {self._ipc_export_errors[0] if self._ipc_export_errors else 'unknown'}."
                 )
             if not meta_only and not self._rdma_registered and ipc_missing:
-                from psrl.utils.nixl.registration_policy import missing_exports_block_readers  # noqa: PLC0415
-
                 # Register only when a reader will pull a shard whose export failed.
                 if missing_exports_block_readers(self._comm_plan, self.client_name, tensor_infos, ipc_missing):
                     psrl_logger.info(
-                        f"{self.client_name}: a reader pulls a shard with no IPC handle. "
+                        f"{self.client_name}: A reader pulls a shard with no IPC handle. "
                         "Registering RDMA for the same-node fallback."
                     )
                     self.ensure_rdma_registered()
@@ -1601,25 +1585,9 @@ class NIXLStorageClient:
     def _should_register_rdma(self) -> bool:
         """Whether this client must register its tensors with NIXL.
 
-        Registration exists to let a NIC reach these pages. It is needed when this client
-        is on either end of a cross-node transfer, and it is pure overhead when every edge
-        it participates in is same-node and can be served by IPC/peer copy (design 3.7.4).
-        Registering anyway costs one `nixlRegDList` call plus descriptor serialization
-        per region.
-
-        The reader direction is the expensive one to get wrong in the other way. NIXL
-        requires the local side of a transfer to be registered, so a reader may skip only
-        when *every shard it pulls* comes from a same-node source allocation that has an
-        IPC handle. One unexportable buffer a reader never touches does not force it to
-        register. If a skip turns out wrong at transfer time, `ensure_rdma_registered`
-        pays the deferred registration rather than failing.
-
-        PS involvement always registers: the PS transfer path needs serialized
-        descriptors, and its clients are a different data plane.
-
-        Falls back to True when the plan or the client infos are not yet populated:
-        without them we cannot prove every edge is copyable, so the safe answer is to
-        register.
+        Registration is needed on either end of a cross-node transfer and can be skipped
+        when every edge is same-node and copyable over CUDA IPC/peer copy. Falls back to
+        True when the plan or client infos are not yet populated.
         """
         if self._comm_plan is None or not self._all_client_infos:
             return True
@@ -1627,11 +1595,6 @@ class NIXLStorageClient:
         # PS plans still need local descriptors and registration even when every peer is same-node.
         if plan.push_to_ps_plan.get(self.client_name) or plan.train_pull_from_ps_plan.get(self.client_name):
             return True
-        from psrl.utils.nixl.registration_policy import (  # noqa: PLC0415
-            all_sources_copyable,
-            needs_rdma_registration,
-        )
-
         if needs_rdma_registration(plan, self._all_client_infos, self.client_name):
             return True
         if self.client_type is not NIXLClientType.PULL_SIDE:
@@ -1642,7 +1605,7 @@ class NIXLStorageClient:
         if copyable and not self._sources_peer_reachable(plan):
             copyable, reason = False, "a same-node GPU is not peer-reachable"
         if not copyable:
-            psrl_logger.info(f"{self.client_name}: registering RDMA ({reason})")
+            psrl_logger.info(f"{self.client_name}: Registering RDMA ({reason}).")
         return not copyable
 
     def _sources_peer_reachable(self, plan) -> bool:
@@ -1652,9 +1615,6 @@ class NIXLStorageClient:
         """
         if not torch.cuda.is_available():
             return True
-        from psrl.utils.nixl.device_ipc import local_device  # noqa: PLC0415
-        from psrl.utils.nixl.registration_policy import sources_by_reader  # noqa: PLC0415
-
         local = self.device.index or 0
         for per_source in sources_by_reader(plan, self.client_name).values():
             for source in per_source:
@@ -1672,18 +1632,14 @@ class NIXLStorageClient:
         return True
 
     def _is_reader_of(self, source: str) -> bool:
-        """Whether this client reads from ``source`` according to the comm plan.
+        """Whether this client reads from `source` according to the comm plan.
 
-        Used to decide whether to load full descriptors or only connection info
-        (E4, design §9c-c). Falls back to True when no plan is present so every
-        unknown caller gets the full metadata and no transfer silently fails.
+        Used to decide whether to load full descriptors or only connection info. Falls
+        back to True when no plan is present so no transfer silently fails.
         """
         if self._comm_plan is None:
             return True
-        from psrl.utils.nixl.registration_policy import descriptor_readers_by_source  # noqa: PLC0415
-
-        # Peer-diffusion followers read their designate too, and `readers_by_source` does not
-        # count them, so a follower would hold only connection info for its designate.
+        # Peer-diffusion followers read their designate too, so use `descriptor_readers_by_source`.
         rbs = descriptor_readers_by_source(self._comm_plan)
         for key_readers in rbs.get(source, {}).values():
             if self.client_name in key_readers:
@@ -1799,9 +1755,9 @@ class NIXLStorageClient:
     ) -> None:
         """Wait for a posted transfer and release its handle.
 
-        ``shard_idx`` is ``None`` for a merged group transfer and the concrete
-        shard index for a per-shard (non-contiguous) transfer. READ transfers
-        through a temporary buffer are copied back to the original tensor here.
+        `shard_idx` is `None` for a merged group transfer and the concrete shard index
+        for a per-shard (non-contiguous) transfer. READ transfers through a temporary
+        buffer are copied back to the original tensor here.
         """
         handle = self.xfer_handles.pop(handle_key, None)
         if handle is None:
@@ -2439,10 +2395,9 @@ class NIXLStorageClient:
     ):
         """Wait for the transfer(s) of a key and release their handles.
 
-        With ``shard_idx=None`` this waits for the merged contiguous group and
-        every per-shard non-contiguous transfer of the key. With a concrete
-        ``shard_idx`` it waits only for that shard's request (used for pinned
-        temp-buffer slot reuse).
+        With `shard_idx=None` this waits for the merged contiguous group and every
+        per-shard non-contiguous transfer of the key. With a concrete `shard_idx` it
+        waits only for that shard's request (used for pinned temp-buffer slot reuse).
         """
         info = self.local_client_info.get_tensor_info(key)
         if shard_idx is not None:

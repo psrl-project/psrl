@@ -430,7 +430,7 @@ class NIXLShardMetaInfo:
         Serialize the shard metadata to a compact primitive tuple.
 
         Returns:
-            tuple: ``(dtype_str, device_str, shape_tuple, stride, is_contiguous, is_strided_expressible, version)``
+            tuple: `(dtype_str, device_str, shape_tuple, stride, is_contiguous, is_strided_expressible, version)`
         """
         return (
             str(self.dtype),
@@ -464,7 +464,7 @@ class NIXLShardMetaInfo:
         )
 
     def can_xfer_to(self, other: "NIXLShardMetaInfo") -> bool:
-        """Return whether this shard can be transferred directly to ``other``."""
+        """Return whether this shard can be transferred directly to `other`."""
         return (
             self.dtype == other.dtype
             and self.shape == other.shape

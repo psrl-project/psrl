@@ -96,11 +96,11 @@ class NIXLCommPlan:
         return self.rollout_pull_from_ps_plan.get(pull_client, {}).get(key, {})
 
     def get_peer_group(self, pull_client: str, key: str, shard: tuple[int, ...]) -> tuple[str, ...]:
-        """Return same-node wanters of ``(key, shard)`` ordered with designate first."""
+        """Return same-node wanters of `(key, shard)` ordered with designate first."""
         return self.peer_groups.get(pull_client, {}).get(key, {}).get(shard, ())
 
     def peer_group_members(self, pull_client: str) -> set[str]:
-        """Return every client sharing any peer group with ``pull_client``."""
+        """Return every client sharing any peer group with `pull_client`."""
         return {
             member
             for per_key in self.peer_groups.get(pull_client, {}).values()

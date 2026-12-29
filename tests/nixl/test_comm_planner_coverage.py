@@ -333,7 +333,6 @@ def test_unified_sharding_refinement_does_not_alias_split_keys():
     server = object.__new__(NIXLMetaServer)
     server._agents_reported = {NotifKind.SHARDING: {"ps", "train"}}
     server.client_unified_sharding_dicts = {}
-    server.finest_shard_meshes = {}
     server.client_sharding_dicts = {
         "ps": {
             "weight_q": shared_ps_sharding,

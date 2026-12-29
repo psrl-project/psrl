@@ -678,7 +678,7 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
 
         engine.optimizer_step = gated_optimizer_step
         engine._psrl_write_gate_installed = True
-        psrl_logger.info(f"{self.log_prefix}: installed the optimizer write gate.")
+        psrl_logger.info(f"{self.log_prefix}: Installed the optimizer write gate.")
 
     def _open_write_gate_once(self) -> None:
         """Announce the upcoming write once per update, then synchronize actor ranks."""

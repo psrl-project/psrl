@@ -321,7 +321,7 @@ class NIXLPullEngine:
         another device of this node with peer access (`cudaMemcpyPeer`, NVLink/PCIe). The
         source views are strided over the mapped region exactly as the remote descriptors
         would have addressed it, so the copy moves the same bytes the transfer would have.
-        Anything else -- another node, an unexportable allocation, no peer path -- returns
+        Anything else (another node, an unexportable allocation, or no peer path) returns
         None and the read goes through NIXL.
         """
         info = self.client.all_client_infos[source]
@@ -552,7 +552,7 @@ class NIXLPullEngine:
 
         Called from the transfer wait loops. The acknowledgement is what tells the writer
         that reads completed from here on are past its boundary, so it is sent as soon as
-        the notice is seen -- it does not wait for any transfer to drain. Reads already
+        the notice is seen. It does not wait for any transfer to drain. Reads already
         posted are classified as suspect by the caller and cancelled before repair.
         """
         if self._pull_epoch is None or self._preempt_epoch is not None:
@@ -824,7 +824,7 @@ class NIXLPullEngine:
             self._ensure_pool(need)
 
     def _pick_holder(self, key: str, holders: tuple[str, ...]) -> str | None:
-        """First same-node holder whose declared shards cover this client's for ``key``."""
+        """First same-node holder whose declared shards cover this client's for `key`."""
         local = self.client.local_client_info.tensor_infos.get(key)
         if local is None:
             return None
@@ -950,7 +950,7 @@ class NIXLPullEngine:
         return upstream, peer, followers
 
     def _source_readable(self, source: str, key: str, shards: list) -> bool:
-        """Whether ``source`` exposes an address for every one of ``shards`` of ``key``.
+        """Whether `source` exposes an address for every one of `shards` of `key`.
 
         A conn-info-only or meta-only `NIXLClientInfo` has no read addresses. Planning a
         read against it would only fail later in `_spec`, after other waves had moved.
