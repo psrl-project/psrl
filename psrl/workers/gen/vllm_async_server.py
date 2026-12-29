@@ -188,6 +188,8 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         # Async event management
         self._is_init_model = asyncio.Event()
         self._is_init_nixl_client = asyncio.Event()
+        #: vLLM memory tags currently released, tracked here because vLLM only reports sleeping as a whole.
+        self._asleep_tags: set[str] = set()
 
         # NIXL
         self.nixl_storage_client = None
@@ -901,6 +903,15 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
     async def is_sleeping(self) -> bool:
         return await self.engine.engine_core.call_utility_async("psrl_is_memory_sleeping")
 
+    async def weights_resident(self) -> bool:
+        """Whether weight storage is currently mapped and ready to receive a pull.
+
+        vLLM reports sleeping until every tag is awake, so a direct-supply colocate switch
+        that wakes weights before offloading the trainer and allocating KV cache must check
+        this instead of `not is_sleeping()`.
+        """
+        return "weights" not in self._asleep_tags
+
     async def get_engine_runtime_snapshots(
         self,
     ) -> dict[int, dict]:
@@ -910,6 +921,7 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         return await self.engine.engine_core.psrl_get_runtime_snapshots_async()
 
     async def sleep(self, level: int, force: bool = False):
+        self._asleep_tags = {"weights", "kv_cache"}
         reward_model = self._is_reward_model()
         if reward_model:
             await self.close_grpc_generate_admission()
@@ -925,7 +937,7 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             # NOTE(linsh): TMS requires an explicit aggressive cache clear.
             aggressive_empty_cache(force_sync=True)
 
-    async def wake_up(self):
+    async def wake_up(self, tags: list[str] | None = None):
         if self._is_reward_model():
             await self.close_grpc_generate_admission()
             await self.engine.engine_core.call_utility_async("psrl_wake_up_memory", ["weights"])
@@ -934,10 +946,13 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             await self.engine.engine_core.call_utility_async("psrl_wake_up_memory", ["kv_cache"])
             await self.engine.resume_generation()
             await self.open_grpc_generate_admission()
+            self._asleep_tags.clear()
             return
 
         # TMSBackend resumes the graph region implicitly, so omit "graph" here.
-        await self.engine.wake_up(tags=["weights", "kv_cache"])
+        woken = tags or ["weights", "kv_cache"]
+        await self.engine.wake_up(tags=woken)
+        self._asleep_tags -= set(woken)
 
     async def clear_kv_cache(self):
         if self.kv_cache_manager is not None and self.kv_cache_manager.is_attached:
@@ -1490,10 +1505,12 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             args=(self.model_config, mode),
         )
 
-    async def nixl_wake_up(self):
+    async def nixl_wake_up(self, tags: list[str] | None = None):
         await self._is_init_nixl_client.wait()
-        await self.wake_up()
-        await self.collective_rpc(method="nixl_register_after_wake_up")
+        await self.wake_up(tags)
+        # Only weight buffers are registered with NIXL, so KV-only wake needs no re-registration.
+        if tags is None or "weights" in tags:
+            await self.collective_rpc(method="nixl_register_after_wake_up")
 
     async def nixl_sleep(self, level: int, force: bool = False):
         await self._is_init_nixl_client.wait()

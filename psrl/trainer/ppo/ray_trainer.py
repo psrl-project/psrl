@@ -378,13 +378,18 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         # Async rollout mode for training worker
         self.async_rollout_mode = False
 
-        # Indicate whether current mode is rollout mode in actor
+        # Under direct supply, boot in trainer mode so real weights exist before the first validation switch.
         self.is_rollout_mode_in_actor = (
-            self.config.psrl.colocate_validate_and_train and self.config.trainer.val_before_train
+            self.config.psrl.colocate_validate_and_train
+            and self.config.trainer.val_before_train
+            and has_ps_data_plane(self.config.psrl.ps_mode)
         )
+        self.colocate_rollout_and_train = bool(self.config.psrl.get("colocate_rollout_and_train", False))
+        self._ref_backup_captured = False
         psrl_logger.warning(
             f"[INIT] is_rollout_mode_in_actor: {self.is_rollout_mode_in_actor} "
             f"(colocate_validate_and_train={self.config.psrl.colocate_validate_and_train}, "
+            f"colocate_rollout_and_train={self.colocate_rollout_and_train}, "
             f"val_before_train={self.config.trainer.val_before_train})"
         )
 
@@ -1556,8 +1561,11 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             if self.is_rollout_mode_in_actor:
                 ray.get(self.actor_wg.execute_all_async("sleep_for_validation"))
                 self.init_rollout_servers(self.validate_wg_list, tag="validate")
-            rollout_init_future.result()
-            rollout_init_executor.shutdown(wait=False)
+            if rollout_init_future is not None:
+                rollout_init_future.result()
+                rollout_init_executor.shutdown(wait=False)
+            else:
+                self.init_rollout_servers(self.rollout_wg_list, tag="rollout")
             tag = "all" if self.is_rollout_mode_in_actor else "rollout"
             ray.get(self.rollout_coordinator.initial_pull_from_ps.remote(tag))
         elif self.is_rollout_mode_in_actor:
@@ -1575,10 +1583,12 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
 
             psrl_logger.info("Initializing validation model")
             self.init_rollout_servers(self.validate_wg_list, tag="validate")
-            # Wait for rollout init to complete (likely already done since it ran in parallel
-            # on separate GPUs during actor + validate initialization above)
-            rollout_init_future.result()
-            rollout_init_executor.shutdown(wait=False)
+            # Wait for rollout init to complete (or initialize sequentially on shared GPUs).
+            if rollout_init_future is not None:
+                rollout_init_future.result()
+                rollout_init_executor.shutdown(wait=False)
+            else:
+                self.init_rollout_servers(self.rollout_wg_list, tag="rollout")
             ray.get(model_init_futures)
             ray.get(self.rollout_coordinator.init_nixl_client.remote())
             # Start the shared LMCache Controller and broadcast its URL to all instances,
@@ -1591,6 +1601,11 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             self.init_rollout_servers(self.validate_wg_list, tag="validate")
             ray.get(self.rollout_coordinator.sleep.remote("validate"))
 
+            if rollout_init_future is None:
+                # Colocated GPUs: initialize rollout servers before actor loads so vLLM sizes its KV cache first.
+                psrl_logger.info("Initializing rollout model before the actor (colocated GPUs)")
+                self.init_rollout_servers(self.rollout_wg_list, tag="rollout")
+
             psrl_logger.info("Initializing actor model")
             self.actor_wg = all_wg["actor"]
             self.actor_wg.init_model("empty" if has_ps_data_plane(self.config.psrl.ps_mode) else "full")
@@ -1600,8 +1615,9 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
 
             # Wait for rollout to complete. Actor initialization overlapped with it.
             # Coordinator NIXL ops need rollout registered, so we must wait here.
-            rollout_init_future.result()
-            rollout_init_executor.shutdown(wait=False)
+            if rollout_init_future is not None:
+                rollout_init_future.result()
+                rollout_init_executor.shutdown(wait=False)
 
             ray.get(model_init_futures)
             ray.get(self.rollout_coordinator.init_nixl_client.remote())
@@ -1944,11 +1960,16 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
         if lmcache_coordinator_required(self.config.psrl):
             ray.get(self.rollout_coordinator.start_lmcache_coordinator.remote())
 
-        # Rollout uses separate GPUs, so overlap its model loading with PS and actor initialization.
+        # Rollout uses separate GPUs unless spatially colocated with training, so only overlap
+        # rollout server init with actor init when GPUs are separate.
         rollout_init_executor = ThreadPoolExecutor(max_workers=1)
         rollout_init_groups = [] if self.elastic_mode else self.rollout_wg_list
-        rollout_init_future = rollout_init_executor.submit(self.init_rollout_servers, rollout_init_groups, "rollout")
-        psrl_logger.info("Launched rollout server init in background thread (before PS init)")
+        rollout_init_future = None
+        if not self.colocate_rollout_and_train:
+            rollout_init_future = rollout_init_executor.submit(
+                self.init_rollout_servers, rollout_init_groups, "rollout"
+            )
+            psrl_logger.info("Launched rollout server init in background thread (before PS init)")
 
         ps_nixl_futures = []
         model_init_futures = []
@@ -2178,6 +2199,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             with log_dual_events("Initial pull: PS → gen/actor workers", psrl_logger, event_type=EventType.INIT):
                 self._pull_initial_policy_weights()
 
+        self._ensure_ref_backup_captured()
         self.init_elastic_runtime()
 
         self.replay_buffer.start_polling()
@@ -2218,20 +2240,69 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             return
         psrl_logger.warning("Switching to rollout mode...")
 
-        psrl_logger.info("Step 1: Deregistering actor clients from NIXL...")
-        # actor_wg nixl client deregister weight memory
-        release_futures = (
-            self.actor_wg.execute_all_async("nixl_sleep", "full")
-            if uses_nixl(self.config.psrl.ps_mode)
-            else self.actor_wg.execute_all_async("sleep_for_validation")
-        )
-        ray.get(release_futures)
+        if not uses_nixl(self.config.psrl.ps_mode):
+            ray.get(self.actor_wg.execute_all_async("sleep_for_validation"))
+            self.is_rollout_mode_in_actor = True
+            ray.get(self.rollout_coordinator.wake_up.remote("validate"))
+            return
 
-        # A partially failed wake still requires validation cleanup.
-        self.is_rollout_mode_in_actor = True
+        from psrl.trainer.ppo.colocate_switch import Step, check_order, to_rollout_steps
 
-        psrl_logger.info("Step 2: Restoring validation memory, weights and routing through the coordinator...")
-        ray.get(self.rollout_coordinator.wake_up.remote("validate"))
+        has_ps = has_ps_data_plane(self.config.psrl.ps_mode)
+        steps = to_rollout_steps(has_ps_data_plane=has_ps)
+        check_order(steps, trainer_is_source=not has_ps)
+        if has_ps:
+            psrl_logger.info("Step 1: Deregistering actor clients from NIXL...")
+            ray.get(self.actor_wg.execute_all_async("nixl_sleep", "full"))
+            # A partially failed wake still requires validation cleanup.
+            self.is_rollout_mode_in_actor = True
+            psrl_logger.info("Step 2: Restoring validation memory, weights and routing through the coordinator...")
+            ray.get(self.rollout_coordinator.wake_up.remote("validate"))
+            return
+
+        # Direct supply: wake validation weights, broadcast addresses, pull from live trainer,
+        # offload trainer (preserving weights on host), then allocate KV cache and resume.
+        actions = {
+            Step.VALIDATE_WAKE_WEIGHTS: lambda: ray.get(self.rollout_coordinator.wake_weights.remote("validate")),
+            Step.VALIDATE_PUBLISH: self._publish_validate_client_infos,
+            Step.VALIDATE_PULL: lambda: ray.get(self.rollout_coordinator.pull_weights.remote("validate")),
+            Step.TRAINER_OFFLOAD: lambda: ray.get(self.actor_wg.execute_all_async("nixl_sleep", "full")),
+            Step.VALIDATE_WAKE_KV: lambda: None,
+            Step.VALIDATE_RESUME: lambda: ray.get(self.rollout_coordinator.wake_kv_and_resume.remote("validate")),
+        }
+        for index, step in enumerate(steps, start=1):
+            psrl_logger.info(f"Step {index}/{len(steps)}: {step.value}")
+            actions[step]()
+            if step is Step.TRAINER_OFFLOAD:
+                self.is_rollout_mode_in_actor = True
+
+    def _publish_validate_client_infos(self) -> None:
+        """Broadcast woken validation replicas' updated NIXL descriptors to all participants."""
+        validate_handles = self.tag_to_server_handles.get("validate", [])
+        if not validate_handles:
+            return
+        per_server = ray.get([handle.nixl_get_local_client_info.remote() for handle in validate_handles])
+        groups = [group for server_groups in per_server for group in server_groups]
+        expected_ranks = sum(replica.world_size for replica in self.rollout_replicas if replica.tag == "validate")
+        if len(groups) != expected_ranks:
+            raise RuntimeError(
+                f"Incomplete validation NIXL descriptors: expected {expected_ranks} ranks, got {len(groups)}."
+            )
+        updates = merge_client_updates(groups, [name for group in groups for name in group])
+        self._broadcast_updated_client_infos(updates)
+
+    def _ensure_ref_backup_captured(self) -> None:
+        """Capture host-side initial weight backup once for LoRA `ref_in_actor` log-prob swaps."""
+        if (
+            self._ref_backup_captured
+            or not (self.use_reference_policy and self.ref_in_actor)
+            or self.is_rollout_mode_in_actor
+            or self.elastic_mode
+            or self.actor_wg is None
+        ):
+            return
+        ray.get(self.actor_wg.execute_all_async("capture_ref_backup"))
+        self._ref_backup_captured = True
 
     def switch_to_trainer_mode(self, *, restore_trainer: bool = True):
         """
@@ -2304,6 +2375,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             psrl_logger.info("Resume (NIXL): deferred actor checkpoint loaded.")
 
         self.is_rollout_mode_in_actor = False
+        self._ensure_ref_backup_captured()
 
     def _acquire_training_lease(self):
         """Drain shared inference before a fully colocated actor restores storage."""
@@ -2930,7 +3002,7 @@ class PSRL_RayPPOTrainer(RayPPOTrainer):
             metadata["no_lora_adapter"] = True
         batch.extra_info.update(metadata)
         if self.ref_in_actor:
-            output = self.actor_wg.compute_log_prob(batch)
+            output = self.actor_wg.compute_ref_log_prob(batch)
         else:
             output = self.ref_policy_wg.compute_ref_log_prob(batch)
         assert len(output) == len(batch), (

@@ -15,7 +15,11 @@ from verl.utils.device import auto_set_device, is_cuda_available
 
 from psrl.trainer.constants_ppo import get_ppo_ray_runtime_env
 from psrl.trainer.ppo.utils import PSRL_Role
-from psrl.utils.config.deployment_mode import expand_ngpus_per_node, resolve_deployment_mode
+from psrl.utils.config.deployment_mode import (
+    colocate_bundle_fractions,
+    expand_ngpus_per_node,
+    resolve_deployment_mode,
+)
 from psrl.utils.config.validation import validate_config
 from psrl.utils.logger import configure_verl_logging
 from psrl.workers.config.reward_model import resolve_active_loops
@@ -235,7 +239,11 @@ class TaskRunner:
         deployment_config = config.psrl.deployment
         # AGENT(VERL): use train_pool instead of global_pool
         train_pool_id = "train_pool"
-        train_bundle_resource_num = 0.9 if config.psrl.colocate_validate_and_train else 1.0
+        (
+            train_bundle_resource_num,
+            rollout_bundle_resource_num,
+            validate_bundle_resource_num,
+        ) = colocate_bundle_fractions(config.psrl)
         resource_pool_spec = {
             train_pool_id: expand_ngpus_per_node(
                 deployment_config.train_ngpus_per_node, deployment_config.train_nnodes
@@ -308,6 +316,10 @@ class TaskRunner:
                     deployment_config.rollout_ngpus_per_node_per_instance
                 ] * deployment_config.rollout_nnodes_per_instance
 
+        if not deployment_config.elastic.enable:
+            for rollout_pool_id in rollout_pool_id_list:
+                resource_num_per_bundle[rollout_pool_id] = rollout_bundle_resource_num
+
         # Set the resource pool spec for each validation instance.
         if config.psrl.colocate_validate_and_train:
             val_pool_id_list = [f"validate_pool_{i}" for i in range(deployment_config.n_validate_instances)]
@@ -316,7 +328,7 @@ class TaskRunner:
                 resource_pool_spec[validate_pool_id] = [
                     deployment_config.validate_ngpus_per_node_per_instance
                 ] * deployment_config.validate_nnodes_per_instance
-                resource_num_per_bundle[validate_pool_id] = 1.0 - train_bundle_resource_num
+                resource_num_per_bundle[validate_pool_id] = validate_bundle_resource_num
             self.mapping[PSRL_Role.Validate] = val_pool_id_list
 
         self.mapping[PSRL_Role.Rollout] = rollout_pool_id_list

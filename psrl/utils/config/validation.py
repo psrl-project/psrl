@@ -16,7 +16,11 @@ from psrl.utils.agent.thinking import (
     wants_thinking_disabled,
 )
 from psrl.utils.common.chat_template import resolve_chat_template_value
-from psrl.utils.config.deployment_mode import resolve_deployment_mode, validate_trainer_sleep_optimizer_offload
+from psrl.utils.config.deployment_mode import (
+    colocate_bundle_fractions,
+    resolve_deployment_mode,
+    validate_trainer_sleep_optimizer_offload,
+)
 from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
 from psrl.utils.sampler_distribution import SamplerCapture
 
@@ -31,16 +35,22 @@ def resolve_train_model_dtype(config: DictConfig) -> str:
 
 
 def validate_direct_supply_constraints(config: DictConfig) -> None:
-    """Reject deployments that sleep the train ranks `nixl_direct` rollouts read."""
+    """Reject deployments that require a parameter server under `ps_mode=nixl_direct`."""
     if has_ps_data_plane(config.psrl.ps_mode):
         return
     assert not config.psrl.get("lmcache", {}).get("enable_p2p", False), (
         "psrl.lmcache.enable_p2p requires a parameter server and cannot be used with ps_mode=nixl_direct."
     )
-    assert not config.psrl.colocate_validate_and_train, (
-        "psrl.ps_mode=nixl_direct requires psrl.colocate_validate_and_train=False. "
-        "Colocated validation sleeps the train ranks that rollouts read."
-    )
+
+
+def validate_colocate_rollout_and_train(config: DictConfig) -> None:
+    """Validate spatial rollout-train GPU colocation settings and Ray bundle shares."""
+    colocate_bundle_fractions(config.psrl)
+    if bool(config.psrl.get("colocate_rollout_and_train", False)) and config.psrl.deployment.elastic.enable:
+        raise ValueError(
+            "psrl.colocate_rollout_and_train=True cannot be combined with psrl.deployment.elastic.enable=True. "
+            "Use psrl.deployment.mode=colocated for elastic time-multiplexed colocation."
+        )
 
 
 def resolve_direct_supply_config(config: DictConfig) -> None:
@@ -314,6 +324,7 @@ def validate_config(
     """
 
     resolve_deployment_mode(config)
+    validate_colocate_rollout_and_train(config)
     resolve_direct_supply_config(config)
     validate_nixl_actor_offload(config)
     validate_reward_loops(config)
