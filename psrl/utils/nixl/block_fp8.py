@@ -138,33 +138,11 @@ class Fp8BlockQuantizer:
 
     def can_quantize_in_place(self, shard: torch.Tensor) -> bool:
         """Whether the fused Triton kernel can write straight into a publish copy."""
-        if any(size % tile != 0 for size, tile in zip(shard.shape[-2:], self.block)):
-            # Partial tiles require zero-padding before quantization, which the fused kernel omits.
-            return False
         return fp8_kernels.available(shard)
-
-    def can_quantize_into(
-        self,
-        source: torch.Tensor,
-        destination: torch.Tensor,
-        scale: torch.Tensor,
-    ) -> bool:
-        """Whether `quantize_into` can address `destination` and `scale` without a copy."""
-        if not self.can_quantize_in_place(source):
-            return True
-        rows = source.numel() // source.shape[-1]
-        cols = source.shape[-1]
-        try:
-            destination.view(rows, cols)
-            scale.view(rows // self.block[0], cols // self.block[1])
-        except RuntimeError:
-            return False
-        return True
 
     def quantize_into(self, source: torch.Tensor, destination: torch.Tensor, scale: torch.Tensor) -> None:
         """Write quantized FP8 bytes and float32 scales for `source` into preallocated buffers."""
-        if self.can_quantize_in_place(source):
-            fp8_kernels.quantize_into(source, destination, scale, self.block)
+        if fp8_kernels.quantize_into(source, destination, scale, self.block):
             return
         quantized, derived = quantize_blockwise(source, self.tile_of(source))
         destination.copy_(quantized)

@@ -928,17 +928,9 @@ class NIXLPullEngine:
             )
             return refined[tuple(slice(0, n) for n in scale_view.shape)]
 
-        if quantizer.can_quantize_into(source, target, scale_dest):
-            quantizer.quantize_into(source, target, scale_dest)
-            if refine is not None:
-                scale_view.copy_(refined_scale(scale_dest))
-        else:
-            q, s = quantizer.quantize(source)
-            target.copy_(q)
-            if scale_view is not None:
-                if refine is not None:
-                    s = refined_scale(s)
-                scale_view.copy_(s)
+        quantizer.quantize_into(source, target, scale_dest)
+        if scale_view is not None and refine is not None:
+            scale_view.copy_(refined_scale(scale_dest))
         pending = self._quantize_pending.get(item.key, 1) - 1
         if pending <= 0:
             self._quantize_pending.pop(item.key, None)

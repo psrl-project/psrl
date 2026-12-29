@@ -55,3 +55,18 @@ def test_block_fp8_quantize_pad_crop_and_scale_views() -> None:
 
     scales = block_scales_of({"layers.0.proj.weight": fused, "layers.0.proj.weight_scale_inv": fused_scale})
     assert scales == {"layers.0.proj.weight_scale_inv": ("layers.0.proj.weight", (128, 128))}
+
+    # Zero-copy 3D view helper handles 2D/3D strided partial tiles and rejects unviewable 4D.
+    from psrl.utils.nixl.fp8_kernels import _as_3d_views
+
+    src3 = torch.empty((4, 64, 256), dtype=torch.bfloat16)[:, :, ::2]
+    dst3 = torch.empty((4, 64, 128), dtype=FP8_DTYPE)
+    scl3 = torch.empty((4, 1, 1), dtype=torch.float32)
+    views = _as_3d_views(src3, dst3, scl3, (128, 128))
+    assert views is not None and views[0].data_ptr() == src3.data_ptr() and views[0].shape == (4, 64, 128)
+
+    src4_bad = torch.empty((2, 3, 128, 128), dtype=torch.bfloat16).transpose(0, 1)
+    assert (
+        _as_3d_views(src4_bad, torch.empty_like(src4_bad, dtype=FP8_DTYPE), torch.empty((3, 2, 1, 1)), (128, 128))
+        is None
+    )
