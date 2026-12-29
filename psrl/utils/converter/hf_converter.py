@@ -14,6 +14,60 @@ from psrl.utils.converter.model_mappings import (
 from psrl.utils.nixl.nixl_spec import NIXLSharding
 
 
+def fused_moe_expert_weight_name(prefix: str, expert_id: int, projection: str) -> str:
+    """Return the canonical per-expert weight name used by `HFConverter`."""
+    return f"{prefix}.{expert_id}.{projection}.weight"
+
+
+def fused_moe_weight_spec(
+    param_name: str,
+    shape: tuple[int, ...],
+    model_info: dict,
+) -> dict | None:
+    """Describe a fused HF MoE weight as per-expert canonical projections."""
+    gate_up_prefix = get_fused_moe_expert_prefix(param_name, "gate_up_proj")
+    down_prefix = get_fused_moe_expert_prefix(param_name, "down_proj")
+    if gate_up_prefix is None and down_prefix is None:
+        return None
+    if len(shape) != 3:
+        raise ValueError(f"Expected a 3-D fused MoE weight for {param_name!r}, got shape {tuple(shape)!r}.")
+    num_experts = int(model_info.get("num_experts", shape[0]))
+    if shape[0] != num_experts:
+        raise ValueError(
+            f"Expected fused expert dim 0 to be num_experts={num_experts}, got {shape[0]} for {param_name!r}."
+        )
+    intermediate_size = model_info.get("moe_intermediate_size")
+    if gate_up_prefix is not None:
+        if intermediate_size is None:
+            if shape[1] % 2 != 0:
+                raise ValueError(f"Fused gate_up_proj dim 1 must be even for {param_name!r}, got {shape[1]}.")
+            intermediate_size = shape[1] // 2
+        intermediate_size = int(intermediate_size)
+        if shape[1] != 2 * intermediate_size:
+            raise ValueError(
+                f"Expected fused gate_up_proj dim 1 to be {2 * intermediate_size}, got {shape[1]} for {param_name!r}."
+            )
+        return {
+            "kind": "gate_up",
+            "prefix": gate_up_prefix,
+            "num_experts": num_experts,
+            "intermediate_size": intermediate_size,
+        }
+    if intermediate_size is None:
+        intermediate_size = shape[2]
+    intermediate_size = int(intermediate_size)
+    if shape[2] != intermediate_size:
+        raise ValueError(
+            f"Expected fused down_proj dim 2 to be {intermediate_size}, got {shape[2]} for {param_name!r}."
+        )
+    return {
+        "kind": "down",
+        "prefix": down_prefix,
+        "num_experts": num_experts,
+        "intermediate_size": intermediate_size,
+    }
+
+
 class HFConverter(BaseConverter):
     """Convert HuggingFace model to a unified format and generate sharding info."""
 
@@ -101,8 +155,8 @@ def maybe_convert_to_smaller_parts(model_info, param_name, param):
                 f"got {param.shape[1]} for {param_name}."
             )
         for i in range(num_experts):
-            gate_name = f"{gate_up_prefix}.{i}.gate_proj.weight"
-            up_name = f"{gate_up_prefix}.{i}.up_proj.weight"
+            gate_name = fused_moe_expert_weight_name(gate_up_prefix, i, "gate_proj")
+            up_name = fused_moe_expert_weight_name(gate_up_prefix, i, "up_proj")
             gate_param, up_param = param[i].chunk(2, dim=0)
             param_dict[gate_name] = gate_param
             param_dict[up_name] = up_param
@@ -122,7 +176,7 @@ def maybe_convert_to_smaller_parts(model_info, param_name, param):
                 f"Expected fused down_proj dim 2 to be {intermediate_size}, got {param.shape[2]} for {param_name}."
             )
         for i in range(num_experts):
-            down_name = f"{down_prefix}.{i}.down_proj.weight"
+            down_name = fused_moe_expert_weight_name(down_prefix, i, "down_proj")
             param_dict[down_name] = param[i]
         return param_dict
     return {param_name: param}

@@ -17,6 +17,10 @@ from vllm.model_executor.models.qwen3_5 import QwenGatedDeltaNetAttention
 from vllm_patches.interfaces import supports_weight_layout
 
 from psrl.utils.converter.base_converter import BaseConverter
+from psrl.utils.converter.load_plan_converter import (
+    LoadPlanConversion,
+    build_conversion_from_load_plan,
+)
 from psrl.utils.converter.model_mappings import (
     MappingType,
     ParameterMapping,
@@ -33,11 +37,50 @@ from psrl.utils.converter.model_mappings import (
     slice_qkv_proj,
     slice_qwen3_5_in_proj_qkv,
 )
+from psrl.utils.converter.plan_metadata_adapter import HfWeightMeta, build_model_info
+from psrl.utils.converter.vllm_version import (
+    WEIGHT_BACKEND_GET_DEST,
+    WEIGHT_BACKEND_LEGACY,
+    select_vllm_weight_backend,
+)
 from psrl.utils.converter.weight_layout_plan import PlanExecutor
 from psrl.utils.nixl.nixl_spec import NIXLSharding
 
 # vLLM QKV shard identifiers map to split tensor indices.
 QKV_SHARD_ID_MAP: dict[str, int] = {"q": 0, "k": 1, "v": 2}
+
+
+def _normalize_legacy_canonical_name(name: str, module=None) -> str:
+    """Map vLLM 0.34 split routed-experts paths and EP slots to canonical HF names."""
+    marker = ".mlp.experts.routed_experts."
+    if marker not in name:
+        return name
+    suffix = name.split(marker, 1)[1]
+    index_text, separator, tail = suffix.partition(".")
+    if not separator or not index_text.isdigit():
+        return name
+    if not tail.startswith(("gate_proj.", "up_proj.", "down_proj.")):
+        return name
+    normalized = name.replace(marker, ".mlp.experts.", 1)
+    if module is None:
+        return normalized
+    prefix, rest = normalized.split(".experts.", 1)
+    local_index = int(index_text)
+    expert_map = getattr(module, "_expert_map", None)
+    if expert_map is None:
+        try:
+            expert_map = module.expert_map
+        except AttributeError:
+            expert_map = None
+    if expert_map is None:
+        return normalized
+    local_to_global = {
+        int(local): global_index for global_index, local in enumerate(expert_map.tolist()) if int(local) != -1
+    }
+    global_index = local_to_global.get(local_index)
+    if global_index is None:
+        return normalized
+    return f"{prefix}.experts.{global_index}.{tail}"
 
 
 @dataclass
@@ -56,11 +99,56 @@ def enable_sharded_weight_attrs(params: dict[str, Parameter]):
 class VllmConverter(BaseConverter):
     """Convert vLLM model to a unified format (i.e., HuggingFace) and generate sharding info."""
 
-    def __init__(self, parameter_mapping: ParameterMapping | None, tp_rank: int | None = 0, ep_rank: int = 0):
+    def __init__(
+        self,
+        parameter_mapping: ParameterMapping | None,
+        tp_rank: int | None = 0,
+        ep_rank: int = 0,
+        *,
+        tp_size: int | None = None,
+        ep_size: int = 1,
+        backend: str | None = None,
+        hf_metadata: list[HfWeightMeta] | None = None,
+        model_info: dict | None = None,
+        load_plan=None,
+    ):
         super().__init__(parameter_mapping)
         self.parameter_mapping = parameter_mapping
         self.tp_rank = tp_rank
+        self.tp_size = tp_size
         self.ep_rank = ep_rank
+        self.ep_size = ep_size
+        self.backend = select_vllm_weight_backend(backend)
+        self.hf_metadata = tuple(hf_metadata) if hf_metadata is not None else None
+        self._model_info_explicit = model_info is not None
+        if model_info is not None:
+            self.model_info = dict(model_info)
+        self.load_plan = load_plan
+        self.last_conversion: LoadPlanConversion | None = None
+
+    def _convert_with_get_dest(self, model) -> tuple[dict[str, torch.Tensor], dict[str, NIXLSharding]]:
+        if self.hf_metadata is None:
+            raise ValueError("The get_dest backend requires raw HuggingFace weight metadata.")
+        if self.load_plan is None:
+            raise ValueError("The get_dest backend requires a planned vLLM LoadPlan.")
+        if self.tp_size is None:
+            raise ValueError("The get_dest backend requires tp_size.")
+        metadata = self.hf_metadata
+        model_info = self.model_info
+        if not self._model_info_explicit:
+            model_info, _ = build_model_info(model.config)
+        conversion = build_conversion_from_load_plan(
+            model,
+            metadata,
+            model_info,
+            self.load_plan,
+            tp_rank=self.tp_rank or 0,
+            tp_size=self.tp_size,
+            ep_rank=self.ep_rank,
+            ep_size=self.ep_size,
+        )
+        self.last_conversion = conversion
+        return conversion.state_dict, conversion.sharding_dict
 
     def _build_fused_mappings(
         self,
@@ -162,7 +250,7 @@ class VllmConverter(BaseConverter):
                     sharding = converted.sharding
                     if sharding is None:
                         sharding = self.get_sharding_for_param(module, param_name, full_name)
-                    converted_name = converted.name
+                    converted_name = _normalize_legacy_canonical_name(converted.name, module)
                     converted_param = converted.param
                     if "visual.blocks" in converted_name and "qkv" in converted_name:
                         converted_param = reshape_visual_block_qkv(
@@ -196,9 +284,10 @@ class VllmConverter(BaseConverter):
                             shard_mesh=OrderedDict([(0, 1)]),
                             shard_indices=[(0,)],
                         )
-                    converted_param, sharding = self.maybe_reshape_qkv_to_3d(converted.name, converted.param, sharding)
-                    converted_state_dict[converted.name] = converted_param
-                    sharding_dict[converted.name] = sharding
+                    converted_name = _normalize_legacy_canonical_name(converted.name, module)
+                    converted_param, sharding = self.maybe_reshape_qkv_to_3d(converted_name, converted.param, sharding)
+                    converted_state_dict[converted_name] = converted_param
+                    sharding_dict[converted_name] = sharding
 
         return self.maybe_group_experts(converted_state_dict, sharding_dict)
 
@@ -210,6 +299,10 @@ class VllmConverter(BaseConverter):
         Returns:
             (converted_state_dict, sharding_dict)
         """
+        if self.backend == WEIGHT_BACKEND_GET_DEST:
+            return self._convert_with_get_dest(model)
+        if self.backend != WEIGHT_BACKEND_LEGACY:
+            raise ValueError(f"Unsupported vLLM weight backend {self.backend!r}.")
         if supports_weight_layout(model):
             return self._convert_with_weight_layout_plan(model)
         if self.parameter_mapping is not None:
@@ -249,6 +342,7 @@ class VllmConverter(BaseConverter):
                 new_params = self.convert_parameter(full_name, param, module, fused_mappings, model_info)
                 sharding = self.get_sharding_for_param(module, param_name, full_name)
                 for new_param_name, new_param in new_params.items():
+                    new_param_name = _normalize_legacy_canonical_name(new_param_name, module)
                     if "visual.blocks" in new_param_name and "qkv" in new_param_name:
                         sharding = make_visual_qkv_tp_sharding(
                             tp_size=get_module_parallel_size(module, "tp_size"),
@@ -270,6 +364,7 @@ class VllmConverter(BaseConverter):
                 new_params = self.convert_parameter(full_name, param, module, fused_mappings, model_info)
                 sharding = self.get_sharding_for_param(module, param_name, full_name)
                 for new_param_name, new_param in new_params.items():
+                    new_param_name = _normalize_legacy_canonical_name(new_param_name, module)
                     sharding = self.get_sharding_for_param(module, param_name, new_param_name)
                     new_param, sharding_for_param = self.maybe_reshape_qkv_to_3d(new_param_name, new_param, sharding)
                     converted_state_dict[new_param_name] = new_param
@@ -573,13 +668,51 @@ def convert_vllm_inplace(
     ep_rank: int = 0,
     *,
     parameter_mapping: ParameterMapping | None = None,
-) -> tuple[dict[str, torch.Tensor], dict[str, NIXLSharding]]:
+    backend: str | None = None,
+    tp_size: int | None = None,
+    ep_size: int = 1,
+    hf_metadata: list[HfWeightMeta] | None = None,
+    model_info: dict | None = None,
+    load_plan=None,
+    return_conversion: bool = False,
+):
     """
     Convert a vLLM model to unified HF-format state dict with NIXL sharding info.
 
-    For models implementing SupportsWeightLayout, no parameter_mapping is needed.
-    For custom models not yet supporting the interface, pass parameter_mapping as
-    a keyword argument.
+    The backend is selected before any legacy layout detection. The legacy
+    backend accepts parameter_mapping when the model has no weight layout plugin.
+    The get_dest backend requires raw HF metadata, a LoadPlan inside a Direct
+    Reload window, and the TP size.
+
+    Args:
+        model: vLLM model instance.
+        tp_rank (int): Tensor parallel rank.
+        ep_rank (int): Expert parallel rank.
+        parameter_mapping (ParameterMapping | None): Legacy mapping for fallback models.
+        backend (str | None): Explicit backend, or None to read the environment.
+        tp_size (int | None): Tensor parallel world size for the get_dest backend.
+        ep_size (int): Expert parallel world size for the get_dest backend.
+        hf_metadata (list[HfWeightMeta] | None): Raw ordered HF metadata.
+        model_info (dict | None): Config-derived shape normalization information.
+        load_plan: Planned vLLM LoadPlan from `plan_loads`.
+        return_conversion (bool): Also return the get_dest conversion object.
+
+    Returns:
+        A `(state_dict, sharding_dict)` tuple, or a three-tuple with the
+        conversion object when `return_conversion` is True.
     """
-    converter = VllmConverter(parameter_mapping=parameter_mapping, tp_rank=tp_rank, ep_rank=ep_rank)
-    return converter.convert_state_and_sharding_dict(model)
+    converter = VllmConverter(
+        parameter_mapping=parameter_mapping,
+        tp_rank=tp_rank,
+        ep_rank=ep_rank,
+        tp_size=tp_size,
+        ep_size=ep_size,
+        backend=backend,
+        hf_metadata=hf_metadata,
+        model_info=model_info,
+        load_plan=load_plan,
+    )
+    state_dict, sharding_dict = converter.convert_state_and_sharding_dict(model)
+    if return_conversion:
+        return state_dict, sharding_dict, converter.last_conversion
+    return state_dict, sharding_dict
