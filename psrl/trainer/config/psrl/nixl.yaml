@@ -4,6 +4,17 @@
 server_ip: ${psrl.ps_manager_ip}
 server_port: 23456
 
+# Wire format the trainer publishes for the rollout (separate from veRL QAT).
+weight_quantization:
+  # none | fp8
+  scheme: none
+  # Quantization tile on the last two dimensions (null selects the scheme default).
+  block: null
+
+# Quantize in the reader instead of the trainer (Megatron direct supply with scheme=fp8).
+# The trainer keeps live BF16 shards while rollouts quantize into FP8 weights and `_scale_inv`.
+reader_quantization: false
+
 # Pinned temp memory slots for non-contiguous transfers
 max_pinned_temp_memory_slots: 16
 
@@ -34,6 +45,8 @@ publish_copy_budget_mb: null
 # Resolved by config validation under direct supply when train and rollout dtypes differ
 publish_train_dtype: null
 publish_rollout_dtype: null
+# Resolved by config validation: serialized QuantizationPlan rebuilt by trainer and rollout
+publish_quantization: null
 
 # CUDA registration granularity: auto (allocator segments unless expandable) or off (per allocation)
 segment_registration: auto

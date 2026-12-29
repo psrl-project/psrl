@@ -27,6 +27,7 @@ from psrl.trainer.distillation.data import align_teacher_targets
 from psrl.utils.common.patch_utils import apply_tms_patch
 from psrl.utils.converter import create_parameter_mapping
 from psrl.utils.converter.param_sync import ParamSyncPlan
+from psrl.utils.nixl.block_fp8 import QuantizationPlan
 from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
 from psrl.workers.config import DistillationConfig
 
@@ -249,6 +250,12 @@ class PSRL_EngineTrainWorker(ActorRolloutRefWorker, PSRL_BaseTrainWorker):
             self.nixl_storage_client.set_publish_cast(
                 PrecisionType.to_dtype(nixl_config.publish_train_dtype),
                 PrecisionType.to_dtype(nixl_config.publish_rollout_dtype),
+            )
+        quantization = QuantizationPlan.from_config(nixl_config.get("publish_quantization"))
+        if quantization.is_quantized:
+            self.nixl_storage_client.set_publish_quantization(
+                quantization,
+                reader_quantization=bool(nixl_config.get("reader_quantization", False)),
             )
         self.nixl_storage_client.register_local_tensors(
             self.unified_state_dict, unified_sharding_dict, meta_only=meta_only

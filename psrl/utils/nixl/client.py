@@ -1,5 +1,6 @@
 import bisect
 import logging
+import math
 import os
 import pickle
 import time
@@ -17,6 +18,7 @@ from omegaconf import DictConfig
 from psrl.utils.common.nixl_metadata import ClientInfoUpdates
 from psrl.utils.common.patch_utils import apply_tms_patch
 from psrl.utils.logger import DualOutputHandler, get_worker_info, log_tensor
+from psrl.utils.nixl.block_fp8 import SCALE_SUFFIX, QuantizationPlan, quantizer_for_plan
 from psrl.utils.nixl.comm_plan import NIXLCommPlan
 from psrl.utils.nixl.device_ipc import RegionMapper, device_uuid, export_region, local_device
 from psrl.utils.nixl.fingerprint import fingerprint_tensor_mapping, tensor_mapping_signature
@@ -80,6 +82,38 @@ def _expandable_segments_enabled() -> bool:
             if part.strip().replace(" ", "") == "expandable_segments:True":
                 return True
     return False
+
+
+class _QuantizedCell:
+    """One cell of a per-tensor-scaled FP8 parameter: its FP8 bytes and its scale getter."""
+
+    def __init__(self, data: torch.Tensor, scale_inv, dtype: torch.dtype):
+        self.data, self.scale_inv, self.dtype = data, scale_inv, dtype
+
+    def __getattr__(self, name):
+        return getattr(self.data, name)
+
+    def dequantize(self) -> torch.Tensor:
+        return (self.data.float() * self.scale_inv()).to(self.dtype)
+
+
+def _local_shards_named(key: str, tensor, sharding) -> list:
+    """Call `local_shards_of`, wrapping TE FP8 parameters and adding key context on error."""
+    try:
+        fp8_scale = getattr(tensor, "psrl_fp8_scale", None)
+        if fp8_scale is not None:
+            scale_inv, dtype = fp8_scale
+            return [_QuantizedCell(cell, scale_inv, dtype) for cell in local_shards_of(tensor, sharding)]
+        if isinstance(tensor, GroupedShards) and any(
+            getattr(t, "psrl_fp8_scale", None) is not None for t in tensor.shards
+        ):
+            raise ValueError("Grouped FP8 parameter experts are not supported yet.")
+        return local_shards_of(tensor, sharding)
+    except ValueError as e:
+        hint = ""
+        if key.endswith(SCALE_SUFFIX):
+            hint = " A block FP8 scale shards like its weight, so each rank must hold whole 128 x 128 tiles."
+        raise ValueError(f"{key}: {e}{hint}") from e
 
 
 def make_xfer_tag(
@@ -213,6 +247,14 @@ class NIXLStorageClient:
         self._registered_descs: dict[bytes, Any] = {}
         # Source side contiguous copies as `(key, local_pos) -> (view, copy)`, refreshed at every publish.
         self._publish_copies: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        # Quantizer for published weights and the keys that carry auxiliary tensors.
+        self._quantizer = None
+        # True on a rollout that quantizes BF16 read bytes into its own FP8 parameters.
+        # On the trainer side, keeps live BF16 shards with no FP8 publish copy while deriving scale metadata.
+        self._reader_quantization = False
+        self._quantized_pairs: dict[str, tuple[object, NIXLSharding, object, tuple[int, int]]] = {}
+        # Keys computed locally (such as a quantization unit's scale), omitted from server planning.
+        self._local_only_shardings: dict[str, NIXLSharding] = {}
         self.publish_copy_bytes = 0
         # Train dtype to rollout dtype. Shards of a cast dtype are published as copies in the rollout dtype.
         self._publish_casts: dict[torch.dtype, torch.dtype] = {}
@@ -337,6 +379,99 @@ class NIXLStorageClient:
         assert self.client_type is NIXLClientType.PUSH_SIDE, "Only a train client publishes casts."
         if train_dtype != rollout_dtype:
             self._publish_casts[train_dtype] = rollout_dtype
+
+    def set_publish_quantization(self, plan: QuantizationPlan, *, reader_quantization: bool = False) -> None:
+        """
+        Publish weights in the plan's wire format. Call before registration.
+
+        The scale keys come from the unified sharding, so the rollout's own parameters
+        decide which weights are quantized. With `reader_quantization=True`, the trainer
+        supplies live BF16 bytes in place with no weight publish copy and the rollout
+        quantizes the reads into its own FP8 parameters and scales.
+        """
+        assert self.client_type is NIXLClientType.PUSH_SIDE, "Only a train client publishes quantized weights."
+        self._reader_quantization = bool(reader_quantization)
+        self._quantizer = quantizer_for_plan(plan)
+
+    def set_reader_quantization(self, plan: QuantizationPlan) -> None:
+        """Quantize BF16 source shards into this rollout's FP8 parameters.
+
+        Call before registration. The rollout's local state already carries the FP8
+        weights and `_scale_inv`. The pull engine derives each scale from the same
+        BF16 tile as its weight.
+        """
+        assert self.client_type is NIXLClientType.PULL_SIDE, "Only a rollout client quantizes on land."
+        self._reader_quantization = True
+        self._quantizer = quantizer_for_plan(plan)
+
+    def _derive_aux_parameters(self, state_dict: dict, sharding_dict: dict) -> dict:
+        """Add a local auxiliary tensor for each scale key the server assigned to this client."""
+        self._quantized_pairs = {}
+        if self._quantizer is None:
+            return state_dict
+        block = self._quantizer.plan.block
+        assert block is not None, "A quantized plan has a block."
+        derived = dict(state_dict)
+
+        # Pool auxiliary tensors into one allocation per device to keep registration region count low.
+        specs = []
+        elements_per_device: dict[torch.device, int] = defaultdict(int)
+        for scale_key, sharding in sharding_dict.items():
+            base = self._quantizer.base_of_scale_key(scale_key)
+            if base is None or scale_key in state_dict or base not in state_dict or sharding.is_empty:
+                continue
+            entry = state_dict[base]
+            tensors = entry.shards if isinstance(entry, GroupedShards) else (entry,)
+            scale_tile = tuple(getattr(sharding, "scale_tile", None) or block)
+            assert all(b % s == 0 for b, s in zip(block, scale_tile)), (
+                f"{scale_key}: the rollout's scale tile {scale_tile} does not divide the quantization tile {block}."
+            )
+            for t in tensors:
+                self._quantizer.validate_weight_shard(base, t)
+            shapes = [self._quantizer.scale_shape(t, scale_tile) for t in tensors]
+            specs.append((scale_key, base, sharding, entry, tensors, scale_tile, shapes))
+            for t, shape in zip(tensors, shapes):
+                elements_per_device[t.device] += math.prod(shape)
+
+        pools = {
+            device: torch.empty(elements, dtype=self._quantizer.scale_dtype, device=device)
+            for device, elements in elements_per_device.items()
+        }
+        offsets: dict[torch.device, int] = defaultdict(int)
+
+        for scale_key, base, sharding, entry, tensors, scale_tile, shapes in specs:
+            scales = []
+            for t, shape in zip(tensors, shapes):
+                pool, offset = pools[t.device], offsets[t.device]
+                elements = math.prod(shape)
+                scales.append(pool[offset : offset + elements].view(shape))
+                offsets[t.device] = offset + elements
+            scales = tuple(scales)
+            self._assert_whole_tiles(scale_key, scales, sharding, isinstance(entry, GroupedShards))
+            scale_entry = (
+                GroupedShards(scales, entry.shard_indices, entry.shard_mesh)
+                if isinstance(entry, GroupedShards)
+                else scales[0]
+            )
+            derived[scale_key] = scale_entry
+            self._quantized_pairs[base] = (entry, sharding_dict[base], scale_entry, scale_tile)
+        return derived
+
+    @staticmethod
+    def _assert_whole_tiles(scale_key: str, scales, sharding: NIXLSharding, grouped: bool) -> None:
+        """Every cell of the unified mesh must hold whole quantization tiles."""
+        local = sharding._local_shard_mesh
+        for scale in scales:
+            for dim, count in sharding.shard_mesh.items():
+                position = dim - 1 if grouped else dim
+                if position < 0:
+                    continue
+                cells_here = local.get(dim, 1)
+                assert scale.shape[position] % cells_here == 0, (
+                    f"{scale_key}: a cell along dim {dim} holds a fraction of a quantization tile "
+                    f"({scale.shape[position]} tiles over {cells_here} cells of a {count} way cut). "
+                    "Some side cuts this weight finer than its scale tile."
+                )
 
     def region_mapper(self) -> RegionMapper:
         """Return regions imported from sources this process can reach without a NIC."""
@@ -840,6 +975,8 @@ class NIXLStorageClient:
             # round robin across its bounded contiguous slot pool.
             if sharding_dict is None:
                 sharding_dict = {}
+            if self._local_only_shardings:
+                sharding_dict = {**sharding_dict, **self._local_only_shardings}
             _uncontiguous_tensor_mapping: dict[
                 tuple[Any, Any], list[tuple[str, tuple[int, ...], torch.Tensor]]
             ] = {}  # (shape, dtype) -> [key, shard_idx, uncontiguous_tensor]
@@ -927,6 +1064,8 @@ class NIXLStorageClient:
             tensor_infos = {}
             # Train shards change only at publish, so copies refreshed there stay exact. Others are read in place.
             is_upstream_source = self.client_type is NIXLClientType.PUSH_SIDE
+            if is_upstream_source and not meta_only:
+                state_dict = self._derive_aux_parameters(state_dict, sharding_dict)
             publish_requests: list[tuple[str, int, torch.Tensor, torch.dtype]] = []
             self._publish_copies = {}
             self.publish_copy_bytes = 0
@@ -952,7 +1091,7 @@ class NIXLStorageClient:
 
                 # A grouped MoE key has no single tensor to slice because its experts
                 # live in separate storages and arrive pre-split.
-                local_sharded_tensors = local_shards_of(tensor, sharding)
+                local_sharded_tensors = _local_shards_named(key, tensor, sharding)
 
                 for local_pos, tbd_local_sharded_tensor in enumerate(local_sharded_tensors):
                     # Store the original tensor mapping
@@ -979,7 +1118,14 @@ class NIXLStorageClient:
                             f"CUDA_VISIBLE_DEVICES is {os.environ.get('CUDA_VISIBLE_DEVICES', 'None')}"
                         )
                     self._original_tensor_mapping[(key, shard_indices[local_pos])] = local_sharded_tensor
+                    # A TE FP8 parameter has no address of its own, so its FP8 bytes carry its
+                    # geometry while readers read its publish copy in the nominal dtype.
+                    quantized_source = (
+                        local_sharded_tensor if isinstance(local_sharded_tensor, _QuantizedCell) else None
+                    )
                     nominal_dtype = local_sharded_tensor.dtype
+                    if quantized_source is not None:
+                        local_sharded_tensor = quantized_source.data
 
                     # Create meta info for shards
                     is_contiguous = local_sharded_tensor.is_contiguous()
@@ -993,7 +1139,15 @@ class NIXLStorageClient:
                     if stage_despite_strided:
                         strided_layout = None
                     # Intern identical shard metadata so pickle can share one object.
-                    publish_dtype = self._publish_casts.get(nominal_dtype, nominal_dtype)
+                    if key in self._quantized_pairs:
+                        # Reader-side quantization keeps live BF16 bytes readable with no FP8 publish copy.
+                        publish_dtype = nominal_dtype if self._reader_quantization else self._quantizer.weight_dtype
+                    elif (
+                        self._quantizer is not None and self._quantizer.base_of_scale_key(key) in self._quantized_pairs
+                    ):
+                        publish_dtype = nominal_dtype
+                    else:
+                        publish_dtype = self._publish_casts.get(nominal_dtype, nominal_dtype)
                     meta_info = self._intern_shard_meta(
                         NIXLShardMetaInfo(
                             dtype=publish_dtype,
@@ -1017,9 +1171,24 @@ class NIXLStorageClient:
                             run_count(tuple(local_sharded_tensor.shape), local_sharded_tensor.stride())
                             > STRIDED_ROW_BUDGET
                         )
-                        if is_upstream_source and (fragmented or publish_dtype != nominal_dtype):
+                        is_scale = (
+                            self._quantizer is not None
+                            and self._quantizer.base_of_scale_key(key) in self._quantized_pairs
+                        )
+                        needs_copy = quantized_source is not None or (
+                            not self._reader_quantization
+                            and (fragmented or is_scale or publish_dtype != nominal_dtype)
+                        )
+                        if is_upstream_source and needs_copy:
                             # Readers get a contiguous copy in their dtype, so any cut of it is one descriptor.
-                            publish_requests.append((key, local_pos, local_sharded_tensor, publish_dtype))
+                            publish_requests.append(
+                                (
+                                    key,
+                                    local_pos,
+                                    quantized_source if quantized_source is not None else local_sharded_tensor,
+                                    publish_dtype,
+                                )
+                            )
                             # Filled by `_allocate_publish_copies`, or by `_within_copy_budget` past the budget.
                             read_addrs.append(None)
                             read_strides.append(contiguous_strides(tuple(local_sharded_tensor.shape)))
@@ -1288,12 +1457,20 @@ class NIXLStorageClient:
         """
         if self._publish_copy_budget is None:
             return requests
-        casts = [r for r in requests if r[3] != r[2].dtype]
+        mandatory = [
+            r
+            for r in requests
+            if r[3] != r[2].dtype or isinstance(r[2], _QuantizedCell) or r[0] in self._quantized_pairs
+        ]
         fragmented = sorted(
-            (r for r in requests if r[3] == r[2].dtype),
+            (
+                r
+                for r in requests
+                if r[3] == r[2].dtype and not isinstance(r[2], _QuantizedCell) and r[0] not in self._quantized_pairs
+            ),
             key=lambda r: -run_count(tuple(r[2].shape), r[2].stride()) / max(r[2].numel(), 1),
         )
-        kept, spent = list(casts), 0
+        kept, spent = list(mandatory), 0
         for request in fragmented:
             nbytes = request[2].numel() * request[2].element_size()
             if spent + nbytes > self._publish_copy_budget:
@@ -1348,10 +1525,69 @@ class NIXLStorageClient:
         """Copy the live shards into their publish copies. Must run while no reader is in flight."""
         if not self._publish_copies:
             return
-        views, copies = zip(*self._publish_copies.values())
-        torch._foreach_copy_(list(copies), list(views))
+        # Quantize first, since scale tensors written here may themselves have plain copies.
+        if not self._reader_quantization:
+            for key, (entry, sharding, scale_entry, scale_tile) in self._quantized_pairs.items():
+                self._quantize_into_copies(key, entry, sharding, scale_entry, scale_tile)
+        plain = [
+            pair
+            for (key, _), pair in self._publish_copies.items()
+            if self._reader_quantization or key not in self._quantized_pairs
+        ]
+        quantized = [(view, copy) for view, copy in plain if isinstance(view, _QuantizedCell)]
+        plain = [(view, copy) for view, copy in plain if not isinstance(view, _QuantizedCell)]
+        if plain:
+            views, copies = zip(*plain)
+            torch._foreach_copy_(list(copies), list(views))
+        for view, copy in quantized:
+            copy.copy_(view.dequantize())
         if self.device.type == "cuda":
             torch.cuda.current_stream(self.device).synchronize()
+
+    def _quantize_into_copies(self, key: str, entry, sharding: NIXLSharding, scale_entry, scale_tile) -> None:
+        """
+        Quantize one key a stored tensor at a time, writing its scales and the FP8 copies of its cells.
+
+        Quantization runs on the publish tile. A rollout whose scale grid is finer gets each scale
+        repeated over the finer cells it covers, matching vLLM's checkpoint loader.
+        """
+        block = self._quantizer.plan.block
+        assert block is not None, f"{key}: quantized publish plan must specify a block size."
+        repeat = tuple(b // s for b, s in zip(block, scale_tile))
+        grouped = isinstance(entry, GroupedShards)
+        tensors = entry.shards if grouped else (entry,)
+        scales = scale_entry.shards if grouped else (scale_entry,)
+        plain = tuple(
+            (t.float() * fp8_scale[0]()).to(fp8_scale[1])
+            if (fp8_scale := getattr(t, "psrl_fp8_scale", None)) is not None
+            else t
+            for t in tensors
+        )
+        fused = self._quantizer.can_quantize_in_place(plain[0])
+        if repeat == (1, 1) and fused:
+            # Cells hold whole tiles (`_assert_whole_tiles`), so quantizing cell by cell gives the
+            # same bytes and scales as quantizing the stored tensor, with no temporaries.
+            source = GroupedShards(plain, entry.shard_indices, entry.shard_mesh) if grouped else plain[0]
+            cells = local_shards_of(source, sharding)
+            scale_cells = local_shards_of(scale_entry, sharding)
+            for local_pos, (cell, scale_cell) in enumerate(zip(cells, scale_cells)):
+                self._quantizer.quantize_into(
+                    cell,
+                    self._publish_copies[(key, local_pos)][1],
+                    scale_cell,
+                )
+            return
+        # A refined scale grid may cut a quantization tile across cells, so quantize each stored
+        # tensor whole and then slice into publish copies.
+        quantized = []
+        for tensor, scale in zip(plain, scales):
+            q, s = self._quantizer.quantize(tensor)
+            s = self._quantizer.refine_scale(s, repeat)
+            scale.copy_(s)
+            quantized.append(q)
+        q_entry = GroupedShards(tuple(quantized), entry.shard_indices, entry.shard_mesh) if grouped else quantized[0]
+        for local_pos, cell in enumerate(local_shards_of(q_entry, sharding)):
+            self._publish_copies[(key, local_pos)][1].copy_(cell)
 
     def deregister_local_tensors(self) -> None:
         """Release local memory registrations idempotently.
@@ -1369,9 +1605,10 @@ class NIXLStorageClient:
         self._rdma_registered = False
         # Deregister all registered regions.
         self._deregister_all_descs()
-        # Publish copies are GPU tensors this client owns, rebuilt by the next registration.
+        # Publish copies and derived scales are GPU tensors this client owns, rebuilt on registration.
         self._publish_copies = {}
         self.publish_copy_bytes = 0
+        self._quantized_pairs = {}
         if not self.enable_tms_for_temp_buffers:
             self.release_temp_memory()
 
@@ -1424,11 +1661,14 @@ class NIXLStorageClient:
                     meta.version = version
 
     def send_local_sharding(self, sharding_dict: dict[str, NIXLSharding]):
-        """
-        Send local sharding to the server.
-        """
+        """Send local sharding to the server, keeping `local_only` keys out of the transfer plan."""
         assert self._is_connected, "Not connected to server"
-        self.agent.send_notif(self.server_name, encode(NotifKind.SHARDING, {self.client_name: sharding_dict}))
+        local_only = {
+            key: sharding for key, sharding in sharding_dict.items() if getattr(sharding, "local_only", False)
+        }
+        self._local_only_shardings.update(local_only)
+        announced = {key: sharding for key, sharding in sharding_dict.items() if key not in local_only}
+        self.agent.send_notif(self.server_name, encode(NotifKind.SHARDING, {self.client_name: announced}))
 
     def send_local_info(self):
         """

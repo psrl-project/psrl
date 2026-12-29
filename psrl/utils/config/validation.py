@@ -17,6 +17,7 @@ from psrl.utils.agent.thinking import (
 )
 from psrl.utils.common.chat_template import resolve_chat_template_value
 from psrl.utils.config.deployment_mode import resolve_deployment_mode, validate_trainer_sleep_optimizer_offload
+from psrl.utils.nixl.block_fp8 import resolve_quantization_plan
 from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
 from psrl.utils.sampler_distribution import SamplerCapture
 
@@ -44,19 +45,58 @@ def validate_direct_supply_constraints(config: DictConfig) -> None:
 
 
 def resolve_direct_supply_config(config: DictConfig) -> None:
-    """Record publish dtypes and resolve the write gate for `nixl_direct`."""
-    if config.psrl.ps_mode != "nixl_direct":
-        return
+    """Record publish dtypes, resolve transport quantization, and resolve the write gate for `nixl_direct`."""
     nixl = config.psrl.nixl
+    if config.psrl.ps_mode != "nixl_direct":
+        if uses_nixl(config.psrl.ps_mode):
+            quantization = resolve_quantization_plan(nixl.get("weight_quantization"))
+            assert not quantization.is_quantized, (
+                "psrl.nixl.weight_quantization is a direct-supply format. The PS data plane "
+                "stores one wire format that every rollout role loads, so it currently supports "
+                "scheme=none only."
+            )
+            if bool(nixl.get("reader_quantization", False)):
+                raise ValueError(
+                    "psrl.nixl.reader_quantization=true requires direct supply "
+                    f"(ps_mode=nixl_direct), got ps_mode={config.psrl.ps_mode!r}."
+                )
+        return
+    for name in ("gen_actor_rollout_ref", "train_actor_rollout_ref"):
+        section = config.get(name)
+        rollout = section.get("rollout") if section is not None else None
+        quant = (rollout.get("quantization") or {}) if rollout is not None else {}
+        if quant.get("linear") or quant.get("moe") or quant.get("config_file"):
+            raise ValueError(
+                f"{name}.rollout.quantization is the trainer-side QAT path. Direct supply "
+                "publishes its own blocks, so set psrl.nixl.weight_quantization.scheme=fp8 "
+                "for an FP8 rollout instead."
+            )
+    quantization = resolve_quantization_plan(nixl.get("weight_quantization"))
+    reader_quantization = bool(nixl.get("reader_quantization", False))
+    if reader_quantization:
+        if quantization.scheme != "fp8":
+            raise ValueError("psrl.nixl.reader_quantization=true requires psrl.nixl.weight_quantization.scheme=fp8.")
+        if str(config.train_actor_rollout_ref.actor.strategy) != "megatron":
+            raise ValueError(
+                "psrl.nixl.reader_quantization=true is implemented for Megatron only, "
+                f"got actor.strategy={config.train_actor_rollout_ref.actor.strategy!r}."
+            )
     with open_dict(nixl):
         nixl.publish_train_dtype = resolve_train_model_dtype(config)
         nixl.publish_rollout_dtype = str(config.gen_actor_rollout_ref.rollout.dtype)
+        nixl.publish_quantization = quantization.to_config()
+        nixl.reader_quantization = reader_quantization
         decided = nixl.get("await_write_gate", "auto")
         if not isinstance(decided, bool):
             aliases = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}
             train_dtype = aliases.get(nixl.publish_train_dtype, nixl.publish_train_dtype)
             rollout_dtype = aliases.get(nixl.publish_rollout_dtype, nixl.publish_rollout_dtype)
-            nixl.await_write_gate = train_dtype == rollout_dtype
+            matched = train_dtype == rollout_dtype
+            # Reader-side quantization reads the trainer's live BF16 bytes, so it needs the
+            # same write gate as matched precision. Publisher-side FP8 reads a separate copy.
+            nixl.await_write_gate = bool(
+                (matched and not quantization.is_quantized) or (reader_quantization and quantization.is_quantized)
+            )
 
 
 def resolve_fine_grain_chunk_size(config, dp_size: int) -> tuple[str, int]:

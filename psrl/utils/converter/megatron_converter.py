@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from collections.abc import Callable
 
 import torch
 from megatron.bridge import AutoBridge
@@ -41,6 +42,25 @@ from psrl.utils.converter.param_sync import (
 )
 from psrl.utils.converter.utils.parallel_states import ParallelStates
 from psrl.utils.nixl.nixl_spec import NIXLSharding
+
+
+def _fp8_bytes_of(param) -> tuple[torch.Tensor, tuple[Callable[[], torch.Tensor], torch.dtype] | None]:
+    """Return a TransformerEngine FP8 parameter as its FP8 byte tensor and scale getter.
+
+    TE's wrapper has no raw address, and its own views do not keep shape and bytes in step, so
+    conversion slices the raw bytes viewed as a torch FP8 tensor and tags each view with
+    `psrl_fp8_scale = (scale_inv getter, nominal dtype)`. Any other parameter passes through.
+    """
+    try:
+        from transformer_engine.pytorch.tensor import QuantizedTensor
+    except ImportError:
+        return param, None
+    if not isinstance(param, QuantizedTensor):
+        return param, None
+    import transformer_engine_torch as tex
+
+    fp8 = {tex.DType.kFloat8E4M3: torch.float8_e4m3fn, tex.DType.kFloat8E5M2: torch.float8_e5m2}[param._fp8_dtype]
+    return param._data.view(fp8), (lambda: param._scale_inv, param.dtype)
 
 
 class MegatronConverter(BaseConverter):
@@ -129,7 +149,8 @@ class MegatronConverter(BaseConverter):
                 for name in extra_keys:
                     yield vpp_rank, name, model.state_dict()[name]
 
-        for vpp_rank, name, param in get_model_chunk_generator():
+        for vpp_rank, name, source in get_model_chunk_generator():
+            param, fp8_scale = _fp8_bytes_of(source)
             task = task_by_local_name.get((vpp_rank, name))
             if task is None:
                 if name.endswith("output_layer.weight"):
@@ -146,6 +167,8 @@ class MegatronConverter(BaseConverter):
                         "of translating it in PSRL."
                     )
 
+                if fp8_scale is not None:
+                    param.psrl_fp8_scale = fp8_scale
                 converted_state_dict[name] = param
                 sharding_dict[name] = NIXLSharding(
                     shard_mesh=OrderedDict([(0, 1)]),
@@ -154,7 +177,7 @@ class MegatronConverter(BaseConverter):
                 continue
             global_name = task.global_param_name
             new_params = self.convert_parameter(global_name, param, task.mapping)
-            sharding = self.get_sharding_for_param(global_name, param)
+            sharding = self.get_sharding_for_param(global_name, source)
             for new_param_name, new_param in new_params.items():
                 # Each output needs a distinct descriptor because server side refactoring
                 # mutates sharding objects in place.
@@ -163,6 +186,8 @@ class MegatronConverter(BaseConverter):
                     shard_indices=list(sharding.shard_indices),
                 )
                 new_param, sharding_for_param = self.maybe_reshape_qkv_to_3d(new_param_name, new_param, param_sharding)
+                if fp8_scale is not None:
+                    new_param.psrl_fp8_scale = fp8_scale
                 converted_state_dict[new_param_name] = new_param
                 sharding_dict[new_param_name] = sharding_for_param
 
