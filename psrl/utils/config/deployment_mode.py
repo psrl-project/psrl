@@ -49,6 +49,36 @@ def expand_ngpus_per_node(ngpus_per_node, nnodes, field_name: str = "ngpus_per_n
     return spec
 
 
+def colocate_bundle_fractions(psrl_config) -> tuple[float, float, float]:
+    """Return Ray GPU scheduling shares per bundle for `(train, rollout, validate)`.
+
+    Fractions are Ray scheduling shares rather than memory splits. `(0.9, 1.0, 0.1)` is
+    validate-only colocation where rollout uses dedicated GPUs. With
+    `colocate_rollout_and_train=True`, all three roles share one set of GPUs and the default
+    shares `(0.6, 0.3, 0.09)` ensure at most one worker of each role lands on any card.
+
+    Raises:
+        ValueError: If `colocate_rollout_and_train` is requested without
+            `colocate_validate_and_train`, or if the three shares sum to more than 1.0.
+    """
+    colocate_validate = bool(psrl_config.get("colocate_validate_and_train", False))
+    if bool(psrl_config.get("colocate_rollout_and_train", False)):
+        if not colocate_validate:
+            raise ValueError("colocate_rollout_and_train requires colocate_validate_and_train.")
+        train = float(psrl_config.get("colocate_train_fraction", 0.6))
+        rollout = float(psrl_config.get("colocate_rollout_fraction", 0.3))
+        validate = float(psrl_config.get("colocate_validate_fraction", 0.09))
+        total = train + rollout + validate
+        if total > 1.0 + 1e-9:
+            raise ValueError(
+                "colocate bundle fractions must sum to at most 1 GPU per card, got "
+                f"train={train} + rollout={rollout} + validate={validate} = {total}."
+            )
+        return train, rollout, validate
+    train = 0.9 if colocate_validate else 1.0
+    return train, 1.0, (1.0 - train if colocate_validate else 0.0)
+
+
 def resolve_deployment_mode(config) -> str:
     """Resolve `psrl.deployment.mode` into concrete `elastic` flags.
 

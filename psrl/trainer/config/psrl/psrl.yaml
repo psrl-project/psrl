@@ -53,5 +53,16 @@ retry_ratio: 1.0
 # Whether to colocate validate and training workers
 colocate_validate_and_train: True
 
+# Colocate generation workers on the trainer's GPUs (spatial sharing).
+# Fractions are Ray scheduling shares so at most one worker per role lands on a GPU.
+colocate_rollout_and_train: False
+colocate_train_fraction: 0.6
+colocate_rollout_fraction: 0.3
+colocate_validate_fraction: 0.09
+
+# Colocate stage-boundary offload controls (optimizer state preserved on pinned host buffers).
+colocate_offload:
+  optimizer: True
+
 # Whether to dispatch requests to both rollout and validate instances
 fuse_rollout_with_validate: False

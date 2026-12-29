@@ -164,6 +164,78 @@ class ReplicaLifecycle:
             self._raise_failures("Wake", results)
         return True
 
+    async def wake_weights(self, model: ModelState, instance_ids: list) -> bool:
+        """Allocate and register only weight storage so a direct-supply pull can land before trainer offload."""
+        replica_ids = sorted({iid[0] for iid in model.expand_instances(instance_ids)})
+        async with await model.reserve(replica_ids):
+            await self.gateway.pause_replicas(model, replica_ids)
+            recovery_ids = {rid for rid in replica_ids if model.replicas[rid].status is InstanceStatus.UNKNOWN}
+            for rid in replica_ids:
+                model.replicas[rid].status = InstanceStatus.UNKNOWN
+
+            async def wake_one(rid):
+                replica = model.replicas[rid]
+                if rid in recovery_ids:
+                    release = (
+                        replica.server.nixl_sleep if model.dynamic_weights and self.use_nixl else replica.server.sleep
+                    )
+                    await release.remote(level=2, force=True)
+                method = (
+                    replica.server.nixl_wake_up if model.dynamic_weights and self.use_nixl else replica.server.wake_up
+                )
+                await method.remote(["weights"])
+
+            results = await asyncio.gather(*(wake_one(rid) for rid in replica_ids), return_exceptions=True)
+            self._raise_failures("WakeWeights", results)
+        return True
+
+    async def pull_weights(self, model: ModelState, instance_ids: list) -> bool:
+        """Pull current model weights into replicas whose weight buffers are resident."""
+        self.require_dynamic(model)
+        replica_ids = sorted({iid[0] for iid in model.expand_instances(instance_ids)})
+        async with await model.reserve(replica_ids):
+            resident = await asyncio.gather(
+                *(model.replicas[rid].server.weights_resident.remote() for rid in replica_ids)
+            )
+            missing = [rid for rid, ok in zip(replica_ids, resident, strict=True) if not ok]
+            if missing:
+                raise RuntimeError(f"Cannot pull weights before weight storage is woken: {missing!r}.")
+
+            async def pull_one(rid):
+                replica = model.replicas[rid]
+                if self.ps_mode == "nixl_direct":
+                    epoch, participants = model.next_sync_scope([rid])
+                    version = await replica.server.pull_model_for_sync.remote(model.ps_version, epoch, participants)
+                else:
+                    version = await replica.server.pull_model_for_sync.remote(model.ps_version)
+                instances = [iid for iid in model.versions if iid[0] == rid]
+                await self.gateway.publish_versions(model, build_weight_version_updates(instances, version))
+                for iid in instances:
+                    model.set_version(iid, version)
+                    model.target_versions[iid] = version
+
+            results = await asyncio.gather(*(pull_one(rid) for rid in replica_ids), return_exceptions=True)
+            self._raise_failures("PullWeights", results)
+        return True
+
+    async def wake_kv_and_resume(self, model: ModelState, instance_ids: list) -> bool:
+        """Allocate KV cache after trainer offload and resume gateway routing for `instance_ids`."""
+        replica_ids = sorted({iid[0] for iid in model.expand_instances(instance_ids)})
+        async with await model.reserve(replica_ids):
+            results = await asyncio.gather(
+                *(model.replicas[rid].server.wake_up.remote(["kv_cache"]) for rid in replica_ids),
+                return_exceptions=True,
+            )
+            failed = {
+                rid for rid, result in zip(replica_ids, results, strict=True) if isinstance(result, BaseException)
+            }
+            ready = [rid for rid in replica_ids if rid not in failed]
+            await self.gateway.eligibility(model, ready, True)
+            for rid in ready:
+                model.replicas[rid].status = InstanceStatus.AWAKEN
+            self._raise_failures("WakeKvAndResume", results)
+        return True
+
     @staticmethod
     def _raise_failures(operation: str, results: list) -> None:
         failures = [result for result in results if isinstance(result, BaseException)]

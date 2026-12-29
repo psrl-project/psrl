@@ -97,6 +97,9 @@ class GlobalCoordinator:
             "synchronize_command": model.commands.synchronize_command,
             "sleep": partial(self._sleep_tag, model),
             "wake_up": partial(self._wake_tag, model),
+            "wake_weights": partial(self._wake_weights_tag, model),
+            "pull_weights": partial(self._pull_weights_tag, model),
+            "wake_kv_and_resume": partial(self._wake_kv_and_resume_tag, model),
             "start_busy_loop": partial(self._start_model, model),
             "get_instance_engine_status_snapshot": lambda: {
                 iid: stats.snapshot for iid, stats in model.engine_status.items()
@@ -147,6 +150,15 @@ class GlobalCoordinator:
 
     async def _wake_tag(self, model: ModelState, tag: str = "all") -> bool:
         return await self.lifecycle.wake(model, model.instances(tag))
+
+    async def _wake_weights_tag(self, model: ModelState, tag: str = "all") -> bool:
+        return await self.lifecycle.wake_weights(model, model.instances(tag))
+
+    async def _pull_weights_tag(self, model: ModelState, tag: str = "all") -> bool:
+        return await self.lifecycle.pull_weights(model, model.instances(tag))
+
+    async def _wake_kv_and_resume_tag(self, model: ModelState, tag: str = "all") -> bool:
+        return await self.lifecycle.wake_kv_and_resume(model, model.instances(tag))
 
     @staticmethod
     def _init_version(model: ModelState, version: int) -> None:
