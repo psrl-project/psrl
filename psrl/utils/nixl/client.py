@@ -18,6 +18,7 @@ from omegaconf import DictConfig
 from psrl.utils.common.nixl_metadata import ClientInfoUpdates
 from psrl.utils.common.patch_utils import apply_tms_patch
 from psrl.utils.logger import DualOutputHandler, get_worker_info, log_tensor
+from psrl.utils.nixl.block_fp8 import SCALE_SUFFIX, QuantizationPlan, quantizer_for_plan
 from psrl.utils.nixl.comm_plan import NIXLCommPlan
 from psrl.utils.nixl.device_ipc import RegionMapper, device_uuid, export_region, local_device
 from psrl.utils.nixl.fingerprint import fingerprint_tensor_mapping, tensor_mapping_signature
@@ -54,7 +55,6 @@ from psrl.utils.nixl.registration_policy import (
     needs_rdma_registration,
     sources_by_reader,
 )
-from psrl.utils.quantization import QuantizationPlan, quantizer_for_plan
 
 if TYPE_CHECKING:
     from torch_memory_saver import torch_memory_saver
@@ -84,15 +84,6 @@ def _expandable_segments_enabled() -> bool:
     return False
 
 
-def _is_quantized(tensor) -> bool:
-    """Whether `tensor` holds the FP8 bytes of a per-tensor-scaled FP8 parameter (Megatron `fp8_param`).
-
-    The Megatron converter emits such a parameter as its raw FP8 bytes carrying
-    `psrl_fp8_scale = (scale_inv getter, nominal dtype)`. Readers get a publish copy rather than the raw bytes.
-    """
-    return getattr(tensor, "psrl_fp8_scale", None) is not None
-
-
 class _QuantizedCell:
     """One cell of a per-tensor-scaled FP8 parameter: its FP8 bytes and its scale getter."""
 
@@ -106,26 +97,21 @@ class _QuantizedCell:
         return (self.data.float() * self.scale_inv()).to(self.dtype)
 
 
-def _plain(tensor: torch.Tensor) -> torch.Tensor:
-    """Return `tensor` in its nominal dtype, dequantized if it holds FP8 parameter bytes."""
-    if not _is_quantized(tensor):
-        return tensor
-    scale_inv, dtype = tensor.psrl_fp8_scale
-    return (tensor.float() * scale_inv()).to(dtype)
-
-
 def _local_shards_named(key: str, tensor, sharding) -> list:
     """Call `local_shards_of`, wrapping TE FP8 parameters and adding key context on error."""
     try:
-        if _is_quantized(tensor):
-            scale_inv, dtype = tensor.psrl_fp8_scale
+        fp8_scale = getattr(tensor, "psrl_fp8_scale", None)
+        if fp8_scale is not None:
+            scale_inv, dtype = fp8_scale
             return [_QuantizedCell(cell, scale_inv, dtype) for cell in local_shards_of(tensor, sharding)]
-        if isinstance(tensor, GroupedShards) and any(_is_quantized(t) for t in tensor.shards):
-            raise ValueError("grouped FP8 parameter experts are not supported yet.")
+        if isinstance(tensor, GroupedShards) and any(
+            getattr(t, "psrl_fp8_scale", None) is not None for t in tensor.shards
+        ):
+            raise ValueError("Grouped FP8 parameter experts are not supported yet.")
         return local_shards_of(tensor, sharding)
     except ValueError as e:
         hint = ""
-        if key.endswith("_scale_inv"):
+        if key.endswith(SCALE_SUFFIX):
             hint = " A block FP8 scale shards like its weight, so each rank must hold whole 128 x 128 tiles."
         raise ValueError(f"{key}: {e}{hint}") from e
 
@@ -442,7 +428,7 @@ class NIXLStorageClient:
             )
             for t in tensors:
                 self._quantizer.validate_weight_shard(base, t)
-            shapes = [self._quantizer.scale_shape_with_tile(t, scale_tile) for t in tensors]
+            shapes = [self._quantizer.scale_shape(t, scale_tile) for t in tensors]
             specs.append((scale_key, base, sharding, entry, tensors, scale_tile, shapes))
             for t, shape in zip(tensors, shapes):
                 elements_per_device[t.device] += math.prod(shape)
@@ -1189,16 +1175,11 @@ class NIXLStorageClient:
                             self._quantizer is not None
                             and self._quantizer.base_of_scale_key(key) in self._quantized_pairs
                         )
-                        if (
-                            is_upstream_source
-                            and not self._reader_quantization
-                            and (
-                                fragmented
-                                or is_scale
-                                or publish_dtype != nominal_dtype
-                                or quantized_source is not None
-                            )
-                        ):
+                        needs_copy = quantized_source is not None or (
+                            not self._reader_quantization
+                            and (fragmented or is_scale or publish_dtype != nominal_dtype)
+                        )
+                        if is_upstream_source and needs_copy:
                             # Readers get a contiguous copy in their dtype, so any cut of it is one descriptor.
                             publish_requests.append(
                                 (
@@ -1545,9 +1526,14 @@ class NIXLStorageClient:
         if not self._publish_copies:
             return
         # Quantize first, since scale tensors written here may themselves have plain copies.
-        for key, (entry, sharding, scale_entry, scale_tile) in self._quantized_pairs.items():
-            self._quantize_into_copies(key, entry, sharding, scale_entry, scale_tile)
-        plain = [pair for (key, _), pair in self._publish_copies.items() if key not in self._quantized_pairs]
+        if not self._reader_quantization:
+            for key, (entry, sharding, scale_entry, scale_tile) in self._quantized_pairs.items():
+                self._quantize_into_copies(key, entry, sharding, scale_entry, scale_tile)
+        plain = [
+            pair
+            for (key, _), pair in self._publish_copies.items()
+            if self._reader_quantization or key not in self._quantized_pairs
+        ]
         quantized = [(view, copy) for view, copy in plain if isinstance(view, _QuantizedCell)]
         plain = [(view, copy) for view, copy in plain if not isinstance(view, _QuantizedCell)]
         if plain:
@@ -1571,7 +1557,12 @@ class NIXLStorageClient:
         grouped = isinstance(entry, GroupedShards)
         tensors = entry.shards if grouped else (entry,)
         scales = scale_entry.shards if grouped else (scale_entry,)
-        plain = tuple(_plain(t) for t in tensors)
+        plain = tuple(
+            (t.float() * fp8_scale[0]()).to(fp8_scale[1])
+            if (fp8_scale := getattr(t, "psrl_fp8_scale", None)) is not None
+            else t
+            for t in tensors
+        )
         fused = self._quantizer.can_quantize_in_place(plain[0])
         if repeat == (1, 1) and fused:
             # Cells hold whole tiles (`_assert_whole_tiles`), so quantizing cell by cell gives the
@@ -1669,24 +1660,14 @@ class NIXLStorageClient:
                 if meta is not None:
                     meta.version = version
 
-    def plan_sharding(self, sharding_dict: dict[str, NIXLSharding]) -> dict[str, NIXLSharding]:
-        """Return the sharding the transfer plan is built over.
-
-        A quantization unit's scale is computed locally by the rollout from its members' bytes and
-        never travels, so it stays out of the server plan and is merged back for local registration.
-        """
+    def send_local_sharding(self, sharding_dict: dict[str, NIXLSharding]):
+        """Send local sharding to the server, keeping `local_only` keys out of the transfer plan."""
+        assert self._is_connected, "Not connected to server"
         local_only = {
             key: sharding for key, sharding in sharding_dict.items() if getattr(sharding, "local_only", False)
         }
         self._local_only_shardings.update(local_only)
-        return {key: sharding for key, sharding in sharding_dict.items() if key not in local_only}
-
-    def send_local_sharding(self, sharding_dict: dict[str, NIXLSharding]):
-        """
-        Send local sharding to the server.
-        """
-        assert self._is_connected, "Not connected to server"
-        announced = self.plan_sharding(sharding_dict)
+        announced = {key: sharding for key, sharding in sharding_dict.items() if key not in local_only}
         self.agent.send_notif(self.server_name, encode(NotifKind.SHARDING, {self.client_name: announced}))
 
     def send_local_info(self):

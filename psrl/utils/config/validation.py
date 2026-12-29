@@ -17,8 +17,8 @@ from psrl.utils.agent.thinking import (
 )
 from psrl.utils.common.chat_template import resolve_chat_template_value
 from psrl.utils.config.deployment_mode import resolve_deployment_mode, validate_trainer_sleep_optimizer_offload
+from psrl.utils.nixl.block_fp8 import resolve_quantization_plan
 from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
-from psrl.utils.quantization import resolve_quantization_plan
 from psrl.utils.sampler_distribution import SamplerCapture
 
 
@@ -44,22 +44,6 @@ def validate_direct_supply_constraints(config: DictConfig) -> None:
     )
 
 
-def _reject_qat_for_direct_supply(config: DictConfig) -> None:
-    """Reject mixing veRL's trainer-side QAT rollout.quantization with direct-supply wire quantization."""
-    for name in ("gen_actor_rollout_ref", "train_actor_rollout_ref"):
-        section = config.get(name)
-        rollout = section.get("rollout") if section is not None else None
-        if rollout is None:
-            continue
-        quantization = rollout.get("quantization") or {}
-        if quantization.get("linear") or quantization.get("moe") or quantization.get("config_file"):
-            raise ValueError(
-                f"{name}.rollout.quantization is the trainer-side QAT path. Direct supply "
-                "publishes its own blocks, so set psrl.nixl.weight_quantization.scheme=fp8 "
-                "for an FP8 rollout instead."
-            )
-
-
 def resolve_direct_supply_config(config: DictConfig) -> None:
     """Record publish dtypes, resolve transport quantization, and resolve the write gate for `nixl_direct`."""
     nixl = config.psrl.nixl
@@ -74,10 +58,19 @@ def resolve_direct_supply_config(config: DictConfig) -> None:
             if bool(nixl.get("reader_quantization", False)):
                 raise ValueError(
                     "psrl.nixl.reader_quantization=true requires direct supply "
-                    f"(ps_mode=nixl_direct); got ps_mode={config.psrl.ps_mode!r}."
+                    f"(ps_mode=nixl_direct), got ps_mode={config.psrl.ps_mode!r}."
                 )
         return
-    _reject_qat_for_direct_supply(config)
+    for name in ("gen_actor_rollout_ref", "train_actor_rollout_ref"):
+        section = config.get(name)
+        rollout = section.get("rollout") if section is not None else None
+        quant = (rollout.get("quantization") or {}) if rollout is not None else {}
+        if quant.get("linear") or quant.get("moe") or quant.get("config_file"):
+            raise ValueError(
+                f"{name}.rollout.quantization is the trainer-side QAT path. Direct supply "
+                "publishes its own blocks, so set psrl.nixl.weight_quantization.scheme=fp8 "
+                "for an FP8 rollout instead."
+            )
     quantization = resolve_quantization_plan(nixl.get("weight_quantization"))
     reader_quantization = bool(nixl.get("reader_quantization", False))
     if reader_quantization:
@@ -85,7 +78,7 @@ def resolve_direct_supply_config(config: DictConfig) -> None:
             raise ValueError("psrl.nixl.reader_quantization=true requires psrl.nixl.weight_quantization.scheme=fp8.")
         if str(config.train_actor_rollout_ref.actor.strategy) != "megatron":
             raise ValueError(
-                "psrl.nixl.reader_quantization=true is implemented for Megatron only; "
+                "psrl.nixl.reader_quantization=true is implemented for Megatron only, "
                 f"got actor.strategy={config.train_actor_rollout_ref.actor.strategy!r}."
             )
     with open_dict(nixl):

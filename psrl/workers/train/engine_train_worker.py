@@ -27,8 +27,8 @@ from psrl.trainer.distillation.data import align_teacher_targets
 from psrl.utils.common.patch_utils import apply_tms_patch
 from psrl.utils.converter import create_parameter_mapping
 from psrl.utils.converter.param_sync import ParamSyncPlan
+from psrl.utils.nixl.block_fp8 import QuantizationPlan
 from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
-from psrl.utils.quantization import QuantizationPlan
 from psrl.workers.config import DistillationConfig
 
 # Set an architecture before guarded Megatron imports on CPU workers.

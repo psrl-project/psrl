@@ -1630,6 +1630,8 @@ class NIXLPullEngine:
                 self.agent.deregister_memory(reg)
         self._retired_pools.clear()
         self._specs.clear()
+        self._unit_index = None
+        self._unit_of_key.clear()
         if self._pool_reg is not None:
             self.agent.deregister_memory(self._pool_reg)
         self._pool = None

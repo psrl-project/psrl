@@ -1,17 +1,14 @@
 """
-Fused block FP8 quantisation for the publish point.
+Fused block-FP8 quantization for the publish point.
 
 `block_fp8.quantize_blockwise` reads the input four times (abs, amax, scale, cast) and
-allocates its outputs, about 131 GB/s on an H20. Quantisation at publish is bound by
-memory, 2 bytes in and 1 byte out per element, so one pass that reads each tile once and
-writes the FP8 bytes and the scale in place is what the hardware allows.
+allocates its outputs. Quantization at publish is memory-bound, so one pass that reads
+each tile once and writes the FP8 bytes and scale in place avoids the extra traffic.
 
-The kernel reproduces `per_block_cast_to_fp8` bit for bit, which fixes the arithmetic:
-the amax is taken in float32 and clamped at 1e-4. PyTorch's CUDA `tensor / scalar`
-multiplies by the float32 reciprocal of the scalar rather than dividing, so the scale is
-`amax * float32(1 / fp8_max)`. The elements are multiplied by the correctly rounded
-reciprocal of the scale (`div_rn`, since Triton's float32 `/` is approximate) and cast
-with round to nearest even.
+The kernel reproduces `per_block_cast_to_fp8` bit for bit: the amax is taken in float32
+and clamped at 1e-4, PyTorch's CUDA `tensor / scalar` multiplies by `float32(1 / fp8_max)`,
+and elements multiply by the correctly rounded reciprocal (`div_rn`, since Triton's
+float32 `/` is approximate) before casting with round-to-nearest-even.
 """
 
 from __future__ import annotations
@@ -67,12 +64,10 @@ def available(x: torch.Tensor) -> bool:
 
 
 def quantize_into(x: torch.Tensor, q: torch.Tensor, s: torch.Tensor, tile: tuple[int, int]) -> None:
-    """
-    Block quantise `x` into `q` (FP8, same shape) and `s` (float32, one entry per tile).
+    """Block-quantize `x` into `q` (FP8, same shape) and `s` (float32, one entry per tile).
 
     Leading dims of a 3D or larger tensor have tile 1 and are folded into rows. All three
-    tensors may be strided views, which is what lets the copies of a train shard be written
-    without an intermediate tensor.
+    tensors may be strided views so publish copies are written without a temporary tensor.
     """
     block_r, block_c = tile
     rows = x.numel() // x.shape[-1]

@@ -35,30 +35,11 @@ from psrl.utils.converter.model_mappings import (
     slice_qwen3_5_in_proj_qkv,
 )
 from psrl.utils.converter.weight_layout_plan import PlanExecutor
-from psrl.utils.nixl.block_fp8 import block_scales_of, scale_key_of, scale_view, tile_aligned
+from psrl.utils.nixl.block_fp8 import QuantizationPlan, block_scales_of, scale_view, tile_aligned
 from psrl.utils.nixl.nixl_spec import NIXLSharding
-from psrl.utils.quantization import QuantizationPlan, plan_dtype
 
 # vLLM QKV shard identifiers map to split tensor indices.
 QKV_SHARD_ID_MAP: dict[str, int] = {"q": 0, "k": 1, "v": 2}
-
-
-def is_auxiliary_parameter(module, name: str, quantization: QuantizationPlan) -> bool:
-    """Whether a module parameter is the auxiliary tensor of a sibling weight."""
-    suffix = quantization.scale_suffix
-    if suffix is None or not name.endswith(suffix):
-        return False
-    base = name[: -len(suffix)]
-    return base in dict(module.named_parameters(recurse=False))
-
-
-def fused_auxiliary(module, name: str, param, quantization: QuantizationPlan):
-    """The auxiliary tensor stored beside a fused or reshaped weight."""
-    suffix = quantization.scale_suffix
-    weight_dtype = plan_dtype(quantization, "weight_dtype")
-    if suffix is None or weight_dtype is None or param.dtype != weight_dtype:
-        return None
-    return getattr(module, name + suffix, None)
 
 
 @dataclass
@@ -177,18 +158,33 @@ class VllmConverter(BaseConverter):
         converted_state_dict: dict[str, torch.Tensor] = {}
         sharding_dict: dict[str, NIXLSharding] = {}
 
+        scale_suffix = self.quantization.scale_suffix
+        quant_weight_dtype = self.quantization.weight_torch_dtype
         for module_prefix, module in model.named_modules():
             # ── Parameters ────────────────────────────────────────────────
-            for param_name, param in module.named_parameters(recurse=False):
+            module_params = dict(module.named_parameters(recurse=False))
+            for param_name, param in module_params.items():
                 # Skip pipeline-parallel placeholder tensors (wrong stage)
                 if getattr(param, "is_pp_missing_parameter", False):
                     continue
 
                 full_name = f"{module_prefix}.{param_name}" if module_prefix else param_name
                 # An auxiliary parameter is emitted beside each canonical view of its weight, not as the fused tensor.
-                if is_auxiliary_parameter(module, param_name, self.quantization):
+                if (
+                    scale_suffix is not None
+                    and param_name.endswith(scale_suffix)
+                    and param_name[: -len(scale_suffix)] in module_params
+                ):
                     continue
-                fused_scale = fused_auxiliary(module, param_name, param, self.quantization)
+                fused_scale = (
+                    getattr(module, param_name + scale_suffix, None)
+                    if (
+                        scale_suffix is not None
+                        and quant_weight_dtype is not None
+                        and param.dtype == quant_weight_dtype
+                    )
+                    else None
+                )
 
                 views = []
                 for converted in executor.execute(full_name, param, module):
@@ -218,7 +214,7 @@ class VllmConverter(BaseConverter):
                 assert block is not None, "A quantized rollout parameter must have a scale tile."
                 if all(tile_aligned(view, param, fused_scale, block) for _, view, _ in views):
                     for converted_name, converted_param, sharding in views:
-                        scale_name = scale_key_of(converted_name)
+                        scale_name = self.quantization.scale_key_of(converted_name)
                         converted_state_dict[scale_name] = scale_view(converted_param, param, fused_scale, block)
                         sharding_dict[scale_name] = deepcopy(sharding)
                     continue
@@ -233,8 +229,9 @@ class VllmConverter(BaseConverter):
                 scale_sharding = NIXLSharding.default()
                 scale_sharding.quant_unit = unit
                 scale_sharding.local_only = True
-                converted_state_dict[scale_key_of(unit)] = fused_scale
-                sharding_dict[scale_key_of(unit)] = scale_sharding
+                unit_scale_name = self.quantization.scale_key_of(unit)
+                converted_state_dict[unit_scale_name] = fused_scale
+                sharding_dict[unit_scale_name] = scale_sharding
 
             # Export only buffers with an explicit layout rule.
             for buf_name, buf in module.named_buffers(recurse=False):
@@ -650,7 +647,7 @@ def convert_vllm_inplace(
     state_dict, sharding_dict = converter.convert_state_and_sharding_dict(model)
     # A refined grid (vLLM upsamples scales when a TP cut splits a tile) differs from the
     # quantization tile, so each scale declares its own tile for the trainer to publish on.
-    quantized_dtype = plan_dtype(plan, "weight_dtype")
+    quantized_dtype = plan.weight_torch_dtype
     if plan.scale_suffix is not None and quantized_dtype is not None:
         for scale_key, (_, tile) in block_scales_of(
             state_dict,

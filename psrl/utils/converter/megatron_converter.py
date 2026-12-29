@@ -44,7 +44,7 @@ from psrl.utils.converter.utils.parallel_states import ParallelStates
 from psrl.utils.nixl.nixl_spec import NIXLSharding
 
 
-def fp8_bytes_of(param) -> tuple[torch.Tensor, tuple[Callable[[], torch.Tensor], torch.dtype] | None]:
+def _fp8_bytes_of(param) -> tuple[torch.Tensor, tuple[Callable[[], torch.Tensor], torch.dtype] | None]:
     """Return a TransformerEngine FP8 parameter as its FP8 byte tensor and scale getter.
 
     TE's wrapper has no raw address, and its own views do not keep shape and bytes in step, so
@@ -150,7 +150,7 @@ class MegatronConverter(BaseConverter):
                     yield vpp_rank, name, model.state_dict()[name]
 
         for vpp_rank, name, source in get_model_chunk_generator():
-            param, fp8_scale = fp8_bytes_of(source)
+            param, fp8_scale = _fp8_bytes_of(source)
             task = task_by_local_name.get((vpp_rank, name))
             if task is None:
                 if name.endswith("output_layer.weight"):

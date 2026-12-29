@@ -4,19 +4,15 @@
 server_ip: ${psrl.ps_manager_ip}
 server_port: 23456
 
-# Wire format the trainer publishes for the rollout (transport format, separate from veRL QAT).
+# Wire format the trainer publishes for the rollout (separate from veRL QAT).
 weight_quantization:
-  # none | fp8. mxfp8, nvfp4 and compressed_tensors are recognized and rejected until implemented.
+  # none | fp8
   scheme: none
-  # Quantization tile on the last two dimensions. null selects the scheme default.
+  # Quantization tile on the last two dimensions (null selects the scheme default).
   block: null
-  preset: null
-  ignore: []
-  config_file: null
 
 # Quantize in the reader instead of the trainer (Megatron direct supply with scheme=fp8).
-# The trainer keeps live BF16 shards with no publish copy; each rollout stages BF16 reads and
-# writes its own FP8 weights and `_scale_inv`, with peer diffusion sharing quantized shards.
+# The trainer keeps live BF16 shards while rollouts quantize into FP8 weights and `_scale_inv`.
 reader_quantization: false
 
 # Pinned temp memory slots for non-contiguous transfers

@@ -37,7 +37,7 @@ from psrl.utils.nixl import (
     fingerprint_log_record,
     report_precision_sensitive_parameters,
 )
-from psrl.utils.quantization import QuantizationPlan
+from psrl.utils.nixl.block_fp8 import QuantizationPlan
 
 psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))

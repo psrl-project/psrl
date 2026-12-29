@@ -4,6 +4,9 @@ import inspect
 import json
 import logging
 import os
+import re
+import shutil
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -53,7 +56,6 @@ from vllm.v1.engine.async_llm import AsyncLLM
 import grpc
 from psrl.utils.common.nixl_metadata import ClientInfoUpdates
 from psrl.utils.common.tms_env import prepend_python_library_path
-from psrl.utils.cuda_toolchain import DEEP_GEMM_MIN_NVCC, deep_gemm_jit_available
 from psrl.utils.kv_cache import KVCacheManager, LMCacheConfig, enable_for_pool
 from psrl.utils.logger import (
     DualOutputHandler,
@@ -64,8 +66,8 @@ from psrl.utils.logger import (
     log_end_event,
     log_single_event,
 )
+from psrl.utils.nixl.block_fp8 import QuantizationPlan
 from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
-from psrl.utils.quantization import QuantizationPlan
 from psrl.utils.ray import shared_pull_model_context_async
 from psrl.workers.config import RolloutConfig
 from psrl.workers.gen.lmcache_kv_events import LMCacheKvEventBridge
@@ -87,6 +89,23 @@ psrl_logger = logging.getLogger(__file__)
 
 class _PullDeferred(RuntimeError):
     """A pull must retry after the writer publishes."""
+
+
+def _deep_gemm_jit_available(min_version: tuple[int, int] = (12, 9)) -> bool:
+    """Return whether `nvcc` is available and new enough to JIT-compile DeepGEMM kernels."""
+    nvcc = shutil.which("nvcc")
+    if nvcc is None and (cuda_home := os.environ.get("CUDA_HOME")):
+        candidate = os.path.join(cuda_home, "bin", "nvcc")
+        if os.path.exists(candidate):
+            nvcc = candidate
+    if nvcc is None:
+        return False
+    try:
+        output = subprocess.run([nvcc, "--version"], capture_output=True, text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = re.search(r"release (\d+)\.(\d+)", output)
+    return match is not None and (int(match.group(1)), int(match.group(2))) >= min_version
 
 
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
@@ -494,16 +513,11 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
                     "the vLLM linear_backend to a supported alternative explicitly."
                 )
         if (
-            "deep_gemm"
-            in (
-                engine_kwargs.get("linear_backend"),
-                engine_kwargs.get("moe_backend"),
-            )
-            and not deep_gemm_jit_available()
+            "deep_gemm" in (engine_kwargs.get("linear_backend"), engine_kwargs.get("moe_backend"))
+            and not _deep_gemm_jit_available()
         ):
             psrl_logger.warning(
-                "DeepGEMM needs NVCC >= %d.%d. Falling back to vLLM's own FP8 kernel selection.",
-                *DEEP_GEMM_MIN_NVCC,
+                "DeepGEMM needs NVCC >= 12.9. Falling back to vLLM's own FP8 kernel selection.",
             )
             os.environ["VLLM_USE_DEEP_GEMM"] = "0"
             for option in ("linear_backend", "moe_backend"):
