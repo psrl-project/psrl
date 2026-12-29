@@ -53,6 +53,7 @@ from vllm.v1.engine.async_llm import AsyncLLM
 import grpc
 from psrl.utils.common.nixl_metadata import ClientInfoUpdates
 from psrl.utils.common.tms_env import prepend_python_library_path
+from psrl.utils.cuda_toolchain import DEEP_GEMM_MIN_NVCC, deep_gemm_jit_available
 from psrl.utils.kv_cache import KVCacheManager, LMCacheConfig, enable_for_pool
 from psrl.utils.logger import (
     DualOutputHandler,
@@ -64,6 +65,7 @@ from psrl.utils.logger import (
     log_single_event,
 )
 from psrl.utils.ps_mode import has_ps_data_plane, uses_nixl
+from psrl.utils.quantization import QuantizationPlan
 from psrl.utils.ray import shared_pull_model_context_async
 from psrl.workers.config import RolloutConfig
 from psrl.workers.gen.lmcache_kv_events import LMCacheKvEventBridge
@@ -458,6 +460,55 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             set_expandable_segments(True)
 
         quantization, hf_overrides = self._apply_quantization()
+        # Direct-supply transport quantization configures vLLM's block FP8 layout directly,
+        # separate from veRL's trainer-side QAT presets.
+        quantization_plan = QuantizationPlan.from_config(
+            (self.psrl_config.get("nixl") or {}).get("publish_quantization")
+        )
+        if quantization_plan.is_quantized:
+            if quantization_plan.scheme != "fp8":
+                raise ValueError(f"Scheme {quantization_plan.scheme!r} has no rollout engine path yet.")
+            if quantization or hf_overrides:
+                raise ValueError("Direct-supply FP8 cannot be combined with a model quantization_config.")
+            num_layers = self.model_config.hf_config.num_hidden_layers
+            hf_overrides["quantization_config"] = {
+                "activation_scheme": "dynamic",
+                "fmt": "e4m3",
+                "quant_method": "fp8",
+                "weight_block_size": list(quantization_plan.block),
+                "ignored_layers": [f"model.layers.{layer}.mlp.gate" for layer in range(num_layers)],
+            }
+            quantization = "fp8"
+        hf_quantization_config = getattr(self.model_config.hf_config, "quantization_config", None)
+        effective_quantization_config = hf_overrides.get("quantization_config") or hf_quantization_config
+        from verl.utils.vllm.vllm_quant_utils import set_default_vllm_quantization_backends
+
+        set_default_vllm_quantization_backends(effective_quantization_config, engine_kwargs)
+        if quantization_plan.scheme == "fp8" and engine_kwargs.get("linear_backend") == "deep_gemm":
+            from vllm.utils.import_utils import has_deep_gemm
+
+            if not has_deep_gemm():
+                raise RuntimeError(
+                    "Direct-supply FP8 defaults to vLLM's DeepGEMM linear backend, but the "
+                    "deep_gemm package is unavailable. Install the pinned DeepGEMM build or set "
+                    "the vLLM linear_backend to a supported alternative explicitly."
+                )
+        if (
+            "deep_gemm"
+            in (
+                engine_kwargs.get("linear_backend"),
+                engine_kwargs.get("moe_backend"),
+            )
+            and not deep_gemm_jit_available()
+        ):
+            psrl_logger.warning(
+                "DeepGEMM needs NVCC >= %d.%d. Falling back to vLLM's own FP8 kernel selection.",
+                *DEEP_GEMM_MIN_NVCC,
+            )
+            os.environ["VLLM_USE_DEEP_GEMM"] = "0"
+            for option in ("linear_backend", "moe_backend"):
+                if engine_kwargs.get(option) == "deep_gemm":
+                    engine_kwargs[option] = "auto"
 
         compilation_config = engine_kwargs.pop("compilation_config", None) or {}
         if isinstance(compilation_config, str):
@@ -1477,17 +1528,19 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
 
     async def nixl_convert_params(self):
         await self._is_init_model.wait()
+        quantization = (self.psrl_config.get("nixl") or {}).get("publish_quantization")
         await self.collective_rpc(
             method="nixl_convert_params",
-            args=(self.model_config,),
+            args=(self.model_config, quantization),
         )
 
     async def nixl_protocol(self, mode: str = "full"):
         await self._is_init_model.wait()
         await self._is_init_nixl_client.wait()
+        quantization = (self.psrl_config.get("nixl") or {}).get("publish_quantization")
         await self.collective_rpc(
             method="nixl_protocol",
-            args=(self.model_config, mode),
+            args=(self.model_config, mode, quantization),
         )
 
     async def nixl_wake_up(self):

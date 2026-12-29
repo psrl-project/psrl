@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass, field
 
 import torch
@@ -34,10 +35,30 @@ from psrl.utils.converter.model_mappings import (
     slice_qwen3_5_in_proj_qkv,
 )
 from psrl.utils.converter.weight_layout_plan import PlanExecutor
+from psrl.utils.nixl.block_fp8 import block_scales_of, scale_key_of, scale_view, tile_aligned
 from psrl.utils.nixl.nixl_spec import NIXLSharding
+from psrl.utils.quantization import QuantizationPlan, plan_dtype
 
 # vLLM QKV shard identifiers map to split tensor indices.
 QKV_SHARD_ID_MAP: dict[str, int] = {"q": 0, "k": 1, "v": 2}
+
+
+def is_auxiliary_parameter(module, name: str, quantization: QuantizationPlan) -> bool:
+    """Whether a module parameter is the auxiliary tensor of a sibling weight."""
+    suffix = quantization.scale_suffix
+    if suffix is None or not name.endswith(suffix):
+        return False
+    base = name[: -len(suffix)]
+    return base in dict(module.named_parameters(recurse=False))
+
+
+def fused_auxiliary(module, name: str, param, quantization: QuantizationPlan):
+    """The auxiliary tensor stored beside a fused or reshaped weight."""
+    suffix = quantization.scale_suffix
+    weight_dtype = plan_dtype(quantization, "weight_dtype")
+    if suffix is None or weight_dtype is None or param.dtype != weight_dtype:
+        return None
+    return getattr(module, name + suffix, None)
 
 
 @dataclass
@@ -56,11 +77,18 @@ def enable_sharded_weight_attrs(params: dict[str, Parameter]):
 class VllmConverter(BaseConverter):
     """Convert vLLM model to a unified format (i.e., HuggingFace) and generate sharding info."""
 
-    def __init__(self, parameter_mapping: ParameterMapping | None, tp_rank: int | None = 0, ep_rank: int = 0):
+    def __init__(
+        self,
+        parameter_mapping: ParameterMapping | None,
+        tp_rank: int | None = 0,
+        ep_rank: int = 0,
+        quantization: QuantizationPlan | None = None,
+    ):
         super().__init__(parameter_mapping)
         self.parameter_mapping = parameter_mapping
         self.tp_rank = tp_rank
         self.ep_rank = ep_rank
+        self.quantization = quantization or QuantizationPlan()
 
     def _build_fused_mappings(
         self,
@@ -157,7 +185,12 @@ class VllmConverter(BaseConverter):
                     continue
 
                 full_name = f"{module_prefix}.{param_name}" if module_prefix else param_name
+                # An auxiliary parameter is emitted beside each canonical view of its weight, not as the fused tensor.
+                if is_auxiliary_parameter(module, param_name, self.quantization):
+                    continue
+                fused_scale = fused_auxiliary(module, param_name, param, self.quantization)
 
+                views = []
                 for converted in executor.execute(full_name, param, module):
                     sharding = converted.sharding
                     if sharding is None:
@@ -177,6 +210,31 @@ class VllmConverter(BaseConverter):
                     converted_param, sharding = self.maybe_reshape_qkv_to_3d(converted_name, converted_param, sharding)
                     converted_state_dict[converted_name] = converted_param
                     sharding_dict[converted_name] = sharding
+                    views.append((converted_name, converted_param, sharding))
+
+                if fused_scale is None:
+                    continue
+                block = self.quantization.block
+                assert block is not None, "A quantized rollout parameter must have a scale tile."
+                if all(tile_aligned(view, param, fused_scale, block) for _, view, _ in views):
+                    for converted_name, converted_param, sharding in views:
+                        scale_name = scale_key_of(converted_name)
+                        converted_state_dict[scale_name] = scale_view(converted_param, param, fused_scale, block)
+                        sharding_dict[scale_name] = deepcopy(sharding)
+                    continue
+                # The rollout quantizes this parameter as one tensor, so export its scale once
+                # and mark every view with the unit it feeds.
+                unit = full_name
+                for converted_name, converted_param, sharding in views:
+                    assert converted_param.dim() == 2, (
+                        f"{converted_name}: a quantization unit spans 2D views, got {converted_param.dim()}D."
+                    )
+                    sharding.quant_unit = unit
+                scale_sharding = NIXLSharding.default()
+                scale_sharding.quant_unit = unit
+                scale_sharding.local_only = True
+                converted_state_dict[scale_key_of(unit)] = fused_scale
+                sharding_dict[scale_key_of(unit)] = scale_sharding
 
             # Export only buffers with an explicit layout rule.
             for buf_name, buf in module.named_buffers(recurse=False):
@@ -573,6 +631,7 @@ def convert_vllm_inplace(
     ep_rank: int = 0,
     *,
     parameter_mapping: ParameterMapping | None = None,
+    quantization: QuantizationPlan | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, NIXLSharding]]:
     """
     Convert a vLLM model to unified HF-format state dict with NIXL sharding info.
@@ -581,5 +640,22 @@ def convert_vllm_inplace(
     For custom models not yet supporting the interface, pass parameter_mapping as
     a keyword argument.
     """
-    converter = VllmConverter(parameter_mapping=parameter_mapping, tp_rank=tp_rank, ep_rank=ep_rank)
-    return converter.convert_state_and_sharding_dict(model)
+    plan = quantization or QuantizationPlan()
+    converter = VllmConverter(
+        parameter_mapping=parameter_mapping,
+        tp_rank=tp_rank,
+        ep_rank=ep_rank,
+        quantization=plan,
+    )
+    state_dict, sharding_dict = converter.convert_state_and_sharding_dict(model)
+    # A refined grid (vLLM upsamples scales when a TP cut splits a tile) differs from the
+    # quantization tile, so each scale declares its own tile for the trainer to publish on.
+    quantized_dtype = plan_dtype(plan, "weight_dtype")
+    if plan.scale_suffix is not None and quantized_dtype is not None:
+        for scale_key, (_, tile) in block_scales_of(
+            state_dict,
+            scale_suffix=plan.scale_suffix,
+            weight_dtype=quantized_dtype,
+        ).items():
+            sharding_dict[scale_key].scale_tile = tuple(tile[-2:])
+    return state_dict, sharding_dict

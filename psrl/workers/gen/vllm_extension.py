@@ -37,6 +37,7 @@ from psrl.utils.nixl import (
     fingerprint_log_record,
     report_precision_sensitive_parameters,
 )
+from psrl.utils.quantization import QuantizationPlan
 
 psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
@@ -816,12 +817,17 @@ class vLLMWorkerExtension:
             pairwise_descriptors=pairwise_descriptors,
         )
         psrl_logger.info(f"NIXL client initialized on port {self.nixl_storage_client.client_port}.")
+        if bool(nixl_config.get("reader_quantization", False)):
+            plan = QuantizationPlan.from_config(nixl_config.get("publish_quantization"))
+            self.nixl_storage_client.set_reader_quantization(plan)
+            psrl_logger.info("NIXL reader-side FP8 quantization enabled.")
 
-    def nixl_convert_params(self, model_config: DictConfig):
+    def nixl_convert_params(self, model_config: DictConfig, quantization: dict | None = None):
         """Convert the model parameters to unified format.
 
         Args:
-            config (DictConfig): Configuration object containing training settings.
+            model_config (DictConfig): Configuration object containing model settings.
+            quantization (dict | None): Resolved wire-format plan from the driver.
         """
         vllm_model = self.model_runner.model
         if isinstance(vllm_model, CUDAGraphWrapper):
@@ -834,7 +840,21 @@ class vLLMWorkerExtension:
             tp_rank=self.get_instance_local_tp_rank(),
             ep_rank=self.get_instance_local_ep_rank(),
             parameter_mapping=param_mapping,
+            quantization=QuantizationPlan.from_config(quantization),
         )
+        unit_layers = sorted(
+            {
+                sharding.quant_unit
+                for sharding in self.local_sharding_dict.values()
+                if getattr(sharding, "quant_unit", None) is not None
+            }
+        )
+        if unit_layers and not self.nixl_storage_client._reader_quantization:
+            raise ValueError(
+                f"This model fuses {len(unit_layers)} parameter(s) whose checkpoint views are smaller "
+                f"than one quantization tile, first {unit_layers[0]!r}. The rollout must quantize them "
+                "as one unit, which requires psrl.nixl.reader_quantization=true."
+            )
         fp32_patterns = () if param_mapping is None else param_mapping.get_external_fp32_param_patterns()
         fp32_keys = [
             key
@@ -854,7 +874,7 @@ class vLLMWorkerExtension:
                 [action.key for action in self.param_sync_plan.actions],
             )
 
-    def nixl_protocol(self, model_config: DictConfig, mode: str = "full"):
+    def nixl_protocol(self, model_config: DictConfig, mode: str = "full", quantization: dict | None = None):
         """Run the NIXL server protocol.
 
         Args:
@@ -862,13 +882,14 @@ class vLLMWorkerExtension:
             mode (str): Mode of registration, either 'meta' or 'full'.
                 'meta' mode converts to meta tensors and skip registering their memory.
                 'full' mode converts to full tensors.
+            quantization (dict | None): Resolved wire-format plan from the driver.
 
             NOTE: ps storage may init with meta tensors, the register step would be different.
         """
         # Register the state dict and sharding dict to the NIXL client
         meta_only = mode == "meta"
         if self.unified_state_dict is None or self.local_sharding_dict is None:
-            self.nixl_convert_params(model_config)
+            self.nixl_convert_params(model_config, quantization)
         psrl_logger.info("nixl client protocol step 1: connect_to_server")
         self.nixl_storage_client.connect_to_server()
         psrl_logger.info("nixl client protocol step 2: send_local_sharding")

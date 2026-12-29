@@ -10,6 +10,7 @@ from nixl._api import nixl_agent, nixl_agent_config
 from omegaconf import DictConfig
 
 from psrl.utils.common.worker_naming import gen_client_instance, gen_client_rank
+from psrl.utils.nixl.block_fp8 import SCALE_SUFFIX
 from psrl.utils.nixl.comm_plan import CommunicationPlanner, NIXLCommPlan
 from psrl.utils.nixl.nixl_spec import NIXLClientInfo, NIXLClientType, NIXLSharding
 from psrl.utils.nixl.notifications import NotifKind, decode
@@ -130,6 +131,22 @@ class NIXLMetaServer:
         all_keys: set[str] = set()
         for sharding_dict in self.client_sharding_dicts.values():
             all_keys.update(sharding_dict.keys())
+        # A block scale shards like its weight, so a client holding only the weight produces
+        # its scale on the scale tile declared by the rollouts.
+        for key in [k for k in all_keys if k.endswith(SCALE_SUFFIX)]:
+            base = key[: -len(SCALE_SUFFIX)]
+            declared = {
+                d[key].scale_tile
+                for d in self.client_sharding_dicts.values()
+                if key in d and getattr(d[key], "scale_tile", None) is not None
+            }
+            assert len(declared) <= 1, f"{key}: rollouts declare different scale tiles {sorted(declared)}."
+            tile = next(iter(declared), None)
+            for sharding_dict in self.client_sharding_dicts.values():
+                held = sharding_dict.get(key)
+                if (held is None or held.is_empty) and base in sharding_dict and not sharding_dict[base].is_empty:
+                    sharding_dict[key] = copy.deepcopy(sharding_dict[base])
+                    sharding_dict[key].scale_tile = tile
         finest_meshes: dict[str, dict[int, int]] = {}
         for key in all_keys:
             shard_mesh_list = []
